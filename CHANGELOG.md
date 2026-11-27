@@ -1,0 +1,57 @@
+# Changelog
+
+All notable changes to **Lumina Pro (`win-brightness`)** are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [0.1.0] - 2026-11-28
+
+### Added
+
+#### Multi-Monitor Screen Brightness Control
+- **WMI Backend (`src/backend/wmi.rs`)**: Native `root\WMI` COM implementation (`WmiMonitorBrightness` & `WmiMonitorBrightnessMethods::WmiSetBrightness`) with EDID friendly name lookup and RAII `ComGuard`.
+- **DDC/CI Backend (`src/backend/ddcci.rs`)**: Win32 `dxva2` physical monitor enumeration & brightness control with RAII `PhysicalMonitorsGuard` (`DestroyPhysicalMonitors`) and automatic normalization (`0..=100%`).
+- **Software Gamma Fallback (`src/backend/gamma.rs`)**: GDI `GetDeviceGammaRamp` / `SetDeviceGammaRamp` fallback for displays without WMI or DDC/CI, using a stock-Windows-compatible minimum floor (`MIN_GAMMA_SCALE = 0.50`, ~22% physical sRGB luminance at `0%`) and exact readback without drift.
+- **Controls Dashboard (`src/ui/app.rs`, `src/ui/theme.rs`)**: Windows 11 dark-slate `eframe`/`egui` (`wgpu` DX12) GUI with non-blocking coalesced worker thread, quick brightness presets (`Night 20%`, `Dim 45%`, `Normal 75%`, `Full 100%`), toggleable `Sync All Monitors`, `Reset Gamma`, keyboard shortcuts, and gentle 2-second external OS sync.
+
+#### Windows System Volume & Mute Control
+- **Core Audio Backend (`src/backend/audio.rs`)**: Dynamic `IMMDeviceEnumerator` -> `IAudioEndpointVolume` + `IPropertyStore` integration tracking active output device switches (Speakers, Headphones, HDMI TV) with zero-drift `0..=100%` scalar rounding and graceful `NoDevice` handling.
+- **System Volume UI & CLI**: Cyan-accented System Volume card with dynamic painter-drawn speaker waves/mute slash, anti-pop volume-before-unmute ordering, and CLI flags (`--volume-get`, `--volume-set`, `--volume-inc`, `--volume-dec`, `--mute`, `--unmute`, `--toggle-mute`, `--status`).
+
+#### CCleaner+ Drive C: Quick Cleaner
+- **15 Grouped Cleanup Categories (`src/cleaner/targets.rs`)**:
+  - *Windows System*: User Temp, Windows Temp, Recycle Bin (`SHQueryRecycleBinW` / `SHEmptyRecycleBinW`), Windows Update & Delivery Optimization Cache, Windows Internet & WebView Cache (`INetCache`), Thumbnail & Icon Cache, Crash Dumps / WER / `LiveKernelReports` / `MEMORY.DMP`, Windows & UWP Temp Logs, Defender History & Font Cache, DirectX Shader Cache, and Windows Prefetch (Advanced).
+  - *Browsers & Apps*: Disposable web & Service Worker caches only for Chrome, Edge, Brave, Vivaldi, Opera/GX, Arc & Firefox; safe caches for Discord (Stable/Canary/PTB), Spotify, Slack, Teams, VS Code, Cursor, Windsurf, Antigravity, Steam, Epic Games, Telegram & Adobe Media Cache.
+  - *GPU & Developer*: NVIDIA/AMD/Intel shader caches, plus optional Developer & Package Manager caches (npm, Yarn, pnpm, Bun, pip, uv, Cargo registry, NuGet, Go build, Deno, Gradle).
+- **Interactive CCleaner+ UI (`src/ui/cleaner_tab.rs`)**: Expandable inline top-15 file previews per category, real-time category/file filter, `Hide Empty` toggle, `Expand/Collapse Previews`, per-group `Select`/`Clear`, single-category `Clean This` (2-step confirm), per-file `Open` & `Recycle`, `Dry Run` simulation button, and dismissible post-clean report card showing freed bytes, skipped items, duration, and updated `C:\` free space.
+- **1-Click Administrator Elevation (`src/cleaner/drives.rs`, `--tab`)**: Tab-preserving UAC relaunch (`ShellExecuteW("runas")`) with `--tab <controls|cleaner|wiztree>`, distinct `Admin` vs `Needs Admin` badges, and inline non-Admin elevation prompt.
+
+#### WizTree Pro Disk Analyzer & Interactive Treemap
+- **Direct NTFS `$MFT` Turbo Engine (`src/cleaner/mft.rs`)**: Reads raw `$MFT` extents directly via `FSCTL_GET_NTFS_VOLUME_DATA` + record 0 `$DATA` runlist decoding with bounds-checked USA sector fixups and parallel `rayon` record parsing (~80k–100k+ files/sec on NVMe NTFS volumes when elevated).
+- **Win32 Parallel Fallback (`src/cleaner/scanner.rs`)**: Multi-threaded `FindFirstFileExW` (`FindExInfoBasic` + `FIND_FIRST_EX_LARGE_FETCH`) scanner building a compact in-memory `DiskTree` for `<1 ms` folder drill-down.
+- **WizTree Multi-View UI (`src/ui/wiztree_view.rs`, `src/ui/treemap.rs`)**:
+  - Clickable 4-column Drive Strip (`C:\` first) with color-coded usage bars and `Open` buttons.
+  - **Tree View** (breadcrumbs, `Up`/`Backspace`, folder filter, proportional bars, `Open`, safe 2-step `Recycle`).
+  - **File View** (instant drive-wide search with substring & `*.ext` wildcard support, `Copy`, `Open`, `Recycle`).
+  - **File Types** (color-coded extension breakdown linked to File View & Treemap highlighting).
+  - **Squarified Treemap** (Bruls-Huizing-van Wijk layout, hover tooltips, double-click folder drill-down, right-click actions).
+- **WizTree & Cleaner CLI**: `--drives`, `--clean-scan`, `--clean-details <id>`, `--clean-run [--include-dev] [--dry-run]`, `--analyze [PATH]`, `--top-files [PATH] [--filter] [--ext] [--limit]`, `--file-types [PATH]`, `--open <PATH>`.
+
+#### CI/CD & Release Automation
+- **GitHub Actions CI (`.github/workflows/ci.yml`)**: Automated Windows x64 `cargo test --all-targets`, `cargo clippy --all-targets -- -D warnings`, `cargo build --release --locked`, and CI artifact upload.
+- **GitHub Actions Release (`.github/workflows/release.yml`)**: Tag-triggered (`v*`) and manual-dispatch Windows x64 release builder packaging portable `.exe`, portable `.zip`, `SHA256SUMS.txt`, and changelog-backed GitHub Releases.
+
+### Fixed
+- Fixed Windows `win32k` rejecting `SetDeviceGammaRamp` values below 41% by calibrating `MIN_GAMMA_SCALE = 0.50` and normalizing gamma readback for zero-drift `0..=100%` accuracy.
+- Switched `eframe` renderer from `glow` (WGL) to `wgpu` (native DX12/DXGI) for clean DWM composition and window-capture compatibility.
+- Fixed missing-glyph Unicode arrows in footer hints by using strictly ASCII-safe labels and painter-drawn vector icons.
+- Fixed `Ctrl+1` / `Ctrl+2` Windows modifier detection and multi-drive card grid alignment (`horizontal_top`).
+- Fixed parallel deletion overlap races via `dedup_nested_paths()` and accurately counted `ERROR_ACCESS_DENIED` directories as skipped items so Admin tips appear reliably.
+- Fixed post-clean result visibility by displaying a dedicated report card and keeping post-clean background rescans silent so freed-space notifications are not overwritten.
+
+### Security & Safety
+- Strictly skips `FILE_ATTRIBUTE_REPARSE_POINT` (symlinks/junctions) in scanning, cleanup, and Recycle Bin operations.
+- Enforces `is_protected_root()` rails blocking drive roots, `C:\Windows`, `C:\Users`, `C:\Program Files`, and profile roots from deletion or recycling.
+- Uses `SHFileOperationW` with `FOF_ALLOWUNDO` for reversible Recycle Bin removal in WizTree and preview drawers.

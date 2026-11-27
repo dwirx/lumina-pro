@@ -1,0 +1,163 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (e.g. v0.1.0)"
+        required: true
+        type: string
+      prerelease:
+        description: "Mark as pre-release"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-and-release:
+    name: Build & Publish Windows Release (x86_64)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: meta
+        run: |
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            $tag = "${{ inputs.tag }}".Trim()
+          } else {
+            $tag = "${{ github.ref_name }}".Trim()
+          }
+          if (-not $tag) {
+            throw "Release tag could not be determined."
+          }
+          if (-not $tag.StartsWith("v")) {
+            $tag = "v$tag"
+          }
+          $ver = $tag.TrimStart("v")
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Preparing release for tag=$tag (version=$ver)"
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+          components: clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit tests
+        run: cargo test --all-targets
+
+      - name: Run Clippy lints
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Build optimized Windows x86_64 release binary
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc
+
+      - name: Package portable EXE, ZIP archive, and SHA-256 checksums
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $srcExe = "target/x86_64-pc-windows-msvc/release/win-brightness.exe"
+          if (-not (Test-Path $srcExe)) {
+            throw "Built executable not found at $srcExe"
+          }
+
+          $dist = "dist"
+          $stage = "stage/LuminaPro-$tag-windows-x86_64"
+          New-Item -ItemType Directory -Force -Path $dist | Out-Null
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+
+          $portableExe = "$dist/LuminaPro-$tag-windows-x86_64.exe"
+          $portableZip = "$dist/LuminaPro-$tag-windows-x86_64.zip"
+
+          Copy-Item $srcExe $portableExe -Force
+          Copy-Item $srcExe "$stage/LuminaPro.exe" -Force
+          Copy-Item "README.md" "$stage/README.md" -Force
+          if (Test-Path "CHANGELOG.md") {
+            Copy-Item "CHANGELOG.md" "$stage/CHANGELOG.md" -Force
+          }
+
+          Compress-Archive -Path "$stage/*" -DestinationPath $portableZip -Force
+
+          $hashes = @()
+          foreach ($file in @($portableExe, $portableZip)) {
+            $hash = (Get-FileHash -Path $file -Algorithm SHA256).Hash.ToLowerInvariant()
+            $name = Split-Path -Path $file -Leaf
+            $hashes += "$hash  $name"
+          }
+          $hashes | Out-File -FilePath "$dist/SHA256SUMS.txt" -Encoding ascii
+
+          Get-ChildItem $dist | Format-Table Name, Length
+          Get-Content "$dist/SHA256SUMS.txt"
+
+      - name: Extract changelog section for release notes
+        id: notes
+        run: |
+          $ver = "${{ steps.meta.outputs.version }}"
+          $notesFile = "dist/RELEASE_NOTES.md"
+          $extracted = ""
+
+          if (Test-Path "CHANGELOG.md") {
+            $lines = Get-Content "CHANGELOG.md"
+            $capturing = $false
+            $buf = New-Object System.Collections.Generic.List[string]
+            foreach ($line in $lines) {
+              if ($line -match "^## \[$([regex]::Escape($ver))\]") {
+                $capturing = $true
+                continue
+              }
+              if ($capturing -and $line -match "^## \[") {
+                break
+              }
+              if ($capturing) {
+                $buf.Add($line)
+              }
+            }
+            $extracted = ($buf -join "`n").Trim()
+          }
+
+          if ($extracted) {
+            @"
+$extracted
+
+---
+
+### Downloads
+- **Portable Executable**: ``LuminaPro-${{ steps.meta.outputs.tag }}-windows-x86_64.exe`` — run directly without installation.
+- **Portable Archive**: ``LuminaPro-${{ steps.meta.outputs.tag }}-windows-x86_64.zip`` — includes ``LuminaPro.exe``, ``README.md``, and ``CHANGELOG.md``.
+- **Checksums**: ``SHA256SUMS.txt``
+"@ | Out-File -FilePath $notesFile -Encoding utf8
+            "has_notes=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          } else {
+            "has_notes=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          }
+
+      - name: Create or update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: Lumina Pro ${{ steps.meta.outputs.tag }}
+          body_path: ${{ steps.notes.outputs.has_notes == 'true' && 'dist/RELEASE_NOTES.md' || '' }}
+          generate_release_notes: ${{ steps.notes.outputs.has_notes != 'true' }}
+          prerelease: ${{ github.event_name == 'workflow_dispatch' && inputs.prerelease || false }}
+          files: |
+            dist/LuminaPro-${{ steps.meta.outputs.tag }}-windows-x86_64.exe
+            dist/LuminaPro-${{ steps.meta.outputs.tag }}-windows-x86_64.zip
+            dist/SHA256SUMS.txt

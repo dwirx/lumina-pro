@@ -1,170 +1,317 @@
 # Lumina Pro — Controls, CCleaner+ & WizTree (`win-brightness`)
 
-A fast, lightweight, native Windows system utility written in Rust combining:
-1. **Multi-Monitor Screen Brightness Control** (WMI, DDC/CI, Software Gamma)
-2. **Windows System Volume & Mute Control** (Core Audio)
-3. **CCleaner+ Drive C: Cleaner** (grouped categories, inline file previews before cleaning, one-click Admin elevation, safe Recycle Bin emptying)
-4. **WizTree Pro Disk Space Analyzer** (Direct NTFS `$MFT` Turbo scanner + parallel Win32 fallback, Tree View, File View with instant search, File Types breakdown, Interactive Squarified Treemap, and safe Send to Recycle Bin + Open in Explorer)
+[![CI](https://github.com/dwirx/lumina-pro/actions/workflows/ci.yml/badge.svg)](https://github.com/dwirx/lumina-pro/actions/workflows/ci.yml)
+[![Release](https://github.com/dwirx/lumina-pro/actions/workflows/release.yml/badge.svg)](https://github.com/dwirx/lumina-pro/actions/workflows/release.yml)
+[![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D6?logo=windows)](https://github.com/dwirx/lumina-pro/releases)
+[![Language](https://img.shields.io/badge/built%20with-Rust%202021-orange?logo=rust)](https://www.rust-lang.org/)
 
-> Utilitas Windows ringan berbasis Rust untuk kontrol kecerahan layar, volume sistem, pembersihan Drive C: ala CCleaner+, dan analisis ruang disk super cepat ala WizTree (Direct NTFS MFT + Treemap) lewat GUI modern maupun CLI.
+A fast, standalone, native **Windows 10/11 desktop & CLI utility written in Rust** that unifies four everyday PC tools into a single lightweight executable:
 
----
+1. **Multi-Monitor Screen Brightness Control** — WMI (laptop panels), DDC/CI (external monitors), and safe Software Gamma fallback.
+2. **Windows System Volume & Mute Control** — Native Core Audio (`IAudioEndpointVolume`) that automatically tracks your active output device.
+3. **CCleaner+ Drive C: Quick Cleaner** — 15 safe & grouped Windows/Browser/App/GPU/Dev cache categories with expandable pre-clean file previews, Dry Run simulation, single-category clean, and 1-click Administrator elevation.
+4. **WizTree Pro Disk Space Analyzer** — Direct NTFS `$MFT` Turbo scanner (plus parallel Win32 `FindFirstFileExW` fallback), instant `<1 ms` folder drill-down, drive-wide File View search, File Types breakdown, Interactive Squarified Treemap, safe Move to Recycle Bin, and Open in Explorer.
 
-## Features / Fitur
-
-- **Multi-monitor & multi-backend brightness control**:
-  1. **WMI (`root\WMI`)** — Hardware backlight control for built-in laptop/integrated displays (`WmiMonitorBrightness` / `WmiMonitorBrightnessMethods`).
-  2. **DDC/CI (`dxva2`)** — Hardware brightness control for external monitors connected via HDMI, DisplayPort, or USB-C (`GetMonitorBrightness` / `SetMonitorBrightness`).
-  3. **Software Gamma Fallback (`gdi32` / ColorSystem)** — Automatic fallback via `GetDeviceGammaRamp` / `SetDeviceGammaRamp` when a monitor does not expose WMI or DDC/CI, with a safe minimum luminance floor (~22% physical sRGB luminance at `0%`) so the screen never goes completely black and works cleanly on stock Windows, plus one-click / CLI reset back to 100% linear gamma.
-- **Windows System Volume Control (Core Audio)**:
-  - Controls the active default Windows audio output device (`IMMDeviceEnumerator` + `IAudioEndpointVolume` + `IPropertyStore`), automatically following output device switches (Speakers, Headphones, HDMI TV, etc.).
-  - Supports master volume (`0–100%`), mute/unmute/toggle-mute, and live active device display.
-- **CCleaner+ Drive C: Cleaner**:
-  - Organizes **15 real Windows junk targets** into **Windows System**, **Browsers & Apps**, and **GPU & Developer** groups: User Temp, Windows Temp, Recycle Bin (`SHQueryRecycleBinW` / `SHEmptyRecycleBinW`), Windows Update & Delivery Optimization cache, Windows Internet/INetCache, Thumbnail/Icon Cache, Crash Dumps/WER/`LiveKernelReports`/`MEMORY.DMP`, Windows & UWP Temp Logs, Defender History & Font Cache, DirectX Shader Cache, Browser Caches only (Chrome, Edge, Brave, Vivaldi, Opera, Arc, Firefox — never touches bookmarks/passwords/cookies/history), Desktop App Caches (Discord, Spotify, Slack, Teams, VS Code, Cursor, Windsurf, Steam, Epic, Telegram, Adobe), GPU Shader Caches, and optional Advanced / Developer caches (npm, Yarn, pnpm, Bun, pip, uv, Cargo, NuGet, Go build, Deno, Gradle, Prefetch).
-  - **Expandable Pre-Clean Preview & Single-Category Control**: click any row or `>` to inspect top largest files/subfolders before cleaning, filter categories or hide empty (`0 B`) rows, run **Dry Run** simulations, clean a single category (`Clean This`), or safely move individual previewed junk files to Recycle Bin.
-  - **Smart Administrator Mode**: one-click **Relaunch as Admin** preserves your active tab (`--tab cleaner` / `--tab wiztree`), unlocks Direct NTFS MFT Turbo + protected Windows caches, and displays a dismissible post-clean report card with exact freed bytes, skipped counts, and updated Drive C: free space.
-- **WizTree Pro Disk Space Analyzer**:
-  - **Direct NTFS MFT Turbo Engine**: when elevated on NTFS volumes, reads `$MFT` extents directly via Win32 `FSCTL_GET_NTFS_VOLUME_DATA` + `$DATA` runlist decoding and parses records in parallel with `rayon` for WizTree-class scan speeds; automatically falls back to multi-threaded Win32 `FindFirstFileExW` (`FindExInfoBasic` + `FIND_FIRST_EX_LARGE_FETCH`) when non-elevated or scanning subfolders/non-NTFS drives.
-  - **3 WizTree Views + Interactive Squarified Treemap**:
-    - **Tree View**: instant (`<1ms`) folder drill-down, breadcrumb navigation, size/allocated columns, and per-row Open / Recycle actions.
-    - **File View**: instant search across the entire scanned drive supporting substrings and `*.ext` wildcards, extension filter, and largest-files ranking.
-    - **File Types**: extension-by-extension space breakdown color-coded by file category (`Video`, `Audio`, `Image`, `Archive`, `Executable`, `Document`, `Code`, `Disk Image`, `System`, `Other`).
-    - **Interactive Squarified Treemap**: click to drill down, hover for details, and click file types to highlight.
-  - Safe **Move to Recycle Bin** (`SHFileOperationW` with `FOF_ALLOWUNDO` + strict protected-root rails) and one-click **Open in Explorer**.
-- **Smart Windows Console Handling**:
-  - Keeps the standard console subsystem so CLI commands work synchronously with full stdout/stderr/pipe/exit-code support in PowerShell and Command Prompt, while automatically detaching its console (`FreeConsole`) when double-clicked directly from Explorer into GUI mode.
+> **Ringkasan (Bahasa Indonesia):** Utilitas Windows ringan berbasis Rust (1 file `.exe` portable) untuk mengatur kecerahan banyak layar, volume sistem, pembersihan sampah Drive `C:` ala **CCleaner+**, serta analisis ruang disk super cepat ala **WizTree** lengkap dengan **Direct NTFS `$MFT`**, **Treemap interaktif**, tombol **Open Folder**, dan mode **Administrator 1-klik** — tersedia melalui GUI modern maupun CLI.
 
 ---
 
-## Build & Run
+## Table of Contents
 
-Requires Rust (`cargo` / `rustc`) on Windows:
+- [Download & Installation](#download--installation)
+- [Features Deep Dive](#features-deep-dive)
+  - [1. Multi-Monitor Brightness Control](#1-multi-monitor-brightness-control)
+  - [2. Windows System Volume (Core Audio)](#2-windows-system-volume-core-audio)
+  - [3. CCleaner+ Drive C: Quick Cleaner](#3-ccleaner-drive-c-quick-cleaner)
+  - [4. WizTree Pro Disk Analyzer & Treemap](#4-wiztree-pro-disk-analyzer--treemap)
+- [Administrator Mode & NTFS MFT Turbo](#administrator-mode--ntfs-mft-turbo)
+- [GUI Keyboard Shortcuts](#gui-keyboard-shortcuts)
+- [CLI Reference](#cli-reference)
+- [Safety & Privacy Guarantees](#safety--privacy-guarantees)
+- [Architecture & Project Layout](#architecture--project-layout)
+- [Building from Source](#building-from-source)
+- [Automated CI & GitHub Releases](#automated-ci--github-releases)
+- [Changelog](#changelog)
+
+---
+
+## Download & Installation
+
+### Option 1: Portable Binary (Recommended)
+
+Download the latest release from [**GitHub Releases**](https://github.com/dwirx/lumina-pro/releases):
+
+- `LuminaPro-vX.Y.Z-windows-x86_64.exe` — double-click to run directly (no installer, no runtime dependencies).
+- `LuminaPro-vX.Y.Z-windows-x86_64.zip` — portable archive containing `LuminaPro.exe`, `README.md`, and `CHANGELOG.md`.
+- `SHA256SUMS.txt` — verify download integrity with PowerShell:
 
 ```powershell
-# Run GUI (debug)
-cargo run
+Get-FileHash .\LuminaPro-v0.1.0-windows-x86_64.exe -Algorithm SHA256
+```
 
-# Build optimized release binary
+### Option 2: Build from Source
+
+Requires **Rust 1.80+** (`rustc` & `cargo`) on Windows 10/11:
+
+```powershell
+git clone https://github.com/dwirx/lumina-pro.git
+cd lumina-pro
 cargo build --release
-
-# Run release GUI (or jump directly to Quick Cleaner / WizTree tab)
 .\target\release\win-brightness.exe
-.\target\release\win-brightness.exe --tab cleaner
-.\target\release\win-brightness.exe --tab wiztree
 ```
 
 ---
 
-## CLI Usage / Penggunaan CLI
+## Features Deep Dive
 
-Running with **no arguments** opens the GUI. Passing flags runs in CLI mode:
+### 1. Multi-Monitor Brightness Control
 
-### Status & Brightness
+Automatically detects every active Windows display and binds the optimal control backend without double-listing:
+
+| Method | Windows API | Target Displays | Notes |
+| --- | --- | --- | --- |
+| **WMI** | `root\WMI` (`WmiMonitorBrightness` & `WmiMonitorBrightnessMethods`) | Built-in laptop / integrated panels | Hardware backlight control with EDID friendly names. |
+| **DDC/CI** | `dxva2` (`GetMonitorBrightness` / `SetMonitorBrightness`) | External monitors (HDMI / DP / USB-C) | Hardware OSD brightness (ensure DDC/CI is enabled in monitor OSD). |
+| **Software Gamma** | `gdi32` (`GetDeviceGammaRamp` / `SetDeviceGammaRamp`) | TVs, monitors without DDC/CI, virtual displays | Safe floor (`MIN_GAMMA_SCALE = 0.50`, ~22% physical sRGB luminance at `0%`) compatible with stock Windows `win32k`, exact readback, plus 1-click **Reset Gamma**. |
+
+- **Non-blocking 60 FPS UI**: slider drags are coalesced in a dedicated background `control-worker` thread so DDC/CI or WMI latency never stalls rendering.
+- **Quick Brightness Presets**: `Night (20%)`, `Dim (45%)`, `Normal (75%)`, `Full (100%)`.
+- **Sync All Monitors**: toggleable master brightness slider across multiple displays.
+- **Background OS Sync**: gently syncs every ~2 seconds when idle so laptop `Fn` keys or Windows Quick Settings stay aligned.
+
+---
+
+### 2. Windows System Volume (Core Audio)
+
+- Uses native **Windows Core Audio** (`IMMDeviceEnumerator` -> `GetDefaultAudioEndpoint(eRender, eConsole)` -> `IAudioEndpointVolume` + `IPropertyStore`).
+- Dynamically resolves the active default output device on every operation — switching between Speakers, Headphones, and HDMI TV audio works seamlessly with zero stale COM handles.
+- Zero-drift nearest-integer scalar conversion (`0..=100%`), Mute/Unmute/Toggle Mute, dynamic vector speaker icon (slash when muted, 1–3 sound waves by level), and anti-pop volume-before-unmute ordering when dragging volume out of mute.
+
+---
+
+### 3. CCleaner+ Drive C: Quick Cleaner
+
+Scans **15 dynamic Windows cleanup categories** in parallel and organizes them into 3 collapsible groups with inline pre-clean inspection:
+
+| Category ID | Group | Default Tier | Admin Hint | What Is Cleaned |
+| --- | --- | --- | --- | --- |
+| `user-temp` | Windows System | Safe | No | `%TEMP%` and `%LOCALAPPDATA%\Temp` |
+| `win-temp` | Windows System | Safe | Yes | `C:\Windows\Temp` |
+| `recycle-bin` | Windows System | Safe | No | Windows Recycle Bin (`SHQueryRecycleBinW` / `SHEmptyRecycleBinW`) |
+| `win-update-cache` | Windows System | Safe | Yes | `SoftwareDistribution\Download` & Delivery Optimization caches |
+| `inet-cache` | Windows System | Safe | No | Windows `INetCache` & Temporary Internet Files |
+| `thumb-cache` | Windows System | Safe | No | Explorer `thumbcache_*.db` & `iconcache_*.db` |
+| `crash-wer` | Windows System | Safe | Yes | `CrashDumps`, WER reports, `Minidump`, `LiveKernelReports`, `MEMORY.DMP` |
+| `win-logs` | Windows System | Safe | Yes | CBS/DISM/WindowsUpdate logs, `Panther`, `Debug`, UWP `TempState` & `AC\INetCache` |
+| `win-defender-font-cache` | Windows System | Safe | Yes | Defender scan history cache & Windows `FontCache` |
+| `directx-cache` | Windows System | Safe | No | `%LOCALAPPDATA%\D3DSCache` |
+| `prefetch` | Windows System | Advanced | Yes | `C:\Windows\Prefetch` (rebuilt by Windows) |
+| `browser-cache` | Browsers & Apps | Safe | No | **Caches only** (`Cache`, `Code Cache`, `GPUCache`, `Dawn*`, `Service Worker\CacheStorage`) for Chrome, Edge, Brave, Vivaldi, Opera/GX, Arc & Firefox |
+| `app-caches` | Browsers & Apps | Safe | No | Safe caches for Discord (Stable/Canary/PTB), Spotify, Slack, Teams, VS Code, Cursor, Windsurf, Antigravity, Steam, Epic Games, Telegram & Adobe Media Cache |
+| `gpu-shader-cache` | GPU & Developer | Safe | No | NVIDIA (`DXCache`, `GLCache`, `NV_Cache`), AMD (`DxCache`, `DxcCache`, `GLCache`), Intel (`ShaderCache`) |
+| `dev-caches` | GPU & Developer | Advanced | No | npm, Yarn, pnpm, Bun, pip, uv, Cargo registry cache, NuGet, Go build, Deno & Gradle caches |
+
+**Quick Cleaner GUI capabilities:**
+- **Expandable Pre-Clean Preview**: click any category row or `>` to view the top 15 largest files/folders inside that category before cleaning.
+- **Per-Item & Single-Category Control**: `Open` (highlight in Explorer) or safely `Recycle` individual previewed files, or click **`Clean This`** to clean just one category.
+- **Filter, Hide Empty & Group Toggles**: real-time filter box across categories & preview filenames, `Hide Empty` toggle, `Expand/Collapse Previews`, and per-group `Select` / `Clear`.
+- **Dry Run Simulation & Post-Clean Report Card**: test exact deletable/locked counts with **Dry Run**, then review freed bytes, deleted files/folders, skipped count, duration, and updated `C:\` free space in a dismissible report banner.
+
+---
+
+### 4. WizTree Pro Disk Analyzer & Treemap
+
+Built for maximum Windows scanning speed and visual clarity:
+
+- **Clickable 4-Column Drive Strip**: displays all mounted drives (`C:\` first) with color-coded usage bars (`<70%` emerald, `70–85%` amber, `>85%` coral). Click any drive card to immediately analyze it in WizTree, or click **`Open`** to open it in Windows Explorer.
+- **Hybrid Dual-Speed Engine**:
+  - **NTFS MFT Turbo (`src/cleaner/mft.rs`)**: when running as Administrator on an NTFS volume, opens `\\.\X:`, queries `FSCTL_GET_NTFS_VOLUME_DATA`, decodes `$MFT` record 0's multi-extent `$DATA` runlist, streams aligned multi-megabyte chunks, applies bounds-checked USA sector fixups, and decodes records in parallel with `rayon` (~80k–100k+ files/sec on NVMe SSDs!).
+  - **Win32 Parallel (`src/cleaner/scanner.rs`)**: when non-elevated or scanning subfolders/non-NTFS drives, uses `FindFirstFileExW` with `FindExInfoBasic` + `FIND_FIRST_EX_LARGE_FETCH` + `rayon` work stealing (reading file sizes & attributes directly from `WIN32_FIND_DATAW` with zero extra `stat()` syscalls).
+- **3 Synchronized WizTree Views + Interactive Squarified Treemap**:
+  - **Tree View**: breadcrumb bar, `Up` (`Backspace`), folder filter, `<1 ms` drill-down, proportional size bars, `Open`, and safe 2-step `Recycle`.
+  - **File View**: instant search across every scanned file on the drive supporting substrings and wildcards (`*.mp4`, `*.iso`, `*.zip`), sorted largest-first, with `Copy`, `Open`, and `Recycle`.
+  - **File Types**: ranked extension breakdown color-coded across 10 file categories (`Video`, `Audio`, `Image`, `Archive`, `Executable`, `Document`, `Code`, `Disk Image`, `System`, `Other`). Click any extension to filter File View & highlight matching blocks in the Treemap.
+  - **Interactive Squarified Treemap**: Bruls-Huizing-van Wijk layout synced with the current directory and filters — hover for rich tooltips, single-click to select, double-click folders to drill down, right-click for `Open in Explorer` / `Copy Path` / `Move to Recycle Bin`.
+
+---
+
+## Administrator Mode & NTFS MFT Turbo
+
+Lumina Pro works out of the box without Administrator rights, and offers **1-click UAC elevation** whenever you want maximum cleaning power and MFT Turbo speed:
+
+| Capability | Standard Mode | Administrator Mode |
+| --- | --- | --- |
+| Brightness (WMI, DDC/CI, Gamma) & Volume | Full | Full |
+| User Temp, Browser, App, GPU, Dev Caches, Recycle Bin | Full | Full |
+| Protected Windows System Caches (`Windows\Temp`, `SoftwareDistribution`, `CBS`, `Prefetch`, `MEMORY.DMP`, `FontCache`) | Partial (locked items safely skipped) | **Full cleaning unlocked** |
+| Disk Analyzer Engine | `Win32 Parallel` (`FindFirstFileExW`) | **`NTFS MFT Turbo` (direct `$MFT` read)** |
+
+Clicking **`Relaunch as Admin`** (in the top status bar, Quick Cleaner banner, or WizTree toolbar) triggers Windows UAC (`ShellExecuteW("runas")`) and automatically passes `--tab cleaner` or `--tab wiztree` so the elevated window reopens directly on your active tab.
+
+---
+
+## GUI Keyboard Shortcuts
+
+| Shortcut | Context | Action |
+| --- | --- | --- |
+| `Ctrl+1` | Global | Switch to **Controls** tab (Brightness & Volume) |
+| `Ctrl+2` | Global | Switch to **Disk & Cleaner** tab |
+| `R` | Global (when not typing) | Refresh active tab (displays/audio, junk scan, or current drive scan) |
+| `Up` / `Right` | Controls tab | Increase brightness by `+5%` |
+| `Down` / `Left` | Controls tab | Decrease brightness by `-5%` |
+| `1` / `2` / `3` / `4` | Controls tab | Apply brightness preset (`20%` / `45%` / `75%` / `100%`) |
+| `Shift+Up` / `PageUp` | Controls tab | Increase system volume by `+5%` |
+| `Shift+Down` / `PageDown` | Controls tab | Decrease system volume by `-5%` |
+| `M` | Controls tab | Toggle audio Mute / Unmute |
+| `Backspace` | WizTree Analyzer | Navigate up one parent folder |
+
+---
+
+## CLI Reference
+
+Running `win-brightness.exe` with **no arguments** opens the GUI (and automatically detaches the stray console via `FreeConsole` when double-clicked from Explorer). Passing flags runs synchronously in PowerShell / Command Prompt with full stdout/stderr and exit codes.
+
+### Launch GUI on a Specific Tab
 
 ```powershell
-# List all detected monitors and active audio status
-win-brightness --list
-win-brightness --status
+win-brightness.exe                  # Open GUI (default Controls tab)
+win-brightness.exe --tab controls   # Open GUI on Controls tab
+win-brightness.exe --tab cleaner    # Open GUI directly on CCleaner+ Quick Cleaner
+win-brightness.exe --tab wiztree    # Open GUI directly on WizTree Analyzer
+```
 
-# Get current brightness (all monitors, or a specific monitor by ID or index)
-win-brightness --get
-win-brightness --get --monitor 0
-win-brightness --get --monitor ddc-0
+### Displays & Brightness
 
-# Set brightness (0..=100) for all monitors or a single monitor
-win-brightness --set 75
-win-brightness --set 40 --monitor 0
-win-brightness --set 60 --monitor wmi-0
-
-# Increase or decrease brightness by 1..=100 percentage points
-win-brightness --inc 10
-win-brightness --dec 10 --monitor 1
-
-# Reset software gamma ramps back to 100% identity
-win-brightness --reset
+```powershell
+win-brightness.exe --list                     # List displays & audio status
+win-brightness.exe --status                   # Full status of displays & audio
+win-brightness.exe --get                      # Read brightness of all monitors
+win-brightness.exe --get --monitor 0          # Read brightness by 0-based index
+win-brightness.exe --get --monitor wmi-0      # Read brightness by monitor ID
+win-brightness.exe --set 75                   # Set all monitors to 75%
+win-brightness.exe --set 40 --monitor 0       # Set monitor 0 to 40%
+win-brightness.exe --inc 10                   # Increase brightness by 10%
+win-brightness.exe --dec 10 --monitor 1       # Decrease monitor 1 by 10%
+win-brightness.exe --reset                    # Reset software gamma ramps to 100%
 ```
 
 ### System Volume & Mute
 
 ```powershell
-# Get current master volume, mute state, and active output device
-win-brightness --volume-get
-
-# Set master volume (0..=100)
-win-brightness --volume-set 65
-
-# Increase or decrease master volume by 1..=100 percentage points
-win-brightness --volume-inc 5
-win-brightness --volume-dec 5
-
-# Mute, unmute, or toggle mute
-win-brightness --mute
-win-brightness --unmute
-win-brightness --toggle-mute
-
-# Combine volume + mute or brightness + volume in one command
-win-brightness --volume-set 50 --unmute
-win-brightness --set 70 --volume-set 40
+win-brightness.exe --volume-get               # Show volume %, mute state, and active device
+win-brightness.exe --volume-set 65            # Set master volume to 65%
+win-brightness.exe --volume-inc 5             # Increase volume by 5%
+win-brightness.exe --volume-dec 5             # Decrease volume by 5%
+win-brightness.exe --mute                     # Mute active output device
+win-brightness.exe --unmute                   # Unmute active output device
+win-brightness.exe --toggle-mute              # Toggle mute state
+win-brightness.exe --set 70 --volume-set 50   # Combine brightness & volume in one call
 ```
 
-### Drives, CCleaner+ & WizTree Pro CLI
+### Drives, CCleaner+ & WizTree Pro
 
 ```powershell
-# List all mounted Windows drives with used/free/total space and usage bar
-win-brightness --drives
+# Drives overview
+win-brightness.exe --drives
 
-# Scan all Drive C: cleanup categories grouped by section (Windows System, Browsers & Apps, GPU & Developer)
-win-brightness --clean-scan
+# CCleaner+ Quick Cleaner
+win-brightness.exe --clean-scan                         # Grouped reclaimable space scan
+win-brightness.exe --clean-details browser-cache        # Preview top 15 largest items in a category
+win-brightness.exe --clean-run --dry-run                # Safe simulation (no files deleted)
+win-brightness.exe --clean-run                          # Clean Safe categories
+win-brightness.exe --clean-run --include-dev            # Clean Safe + Advanced/Developer caches
 
-# Inspect largest files/subfolders inside a specific cleanup category
-win-brightness --clean-details user-temp
-win-brightness --clean-details browser-cache
+# WizTree Pro Disk Analysis
+win-brightness.exe --analyze                            # Analyze C:\ (NTFS MFT Turbo if Admin)
+win-brightness.exe --analyze D:\Projects                # Analyze any drive or subfolder
+win-brightness.exe --top-files C:\ --limit 25           # Top 25 largest files on C:\
+win-brightness.exe --top-files C:\Users --filter "*.mp4" --limit 20
+win-brightness.exe --top-files E:\ --ext iso --limit 10
+win-brightness.exe --file-types C:\                     # Extension breakdown by total size
 
-# Preview Safe cleanup without deleting any files (dry run)
-win-brightness --clean-run --dry-run
+# Open directly in Windows Explorer
+win-brightness.exe --open C:\Windows\Temp
+win-brightness.exe --open recycle-bin
 
-# Run cleanup on Safe categories (add --include-dev to include Advanced / Developer caches)
-win-brightness --clean-run
-win-brightness --clean-run --include-dev --dry-run
-
-# WizTree Disk Analyzer: top folders + top file extensions + engine & speed (defaults to C:\)
-win-brightness --analyze
-win-brightness --analyze C:\Users
-
-# WizTree File View: find largest files with optional wildcard/substring & extension filters
-win-brightness --top-files
-win-brightness --top-files C:\Users --filter "*.mp4" --limit 20
-win-brightness --top-files E:\ --ext iso --limit 10
-
-# WizTree File Types: breakdown of disk usage by extension (defaults to C:\)
-win-brightness --file-types
-win-brightness --file-types C:\Windows
-
-# Open any folder, file, or Recycle Bin directly in Windows Explorer
-win-brightness --open C:\Windows\Temp
-win-brightness --open recycle-bin
-
-# Show full CLI help
-win-brightness --help
+# Full CLI help
+win-brightness.exe --help
 ```
 
 ---
 
-## Architecture Overview
+## Safety & Privacy Guarantees
 
-| Subsystem | API / Engine | Notes |
-| --- | --- | --- |
-| Brightness (Internal) | **WMI** (`root\WMI`) | Direct laptop backlight control (`WmiMonitorBrightness`). |
-| Brightness (External) | **DDC/CI** (`dxva2`) | Hardware OSD brightness. Ensure **DDC/CI** is enabled in your monitor's OSD menu. |
-| Brightness (Fallback) | **Software Gamma** (`gdi32` / ColorSystem) | Safe GDI gamma ramp with a visible minimum floor (~22% physical luminance at `0%`). |
-| System Volume | **Core Audio** (`IMMDeviceEnumerator` / `IAudioEndpointVolume`) | Dynamically tracks the current default console render device. |
-| Direct NTFS MFT Turbo | **Win32 IOCTL** (`FSCTL_GET_NTFS_VOLUME_DATA` + `$MFT` runlist + `rayon`) | Ultra-fast direct MFT record reader when elevated on NTFS roots; falls back seamlessly to Win32 Parallel. |
-| Win32 Parallel Scanner & Cleaner | **`FindFirstFileExW`** (`FindExInfoBasic` + `LARGE_FETCH`) + `rayon` + `SHQueryRecycleBinW` / `SHEmptyRecycleBinW` / `SHFileOperationW` | Skips reparse points/junctions to prevent cycles, handles locked files gracefully, and builds an instant drill-down `DiskTree`. |
+- **Strict Reparse-Point / Junction Safety**: both the scanner and deletion engine skip `FILE_ATTRIBUTE_REPARSE_POINT` (symlinks, NTFS junctions, mount points) — preventing circular directory loops and ensuring cleanup never follows a junction outside a target folder.
+- **Protected System Root Rails**: `is_protected_root()` unconditionally refuses to clean or recycle drive roots (`C:\`), `C:\Windows`, `C:\Windows\System32`, `C:\Windows\SysWOW64`, `C:\Users`, `C:\Program Files`, `C:\Program Files (x86)`, `C:\ProgramData`, and user profile roots.
+- **Caches-Only Browser & App Rules**: browser and desktop app cleaners strictly target disposable cache/shader/log directories and **never** touch bookmarks, saved passwords, cookies, history, extensions, or user documents.
+- **Nested Path Deduplication**: `dedup_nested_paths()` strips overlapping descendant paths before parallel cleanup to eliminate race conditions and double-counting.
+- **Two-Step Confirmation & Undoable Recycle**: GUI cleanup requires explicit 2-step confirmation (`Clean Selected` -> `Confirm Clean`), and WizTree/preview file removal moves files to the **Windows Recycle Bin** (`SHFileOperationW` with `FOF_ALLOWUNDO`) rather than permanently erasing them.
+- **100% Offline & Local**: zero telemetry, zero network requests, zero background services.
 
 ---
 
-## Running Tests
+## Architecture & Project Layout
+
+```text
+src/
+├── main.rs                  # Entry point, lazy CLI backends, smart FreeConsole detach
+├── types.rs                 # Shared data contracts, FileCategory classifier, format_bytes
+├── cli.rs                   # Full clap CLI parser, command handlers & mock-tested suites
+├── backend/
+│   ├── mod.rs               # BrightnessManager aggregation & display deduplication
+│   ├── wmi.rs               # root\WMI COM laptop backlight control (RAII ComGuard)
+│   ├── ddcci.rs             # dxva2 physical monitor DDC/CI brightness (RAII guard)
+│   ├── gamma.rs             # Safe GDI gamma ramp fallback (0.50 floor, exact readback)
+│   └── audio.rs             # Dynamic Windows Core Audio endpoint volume & mute control
+├── cleaner/
+│   ├── mod.rs               # Public cleaner & disk analyzer facade
+│   ├── drives.rs            # Drive enumeration, Explorer launcher, UAC relaunch, Recycle Bin
+│   ├── mft.rs               # Direct NTFS $MFT volume reader (IOCTL + USA fixup + rayon)
+│   ├── scanner.rs           # Hybrid MFT + Win32 FindFirstFileExW parallel DiskTree engine
+│   └── targets.rs           # 15 CCleaner+ categories, top-item sampling & parallel cleaner
+└── ui/
+    ├── mod.rs               # eframe/wgpu (DX12) viewport & --tab initialization
+    ├── theme.rs             # Windows 11 dark-slate palette & vector painter icons/controls
+    ├── app.rs               # Main Lumina Pro shell, Controls 2-column dashboard & worker
+    ├── cleaner_tab.rs       # Admin bar, 4-drive strip, CCleaner+ grouped expandable cleaner
+    ├── wiztree_view.rs      # WizTree Tree View, File View search, File Types & telemetry
+    └── treemap.rs           # Interactive Bruls-Huizing-van Wijk Squarified Treemap
+```
+
+---
+
+## Building from Source
 
 ```powershell
-cargo test
+# Run all unit tests (85 tests covering backend, MFT parser, cleaner safety, CLI & UI)
+cargo test --all-targets
+
+# Lint with Clippy (zero warnings policy)
+cargo clippy --all-targets -- -D warnings
+
+# Build optimized release executable (opt-level = 3, thin LTO, stripped)
+cargo build --release
 ```
+
+---
+
+## Automated CI & GitHub Releases
+
+This repository includes two ready-to-use GitHub Actions workflows in [`.github/workflows/`](.github/workflows):
+
+1. **Continuous Integration ([`ci.yml`](.github/workflows/ci.yml))**:
+   - Runs automatically on every push and pull request to `main` on `windows-latest`.
+   - Executes `cargo test --all-targets`, `cargo clippy --all-targets -- -D warnings`, and `cargo build --release --locked`, and uploads `win-brightness.exe` as a build artifact.
+2. **Automated Release Builder ([`release.yml`](.github/workflows/release.yml))**:
+   - **Tag trigger**: push any `v*` tag to automatically test, lint, build `x86_64-pc-windows-msvc`, package portable `.exe` + `.zip` + `SHA256SUMS.txt`, extract release notes from `CHANGELOG.md`, and publish a GitHub Release:
+     ```powershell
+     git tag v0.1.0
+     git push origin v0.1.0
+     ```
+   - **Manual trigger**: run **Actions -> Release -> Run workflow** directly from GitHub and enter a tag (e.g. `v0.1.1`).
+
+---
+
+## Changelog
+
+See [CHANGELOG.md](CHANGELOG.md) for the complete version history and detailed release notes.
