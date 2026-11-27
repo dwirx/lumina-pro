@@ -408,7 +408,17 @@ pub struct BrightnessApp {
 }
 
 impl BrightnessApp {
+    #[allow(dead_code)]
     pub fn new(brightness: BrightnessManager, audio_mgr: AudioManager, ctx: Context) -> Self {
+        Self::new_with_tab(brightness, audio_mgr, ctx, None)
+    }
+
+    pub fn new_with_tab(
+        brightness: BrightnessManager,
+        audio_mgr: AudioManager,
+        ctx: Context,
+        initial_tab_arg: Option<&str>,
+    ) -> Self {
         let monitors = brightness.monitors().to_vec();
         let audio = audio_mgr.info().cloned();
         let master_brightness = compute_average_brightness(&monitors);
@@ -417,8 +427,8 @@ impl BrightnessApp {
 
         let worker = ControlWorker::spawn(brightness, audio_mgr, ctx);
         let initial_env = std::env::var("LUMINA_INITIAL_TAB").ok();
-        let (active_tab, initial_sub_view, initial_scan_path) =
-            parse_initial_tab(initial_env.as_deref());
+        let chosen_tab = initial_tab_arg.or(initial_env.as_deref());
+        let (active_tab, initial_sub_view, initial_scan_path) = parse_initial_tab(chosen_tab);
         let mut cleaner_tab = CleanerTab::new();
         cleaner_tab.set_initial_view(initial_sub_view, initial_scan_path);
 

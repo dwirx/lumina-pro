@@ -207,7 +207,7 @@ fn run() -> anyhow::Result<()> {
         detach_console_if_sole_owner();
         let brightness = BrightnessManager::new();
         let audio = AudioManager::new();
-        ui::run_gui(brightness, audio)
+        ui::run_gui_with_tab(brightness, audio, args.tab.as_deref())
     }
 }
 

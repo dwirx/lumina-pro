@@ -63,12 +63,49 @@ fn dedup_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
     out
 }
 
+/// Removes exact duplicates AND any descendant path whose ancestor directory is already present,
+/// preventing parallel deletion races and double-counted freed bytes.
+fn dedup_nested_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut unique = dedup_paths(paths);
+    unique.sort_by_key(|p| p.to_string_lossy().len());
+
+    let mut kept: Vec<(PathBuf, String)> = Vec::with_capacity(unique.len());
+    for path in unique {
+        let lower = path
+            .to_string_lossy()
+            .trim_end_matches('\\')
+            .to_ascii_lowercase();
+        let is_nested = kept.iter().any(|(_, parent_lower)| {
+            lower == *parent_lower
+                || (lower.starts_with(parent_lower.as_str())
+                    && lower.as_bytes().get(parent_lower.len()) == Some(&b'\\'))
+        });
+        if !is_nested {
+            kept.push((path, lower));
+        }
+    }
+    kept.into_iter().map(|(p, _)| p).collect()
+}
+
+fn nearest_existing_path(path: PathBuf) -> PathBuf {
+    let mut cur = path.as_path();
+    loop {
+        if cur.exists() {
+            return cur.to_path_buf();
+        }
+        match cur.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() && parent != cur => cur = parent,
+            _ => return path,
+        }
+    }
+}
+
 fn first_existing_or(paths: &[PathBuf], fallback: PathBuf) -> PathBuf {
     paths
         .iter()
         .find(|p| p.exists())
         .cloned()
-        .unwrap_or(fallback)
+        .unwrap_or_else(|| nearest_existing_path(fallback))
 }
 
 /// Discovers Chromium-family browser cache directories across all profiles (Default, Profile *),
@@ -78,7 +115,12 @@ fn collect_chromium_caches(user_data_dir: &Path, out: &mut Vec<PathBuf>) {
         return;
     }
 
-    for top_cache in ["ShaderCache", "GrShaderCache"] {
+    for top_cache in [
+        "ShaderCache",
+        "GrShaderCache",
+        "GraphiteDawnCache",
+        "Crashpad\\reports",
+    ] {
         let candidate = user_data_dir.join(top_cache);
         if candidate.is_dir() {
             out.push(candidate);
@@ -105,7 +147,17 @@ fn collect_chromium_caches(user_data_dir: &Path, out: &mut Vec<PathBuf>) {
         }
 
         let profile_dir = entry.path();
-        for sub in ["Cache", "Code Cache", "GPUCache", "DawnCache", "GrShaderCache"] {
+        for sub in [
+            "Cache",
+            "Code Cache",
+            "GPUCache",
+            "DawnCache",
+            "DawnGraphiteCache",
+            "DawnWebGPUCache",
+            "GrShaderCache",
+            r"Service Worker\CacheStorage",
+            r"Service Worker\ScriptCache",
+        ] {
             let candidate = profile_dir.join(sub);
             if candidate.is_dir() {
                 out.push(candidate);
@@ -114,7 +166,7 @@ fn collect_chromium_caches(user_data_dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Discovers all browser cache directories (Chrome, Edge, Brave, Vivaldi, Opera, Firefox).
+/// Discovers all browser cache directories (Chrome, Edge, Brave, Vivaldi, Opera, Arc, Firefox).
 fn discover_browser_caches(local_app_data: Option<&Path>) -> (PathBuf, Vec<PathBuf>) {
     let mut paths = Vec::new();
     let mut fallback_open = PathBuf::from(r"C:\Users");
@@ -127,6 +179,7 @@ fn discover_browser_caches(local_app_data: Option<&Path>) -> (PathBuf, Vec<PathB
             lad.join(r"Microsoft\Edge\User Data"),
             lad.join(r"BraveSoftware\Brave-Browser\User Data"),
             lad.join(r"Vivaldi\User Data"),
+            lad.join(r"Arc\User Data"),
         ];
         for root in &chromium_roots {
             collect_chromium_caches(root, &mut paths);
@@ -137,7 +190,12 @@ fn discover_browser_caches(local_app_data: Option<&Path>) -> (PathBuf, Vec<PathB
             lad.join(r"Opera Software\Opera GX Stable"),
         ] {
             if opera_dir.is_dir() {
-                for sub in ["Cache", "Code Cache", "GPUCache"] {
+                for sub in [
+                    "Cache",
+                    "Code Cache",
+                    "GPUCache",
+                    r"Service Worker\CacheStorage",
+                ] {
                     let candidate = opera_dir.join(sub);
                     if candidate.is_dir() {
                         paths.push(candidate);
@@ -167,13 +225,14 @@ fn discover_browser_caches(local_app_data: Option<&Path>) -> (PathBuf, Vec<PathB
         }
     }
 
-    let paths = dedup_paths(paths);
+    let paths = dedup_nested_paths(paths);
     let open_path = first_existing_or(&paths, fallback_open);
     (open_path, paths)
 }
 
 /// Discovers safe desktop application cache directories (Discord, Spotify, Slack, Teams,
-/// VS Code, Steam) — strictly caches & logs only, never logins, settings, or game saves.
+/// VS Code, Cursor, Windsurf, Antigravity, Steam, Epic Games, Telegram, Adobe) —
+/// strictly caches & logs only, never logins, settings, or game saves.
 fn discover_app_caches(
     local_app_data: Option<&Path>,
     app_data: Option<&Path>,
@@ -186,7 +245,17 @@ fn discover_app_caches(
 
     if let Some(ad) = app_data {
         // Electron/Chromium desktop apps under %APPDATA%
-        for app_root in ["discord", "Slack", r"Microsoft\Teams", "Code"] {
+        for app_root in [
+            "discord",
+            "discordcanary",
+            "discordptb",
+            "Slack",
+            r"Microsoft\Teams",
+            "Code",
+            "Cursor",
+            "Windsurf",
+            "Antigravity",
+        ] {
             let base = ad.join(app_root);
             if !base.is_dir() {
                 continue;
@@ -196,13 +265,28 @@ fn discover_app_caches(
                 "Code Cache",
                 "GPUCache",
                 "DawnCache",
+                "DawnGraphiteCache",
+                "DawnWebGPUCache",
                 "CachedData",
+                "CachedExtensionVSIXs",
                 "logs",
             ] {
                 let candidate = base.join(sub);
                 if candidate.is_dir() {
                     paths.push(candidate);
                 }
+            }
+        }
+
+        // Telegram Desktop media cache & Adobe media cache (strictly cache folders)
+        for rel in [
+            r"Telegram Desktop\tdata\user_data\cache",
+            r"Adobe\Common\Media Cache Files",
+            r"Adobe\Common\Media Cache",
+        ] {
+            let p = ad.join(rel);
+            if p.is_dir() {
+                paths.push(p);
             }
         }
     }
@@ -220,8 +304,13 @@ fn discover_app_caches(
         if teams_pkg.is_dir() {
             paths.push(teams_pkg);
         }
-        // Steam CEF browser cache
-        for rel in [r"Steam\htmlcache", r"Steam\appcache\httpcache"] {
+        // Steam & Epic Games Launcher web caches
+        for rel in [
+            r"Steam\htmlcache",
+            r"Steam\appcache\httpcache",
+            r"EpicGamesLauncher\Saved\webcache",
+            r"EpicGamesLauncher\Saved\webcache_4430",
+        ] {
             let p = lad.join(rel);
             if p.is_dir() {
                 paths.push(p);
@@ -239,12 +328,12 @@ fn discover_app_caches(
         }
     }
 
-    let paths = dedup_paths(paths);
+    let paths = dedup_nested_paths(paths);
     let open_path = first_existing_or(&paths, fallback_open);
     (open_path, paths)
 }
 
-/// Discovers UWP package `TempState` folders under `%LOCALAPPDATA%\Packages\*\TempState`.
+/// Discovers UWP package `TempState` and `AC\INetCache` folders under `%LOCALAPPDATA%\Packages\*`.
 fn discover_uwp_temp_states(local_app_data: Option<&Path>) -> Vec<PathBuf> {
     let Some(lad) = local_app_data else {
         return Vec::new();
@@ -262,9 +351,11 @@ fn discover_uwp_temp_states(local_app_data: Option<&Path>) -> Vec<PathBuf> {
         if !ft.is_dir() || ft.is_symlink() {
             continue;
         }
-        let temp_state = entry.path().join("TempState");
-        if temp_state.is_dir() {
-            out.push(temp_state);
+        for rel in ["TempState", r"AC\INetCache"] {
+            let candidate = entry.path().join(rel);
+            if candidate.is_dir() {
+                out.push(candidate);
+            }
         }
     }
     out
@@ -306,8 +397,9 @@ fn discover_category_specs() -> Vec<CategorySpec> {
     let do_cache = sys_root.join(
         r"ServiceProfiles\NetworkService\AppData\Local\Microsoft\Windows\DeliveryOptimization\Cache",
     );
-    let wu_paths = dedup_paths(
-        [wu_download.clone(), do_cache]
+    let prog_do_cache = prog_data.join(r"Microsoft\Windows\DeliveryOptimization\Cache");
+    let wu_paths = dedup_nested_paths(
+        [wu_download.clone(), do_cache, prog_do_cache]
             .into_iter()
             .filter(|p| p.is_dir())
             .collect(),
@@ -329,7 +421,7 @@ fn discover_category_specs() -> Vec<CategorySpec> {
     }
     let thumb_paths = dedup_paths(thumb_paths);
 
-    // 6. Crash Dumps & Windows Error Reports
+    // 6. Crash Dumps & Windows Error Reports (incl. LiveKernelReports & MEMORY.DMP)
     let mut wer_paths = Vec::new();
     if let Some(lad) = &local_app_data {
         for rel in [
@@ -349,12 +441,17 @@ fn discover_category_specs() -> Vec<CategorySpec> {
         prog_data.join(r"Microsoft\Windows\WER\ReportArchive"),
         prog_data.join(r"Microsoft\Windows\WER\Temp"),
         sys_root.join("Minidump"),
+        sys_root.join("LiveKernelReports"),
     ] {
         if p.is_dir() {
             wer_paths.push(p);
         }
     }
-    let wer_paths = dedup_paths(wer_paths);
+    let mem_dump = sys_root.join("MEMORY.DMP");
+    if mem_dump.is_file() {
+        wer_paths.push(mem_dump);
+    }
+    let wer_paths = dedup_nested_paths(wer_paths);
     let wer_open = first_existing_or(
         &wer_paths,
         local_app_data
@@ -369,15 +466,56 @@ fn discover_category_specs() -> Vec<CategorySpec> {
     for p in [
         cbs_logs.clone(),
         sys_root.join(r"Logs\DISM"),
+        sys_root.join(r"Logs\WindowsUpdate"),
         sys_root.join("Panther"),
+        sys_root.join("Debug"),
     ] {
         if p.is_dir() {
             log_paths.push(p);
         }
     }
     log_paths.extend(discover_uwp_temp_states(local_app_data.as_deref()));
-    let log_paths = dedup_paths(log_paths);
+    let log_paths = dedup_nested_paths(log_paths);
     let logs_open = first_existing_or(&log_paths, cbs_logs);
+
+    // 7b. Windows Internet & WebView Cache (INetCache)
+    let mut inet_paths = Vec::new();
+    if let Some(lad) = &local_app_data {
+        for rel in [
+            r"Microsoft\Windows\INetCache",
+            r"Microsoft\Windows\Temporary Internet Files",
+        ] {
+            let p = lad.join(rel);
+            if p.is_dir() {
+                inet_paths.push(p);
+            }
+        }
+    }
+    let inet_paths = dedup_nested_paths(inet_paths);
+    let inet_open = first_existing_or(
+        &inet_paths,
+        local_app_data
+            .as_ref()
+            .map(|p| p.join(r"Microsoft\Windows\INetCache"))
+            .unwrap_or_else(|| sys_root.clone()),
+    );
+
+    // 7c. Windows Defender Scan History & Font Cache (Admin)
+    let mut defender_font_paths = Vec::new();
+    for p in [
+        prog_data.join(r"Microsoft\Windows Defender\Scans\History\Results\Quick"),
+        prog_data.join(r"Microsoft\Windows Defender\Scans\History\Results\Resource"),
+        sys_root.join(r"ServiceProfiles\LocalService\AppData\Local\FontCache"),
+    ] {
+        if p.is_dir() {
+            defender_font_paths.push(p);
+        }
+    }
+    let defender_font_paths = dedup_nested_paths(defender_font_paths);
+    let defender_font_open = first_existing_or(
+        &defender_font_paths,
+        prog_data.join(r"Microsoft\Windows Defender\Scans\History"),
+    );
 
     // 8. DirectX Shader Cache
     let d3ds_dir = local_app_data
@@ -401,7 +539,7 @@ fn discover_category_specs() -> Vec<CategorySpec> {
     // 10. Browser Caches
     let (browser_open, browser_paths) = discover_browser_caches(local_app_data.as_deref());
 
-    // 11. Desktop App Caches (Discord, Spotify, Slack, Teams, VS Code, Steam)
+    // 11. Desktop App Caches (Discord, Spotify, Slack, Teams, VS Code, Cursor, Steam, Epic, Telegram, Adobe)
     let (app_open, app_paths) =
         discover_app_caches(local_app_data.as_deref(), app_data.as_deref());
 
@@ -427,7 +565,7 @@ fn discover_category_specs() -> Vec<CategorySpec> {
     if prog_nv.is_dir() {
         gpu_paths.push(prog_nv);
     }
-    let gpu_paths = dedup_paths(gpu_paths);
+    let gpu_paths = dedup_nested_paths(gpu_paths);
     let gpu_open = first_existing_or(
         &gpu_paths,
         local_app_data
@@ -445,9 +583,12 @@ fn discover_category_specs() -> Vec<CategorySpec> {
             r"uv\cache",
             r"NuGet\v3-cache",
             r"NuGet\Cache",
+            r"NuGet\http-cache",
             r"Yarn\Cache",
             "pnpm-cache",
             r"pnpm\metadata-cache",
+            "go-build",
+            "deno",
         ] {
             let p = lad.join(rel);
             if p.is_dir() {
@@ -459,6 +600,12 @@ fn discover_category_specs() -> Vec<CategorySpec> {
         let p = ad.join("npm-cache");
         if p.is_dir() {
             dev_paths.push(p);
+        }
+    }
+    if let Some(up) = &user_profile {
+        let bun_cache = up.join(r".bun\install\cache");
+        if bun_cache.is_dir() {
+            dev_paths.push(bun_cache);
         }
     }
     let cargo_cache = env_path("CARGO_HOME")
@@ -477,7 +624,7 @@ fn discover_category_specs() -> Vec<CategorySpec> {
             dev_paths.push(gc);
         }
     }
-    let dev_paths = dedup_paths(dev_paths);
+    let dev_paths = dedup_nested_paths(dev_paths);
     let dev_open = first_existing_or(
         &dev_paths,
         local_app_data.unwrap_or_else(|| PathBuf::from(r"C:\Users")),
@@ -491,7 +638,7 @@ fn discover_category_specs() -> Vec<CategorySpec> {
             description: "Temporary files created by apps in %TEMP% and %LOCALAPPDATA%\\Temp. In-use files are skipped automatically.",
             group: CleanGroup::WindowsSystem,
             open_path: user_temp_open,
-            paths: user_temp_paths,
+            paths: dedup_nested_paths(user_temp_paths),
             is_advanced: false,
             is_recycle_bin: false,
             requires_admin_hint: false,
@@ -501,7 +648,7 @@ fn discover_category_specs() -> Vec<CategorySpec> {
             name: "Windows Temporary Files",
             description: "System-wide temporary files stored in C:\\Windows\\Temp.",
             group: CleanGroup::WindowsSystem,
-            open_path: win_temp.clone(),
+            open_path: nearest_existing_path(win_temp.clone()),
             paths: if win_temp.is_dir() { vec![win_temp] } else { Vec::new() },
             is_advanced: false,
             is_recycle_bin: false,
@@ -523,18 +670,29 @@ fn discover_category_specs() -> Vec<CategorySpec> {
             name: "Windows Update & Delivery Cache",
             description: "Downloaded Windows Update packages and Delivery Optimization peer cache.",
             group: CleanGroup::WindowsSystem,
-            open_path: wu_download,
+            open_path: first_existing_or(&wu_paths, wu_download),
             paths: wu_paths,
             is_advanced: false,
             is_recycle_bin: false,
             requires_admin_hint: true,
         },
         CategorySpec {
+            id: "inet-cache",
+            name: "Windows Internet & WebView Cache",
+            description: "Windows INetCache and temporary web cache files safely rebuilt by Windows.",
+            group: CleanGroup::WindowsSystem,
+            open_path: inet_open,
+            paths: inet_paths,
+            is_advanced: false,
+            is_recycle_bin: false,
+            requires_admin_hint: false,
+        },
+        CategorySpec {
             id: "thumb-cache",
             name: "Thumbnail & Icon Cache",
             description: "Explorer thumbnail and icon database files (thumbcache_*.db, iconcache_*.db).",
             group: CleanGroup::WindowsSystem,
-            open_path: explorer_cache_dir,
+            open_path: nearest_existing_path(explorer_cache_dir),
             paths: thumb_paths,
             is_advanced: false,
             is_recycle_bin: false,
@@ -543,21 +701,32 @@ fn discover_category_specs() -> Vec<CategorySpec> {
         CategorySpec {
             id: "crash-wer",
             name: "Crash Dumps & Error Reports",
-            description: "Application crash dumps, Windows Error Reporting archives, and minidumps.",
+            description: "Application crash dumps, Windows Error Reporting archives, LiveKernelReports, Minidumps, and MEMORY.DMP.",
             group: CleanGroup::WindowsSystem,
             open_path: wer_open,
             paths: wer_paths,
             is_advanced: false,
             is_recycle_bin: false,
-            requires_admin_hint: false,
+            requires_admin_hint: true,
         },
         CategorySpec {
             id: "win-logs",
             name: "Windows & App Temp Logs",
-            description: "CBS/DISM servicing logs, setup logs, and UWP app TempState directories.",
+            description: "CBS/DISM/WindowsUpdate servicing logs, setup logs, and UWP app TempState/INetCache directories.",
             group: CleanGroup::WindowsSystem,
             open_path: logs_open,
             paths: log_paths,
+            is_advanced: false,
+            is_recycle_bin: false,
+            requires_admin_hint: true,
+        },
+        CategorySpec {
+            id: "win-defender-font-cache",
+            name: "Defender History & Font Cache",
+            description: "Windows Defender scan history cache and system FontCache files (rebuilt automatically by Windows).",
+            group: CleanGroup::WindowsSystem,
+            open_path: defender_font_open,
+            paths: defender_font_paths,
             is_advanced: false,
             is_recycle_bin: false,
             requires_admin_hint: true,
@@ -567,7 +736,7 @@ fn discover_category_specs() -> Vec<CategorySpec> {
             name: "DirectX Shader Cache",
             description: "Windows Direct3D compiled shader cache (%LOCALAPPDATA%\\D3DSCache), safely rebuilt on demand.",
             group: CleanGroup::WindowsSystem,
-            open_path: d3ds_dir,
+            open_path: nearest_existing_path(d3ds_dir),
             paths: d3ds_paths,
             is_advanced: false,
             is_recycle_bin: false,
@@ -578,7 +747,7 @@ fn discover_category_specs() -> Vec<CategorySpec> {
             name: "Windows Prefetch",
             description: "Windows app launch prefetch traces (C:\\Windows\\Prefetch). Windows rebuilds them over time.",
             group: CleanGroup::WindowsSystem,
-            open_path: prefetch_dir,
+            open_path: nearest_existing_path(prefetch_dir),
             paths: prefetch_paths,
             is_advanced: true,
             is_recycle_bin: false,
@@ -588,7 +757,7 @@ fn discover_category_specs() -> Vec<CategorySpec> {
         CategorySpec {
             id: "browser-cache",
             name: "Browser Caches",
-            description: "Web cache only (Chrome, Edge, Brave, Vivaldi, Opera, Firefox). Never touches bookmarks, passwords, cookies, or history.",
+            description: "Web & Service Worker caches only (Chrome, Edge, Brave, Vivaldi, Opera, Arc, Firefox). Never touches bookmarks, passwords, cookies, or history.",
             group: CleanGroup::BrowsersApps,
             open_path: browser_open,
             paths: browser_paths,
@@ -599,7 +768,7 @@ fn discover_category_specs() -> Vec<CategorySpec> {
         CategorySpec {
             id: "app-caches",
             name: "Desktop App Caches",
-            description: "Safe cache folders for Discord, Spotify, Slack, Teams, VS Code, and Steam (never touches logins or settings).",
+            description: "Safe cache folders for Discord, Spotify, Slack, Teams, VS Code, Cursor, Windsurf, Steam, Epic, Telegram & Adobe (never touches logins or settings).",
             group: CleanGroup::BrowsersApps,
             open_path: app_open,
             paths: app_paths,
@@ -622,7 +791,7 @@ fn discover_category_specs() -> Vec<CategorySpec> {
         CategorySpec {
             id: "dev-caches",
             name: "Developer & Package Caches",
-            description: "npm, Yarn, pnpm, pip, uv, Cargo registry, NuGet, and Gradle caches (re-downloaded when needed).",
+            description: "npm, Yarn, pnpm, Bun, pip, uv, Cargo registry, NuGet, Go build, Deno, and Gradle caches (re-downloaded when needed).",
             group: CleanGroup::GpuDev,
             open_path: dev_open,
             paths: dev_paths,
@@ -854,7 +1023,7 @@ pub fn clean_categories(
             }
         }
     }
-    let target_paths = dedup_paths(target_paths);
+    let target_paths = dedup_nested_paths(target_paths);
 
     let mut total = target_paths
         .par_iter()
@@ -1056,6 +1225,14 @@ fn clean_dir_contents(
         )
     } {
         Ok(h) if !h.is_invalid() => FindHandleGuard(h),
+        Err(err) => {
+            use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
+            let mut stats = CleanStats::default();
+            if err.code() == ERROR_ACCESS_DENIED.to_hresult() {
+                stats.skipped_files = 1;
+            }
+            return stats;
+        }
         _ => return CleanStats::default(),
     };
 
@@ -1356,6 +1533,20 @@ mod tests {
     }
 
     #[test]
+    fn dedup_nested_paths_removes_descendants_without_false_prefix_matches() {
+        let input = vec![
+            PathBuf::from(r"C:\Temp\Sub\Deep"),
+            PathBuf::from(r"C:\Temp"),
+            PathBuf::from(r"C:\Temp2\Keep"),
+            PathBuf::from(r"c:\temp\sub"),
+        ];
+        let out = dedup_nested_paths(input);
+        assert_eq!(out.len(), 2);
+        assert!(out.iter().any(|p| p.to_string_lossy().eq_ignore_ascii_case(r"C:\Temp")));
+        assert!(out.iter().any(|p| p.to_string_lossy().eq_ignore_ascii_case(r"C:\Temp2\Keep")));
+    }
+
+    #[test]
     fn discover_category_specs_contains_all_required_ccleaner_groups_and_categories() {
         let specs = discover_category_specs();
         let ids: Vec<&str> = specs.iter().map(|s| s.id).collect();
@@ -1364,9 +1555,11 @@ mod tests {
             "win-temp",
             "recycle-bin",
             "win-update-cache",
+            "inet-cache",
             "thumb-cache",
             "crash-wer",
             "win-logs",
+            "win-defender-font-cache",
             "directx-cache",
             "prefetch",
             "browser-cache",

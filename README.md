@@ -20,9 +20,9 @@ A fast, lightweight, native Windows system utility written in Rust combining:
   - Controls the active default Windows audio output device (`IMMDeviceEnumerator` + `IAudioEndpointVolume` + `IPropertyStore`), automatically following output device switches (Speakers, Headphones, HDMI TV, etc.).
   - Supports master volume (`0–100%`), mute/unmute/toggle-mute, and live active device display.
 - **CCleaner+ Drive C: Cleaner**:
-  - Organizes real Windows junk targets into **Windows System**, **Browsers & Apps**, and **GPU & Developer** groups: User Temp, Windows Temp, Recycle Bin (`SHQueryRecycleBinW` / `SHEmptyRecycleBinW`), Browser Caches only (never touches bookmarks/passwords/cookies/history), GPU/DirectX Shader Caches, Thumbnail/Icon Cache, Crash Dumps & WER reports, Windows Update / Delivery Optimization cache, and optional Advanced / Developer caches.
-  - **Expandable Pre-Clean Preview**: inspect the largest files/subfolders inside any category before cleaning (both inline in GUI and via `--clean-details <id>` in CLI).
-  - Safely skips locked/in-use files, never traverses reparse points/junctions, supports `--dry-run` preview in CLI and two-step inline confirmation in GUI, plus one-click **Relaunch as Admin** for full system cleaning + MFT Turbo mode.
+  - Organizes **15 real Windows junk targets** into **Windows System**, **Browsers & Apps**, and **GPU & Developer** groups: User Temp, Windows Temp, Recycle Bin (`SHQueryRecycleBinW` / `SHEmptyRecycleBinW`), Windows Update & Delivery Optimization cache, Windows Internet/INetCache, Thumbnail/Icon Cache, Crash Dumps/WER/`LiveKernelReports`/`MEMORY.DMP`, Windows & UWP Temp Logs, Defender History & Font Cache, DirectX Shader Cache, Browser Caches only (Chrome, Edge, Brave, Vivaldi, Opera, Arc, Firefox — never touches bookmarks/passwords/cookies/history), Desktop App Caches (Discord, Spotify, Slack, Teams, VS Code, Cursor, Windsurf, Steam, Epic, Telegram, Adobe), GPU Shader Caches, and optional Advanced / Developer caches (npm, Yarn, pnpm, Bun, pip, uv, Cargo, NuGet, Go build, Deno, Gradle, Prefetch).
+  - **Expandable Pre-Clean Preview & Single-Category Control**: click any row or `>` to inspect top largest files/subfolders before cleaning, filter categories or hide empty (`0 B`) rows, run **Dry Run** simulations, clean a single category (`Clean This`), or safely move individual previewed junk files to Recycle Bin.
+  - **Smart Administrator Mode**: one-click **Relaunch as Admin** preserves your active tab (`--tab cleaner` / `--tab wiztree`), unlocks Direct NTFS MFT Turbo + protected Windows caches, and displays a dismissible post-clean report card with exact freed bytes, skipped counts, and updated Drive C: free space.
 - **WizTree Pro Disk Space Analyzer**:
   - **Direct NTFS MFT Turbo Engine**: when elevated on NTFS volumes, reads `$MFT` extents directly via Win32 `FSCTL_GET_NTFS_VOLUME_DATA` + `$DATA` runlist decoding and parses records in parallel with `rayon` for WizTree-class scan speeds; automatically falls back to multi-threaded Win32 `FindFirstFileExW` (`FindExInfoBasic` + `FIND_FIRST_EX_LARGE_FETCH`) when non-elevated or scanning subfolders/non-NTFS drives.
   - **3 WizTree Views + Interactive Squarified Treemap**:
@@ -47,8 +47,10 @@ cargo run
 # Build optimized release binary
 cargo build --release
 
-# Run release GUI
+# Run release GUI (or jump directly to Quick Cleaner / WizTree tab)
 .\target\release\win-brightness.exe
+.\target\release\win-brightness.exe --tab cleaner
+.\target\release\win-brightness.exe --tab wiztree
 ```
 
 ---

@@ -16,7 +16,7 @@ mod targets;
 
 pub use drives::{
     is_elevated, list_drives, move_to_recycle_bin, open_in_explorer, open_recycle_bin,
-    relaunch_as_admin,
+    relaunch_as_admin_for_tab,
 };
 pub use scanner::{scan_disk_tree, DiskTree};
 pub use targets::{clean_categories, scan_clean_categories};

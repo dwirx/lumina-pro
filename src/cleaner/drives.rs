@@ -223,9 +223,55 @@ pub fn is_elevated() -> bool {
     false
 }
 
-/// Relaunches the current executable with UAC Administrator elevation (`ShellExecuteW` `"runas"`).
+/// Formats CLI arguments to forward when relaunching with UAC Administrator elevation,
+/// optionally replacing/adding `--tab <target_tab>` so the elevated window reopens on the
+/// exact tab the user was working in.
+fn build_relaunch_params(existing_args: &[String], target_tab: Option<&str>) -> String {
+    let mut forwarded: Vec<String> = Vec::with_capacity(existing_args.len() + 2);
+    let mut skip_next = false;
+
+    for arg in existing_args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if target_tab.is_some() {
+            if arg == "--tab" {
+                skip_next = true;
+                continue;
+            }
+            if arg.starts_with("--tab=") {
+                continue;
+            }
+        }
+        forwarded.push(arg.clone());
+    }
+
+    if let Some(tab) = target_tab {
+        let trimmed = tab.trim();
+        if !trimmed.is_empty() {
+            forwarded.push("--tab".to_owned());
+            forwarded.push(trimmed.to_owned());
+        }
+    }
+
+    forwarded
+        .into_iter()
+        .map(|arg| {
+            if arg.contains(' ') || arg.contains('\t') {
+                format!("\"{}\"", arg.replace('"', "\\\""))
+            } else {
+                arg
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Relaunches the current executable with UAC Administrator elevation (`ShellExecuteW` `"runas"`),
+/// optionally opening directly to a specific GUI tab (`"controls"`, `"cleaner"`, `"wiztree"`).
 #[cfg(windows)]
-pub fn relaunch_as_admin() -> Result<(), CleanerError> {
+pub fn relaunch_as_admin_for_tab(target_tab: Option<&str>) -> Result<(), CleanerError> {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::Shell::ShellExecuteW;
@@ -235,17 +281,8 @@ pub fn relaunch_as_admin() -> Result<(), CleanerError> {
         .map_err(|e| CleanerError::Io(format!("failed to locate current executable: {e}")))?;
     let exe_clean = strip_extended_prefix(&exe);
 
-    let args: Vec<String> = std::env::args()
-        .skip(1)
-        .map(|arg| {
-            if arg.contains(' ') || arg.contains('\t') {
-                format!("\"{}\"", arg.replace('"', "\\\""))
-            } else {
-                arg
-            }
-        })
-        .collect();
-    let params_joined = args.join(" ");
+    let existing: Vec<String> = std::env::args().skip(1).collect();
+    let params_joined = build_relaunch_params(&existing, target_tab);
 
     let verb_w: Vec<u16> = "runas\0".encode_utf16().collect();
     let mut file_w: Vec<u16> = exe_clean.to_string_lossy().encode_utf16().collect();
@@ -278,7 +315,7 @@ pub fn relaunch_as_admin() -> Result<(), CleanerError> {
     let code = res.0 as isize;
     if code > 32 {
         Ok(())
-    } else if code == 5 {
+    } else if code == 5 || code == 1223 {
         Err(CleanerError::Cancelled)
     } else {
         Err(CleanerError::Io(format!(
@@ -288,7 +325,7 @@ pub fn relaunch_as_admin() -> Result<(), CleanerError> {
 }
 
 #[cfg(not(windows))]
-pub fn relaunch_as_admin() -> Result<(), CleanerError> {
+pub fn relaunch_as_admin_for_tab(_target_tab: Option<&str>) -> Result<(), CleanerError> {
     Err(CleanerError::Io(
         "Administrator relaunch is only available on Windows".into(),
     ))
@@ -473,6 +510,24 @@ fn normalize_explorer_path(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn build_relaunch_params_sets_or_replaces_tab_cleanly() {
+        assert_eq!(build_relaunch_params(&[], None), "");
+        assert_eq!(build_relaunch_params(&[], Some("cleaner")), "--tab cleaner");
+        assert_eq!(
+            build_relaunch_params(&["--tab".into(), "controls".into()], Some("wiztree")),
+            "--tab wiztree"
+        );
+        assert_eq!(
+            build_relaunch_params(&["--tab=controls".into()], Some("cleaner")),
+            "--tab cleaner"
+        );
+        assert_eq!(
+            build_relaunch_params(&["--custom".into(), "with space".into()], Some("cleaner")),
+            "--custom \"with space\" --tab cleaner"
+        );
+    }
 
     #[test]
     fn strip_extended_prefix_handles_standard_and_unc_paths() {

@@ -9,7 +9,19 @@ use anyhow::Result;
 use crate::backend::{AudioManager, BrightnessManager};
 
 /// Launches the Windows desktop GUI for Lumina Pro (Controls, CCleaner+, and WizTree Analyzer).
+#[allow(dead_code)]
 pub fn run_gui(brightness: BrightnessManager, audio: AudioManager) -> Result<()> {
+    run_gui_with_tab(brightness, audio, None)
+}
+
+/// Launches the Windows desktop GUI, optionally opening directly onto a requested initial tab
+/// (`"controls"`, `"cleaner"`, `"wiztree"`, or `"wiztree:<path>"`).
+pub fn run_gui_with_tab(
+    brightness: BrightnessManager,
+    audio: AudioManager,
+    initial_tab: Option<&str>,
+) -> Result<()> {
+    let initial_tab_owned = initial_tab.map(str::to_owned);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Lumina Pro - Controls, CCleaner & WizTree")
@@ -25,10 +37,11 @@ pub fn run_gui(brightness: BrightnessManager, audio: AudioManager) -> Result<()>
         options,
         Box::new(move |cc| {
             theme::apply_theme(&cc.egui_ctx);
-            Ok(Box::new(app::BrightnessApp::new(
+            Ok(Box::new(app::BrightnessApp::new_with_tab(
                 brightness,
                 audio,
                 cc.egui_ctx.clone(),
+                initial_tab_owned.as_deref(),
             )))
         }),
     )
