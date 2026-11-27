@@ -556,7 +556,7 @@ pub fn render_treemap(
             );
         }
 
-        let stroke_w = if is_selected {
+        let stroke_w: f32 = if is_selected {
             1.8
         } else if is_hovered {
             1.4

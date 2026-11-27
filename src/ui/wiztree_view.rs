@@ -1699,7 +1699,7 @@ fn render_file_types_view(ui: &mut Ui, state: &mut WizTreeViewState, area_height
                         theme::SURFACE_ALT
                     })
                     .stroke(Stroke::new(
-                        1.0,
+                        1.0_f32,
                         if is_active {
                             theme::CLEANER_BORDER
                         } else {
