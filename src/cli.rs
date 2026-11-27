@@ -348,7 +348,7 @@ pub struct CliArgs {
     )]
     pub open: Option<String>,
 
-    /// Launch the GUI directly onto a specific tab ("controls", "cleaner", or "wiztree")
+    /// Launch the GUI directly onto a tab ("controls", "cleaner", "wiztree", or "status")
     #[arg(long, value_name = "TAB")]
     pub tab: Option<String>,
 }

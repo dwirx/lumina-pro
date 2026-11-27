@@ -4,6 +4,7 @@
 pub mod audio;
 pub mod ddcci;
 pub mod gamma;
+pub mod status;
 pub mod wmi;
 
 pub use audio::AudioManager;

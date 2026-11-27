@@ -1,16 +1,17 @@
-# Lumina Pro — Controls, CCleaner+ & WizTree (`win-brightness`)
+# Lumina Pro — Controls, Disk & Cleaner, and Status (`win-brightness`)
 
 [![CI](https://github.com/dwirx/lumina-pro/actions/workflows/ci.yml/badge.svg)](https://github.com/dwirx/lumina-pro/actions/workflows/ci.yml)
 [![Release](https://github.com/dwirx/lumina-pro/actions/workflows/release.yml/badge.svg)](https://github.com/dwirx/lumina-pro/actions/workflows/release.yml)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D6?logo=windows)](https://github.com/dwirx/lumina-pro/releases)
 [![Language](https://img.shields.io/badge/built%20with-Rust%202021-orange?logo=rust)](https://www.rust-lang.org/)
 
-A fast, standalone, native **Windows 10/11 desktop & CLI utility written in Rust** that unifies four everyday PC tools into a single lightweight executable:
+A fast, standalone, native **Windows 10/11 desktop & CLI utility written in Rust** that unifies everyday PC tools into a single executable:
 
 1. **Multi-Monitor Screen Brightness Control** — WMI (laptop panels), DDC/CI (external monitors), and safe Software Gamma fallback.
 2. **Windows System Volume & Mute Control** — Native Core Audio (`IAudioEndpointVolume`) that automatically tracks your active output device.
 3. **CCleaner+ Drive C: Quick Cleaner** — 15 safe & grouped Windows/Browser/App/GPU/Dev cache categories with expandable pre-clean file previews, Dry Run simulation, single-category clean, and 1-click Administrator elevation.
 4. **WizTree Pro Disk Space Analyzer** — Direct NTFS `$MFT` Turbo scanner (plus parallel Win32 `FindFirstFileExW` fallback), instant `<1 ms` folder drill-down, drive-wide File View search, File Types breakdown, Interactive Squarified Treemap, safe Move to Recycle Bin, and Open in Explorer.
+5. **Live System Status** — CPU, GPU, memory, disk I/O, network traffic, battery, and a searchable process list with a compact tray panel.
 
 > **Ringkasan (Bahasa Indonesia):** Utilitas Windows ringan berbasis Rust (1 file `.exe` portable) untuk mengatur kecerahan banyak layar, volume sistem, pembersihan sampah Drive `C:` ala **CCleaner+**, serta analisis ruang disk super cepat ala **WizTree** lengkap dengan **Direct NTFS `$MFT`**, **Treemap interaktif**, tombol **Open Folder**, dan mode **Administrator 1-klik** — tersedia melalui GUI modern maupun CLI.
 
@@ -24,6 +25,7 @@ A fast, standalone, native **Windows 10/11 desktop & CLI utility written in Rust
   - [2. Windows System Volume (Core Audio)](#2-windows-system-volume-core-audio)
   - [3. CCleaner+ Drive C: Quick Cleaner](#3-ccleaner-drive-c-quick-cleaner)
   - [4. WizTree Pro Disk Analyzer & Treemap](#4-wiztree-pro-disk-analyzer--treemap)
+  - [5. Live System Status](#5-live-system-status)
 - [Administrator Mode & NTFS MFT Turbo](#administrator-mode--ntfs-mft-turbo)
 - [GUI Keyboard Shortcuts](#gui-keyboard-shortcuts)
 - [CLI Reference](#cli-reference)
@@ -135,6 +137,13 @@ Built for maximum Windows scanning speed and visual clarity:
 
 ---
 
+### 5. Live System Status
+
+- Open **Status** with `Ctrl+3` or `--tab status`. The charts update about once per second and show up to 30 samples. Disk shows read and write rates, and Network shows download and upload rates. Readings depend on the available Windows counters and hardware.
+- Search processes by name or PID, click a column to sort, and select a process to see its executable, parent process, and uptime when Windows makes those details available.
+- Left-click the Lumina notification-area icon to open the compact panel. Right-click for **Open Status**, **Keep Screen On**, **Clean Screen**, and **Quit**. The runner animates faster as CPU load rises. Minimizing the main window keeps the tray active.
+- **Keep Screen On** keeps the display awake while Lumina is running. **Clean Screen** opens a black fullscreen window. Press `Esc` to exit.
+
 ## Administrator Mode & NTFS MFT Turbo
 
 Lumina Pro works out of the box without Administrator rights, and offers **1-click UAC elevation** whenever you want maximum cleaning power and MFT Turbo speed:
@@ -156,7 +165,9 @@ Clicking **`Relaunch as Admin`** (in the top status bar, Quick Cleaner banner, o
 | --- | --- | --- |
 | `Ctrl+1` | Global | Switch to **Controls** tab (Brightness & Volume) |
 | `Ctrl+2` | Global | Switch to **Disk & Cleaner** tab |
-| `R` | Global (when not typing) | Refresh active tab (displays/audio, junk scan, or current drive scan) |
+| `Ctrl+3` | Global | Switch to **Status** tab |
+| `Esc` | Compact Status or Clean Screen | Close the compact window or exit fullscreen cleaning mode |
+| `R` | Controls or Disk & Cleaner | Refresh displays, audio, or the active disk view |
 | `Up` / `Right` | Controls tab | Increase brightness by `+5%` |
 | `Down` / `Left` | Controls tab | Decrease brightness by `-5%` |
 | `1` / `2` / `3` / `4` | Controls tab | Apply brightness preset (`20%` / `45%` / `75%` / `100%`) |
@@ -178,6 +189,7 @@ win-brightness.exe                  # Open GUI (default Controls tab)
 win-brightness.exe --tab controls   # Open GUI on Controls tab
 win-brightness.exe --tab cleaner    # Open GUI directly on CCleaner+ Quick Cleaner
 win-brightness.exe --tab wiztree    # Open GUI directly on WizTree Analyzer
+win-brightness.exe --tab status     # Open GUI directly on live System Status
 ```
 
 ### Displays & Brightness

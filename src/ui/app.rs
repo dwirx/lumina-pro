@@ -13,6 +13,7 @@ use egui::{
 use crate::backend::{AudioManager, BrightnessManager};
 use crate::types::{AudioError, AudioInfo, ControlMethod, MonitorInfo};
 use crate::ui::cleaner_tab::{CleanerFeedback, CleanerSubView, CleanerTab};
+use crate::ui::status_tab::StatusTab;
 use crate::ui::theme::{self, SliderTone};
 
 // ---------------------------------------------------------------------------
@@ -23,6 +24,7 @@ use crate::ui::theme::{self, SliderTone};
 enum ActiveTab {
     Controls,
     DiskCleaner,
+    Status,
 }
 
 struct Preset {
@@ -390,6 +392,7 @@ pub struct BrightnessApp {
     active_tab: ActiveTab,
     worker: ControlWorker,
     cleaner_tab: CleanerTab,
+    status_tab: StatusTab,
     monitors: Vec<MonitorInfo>,
     audio: Option<AudioInfo>,
     monitor_revisions: HashMap<String, u64>,
@@ -425,7 +428,7 @@ impl BrightnessApp {
         let selected_monitor_id = default_selected_id(&monitors);
         let sync_all = initial_sync_all(&monitors);
 
-        let worker = ControlWorker::spawn(brightness, audio_mgr, ctx);
+        let worker = ControlWorker::spawn(brightness, audio_mgr, ctx.clone());
         let initial_env = std::env::var("LUMINA_INITIAL_TAB").ok();
         let chosen_tab = initial_tab_arg.or(initial_env.as_deref());
         let (active_tab, initial_sub_view, initial_scan_path) = parse_initial_tab(chosen_tab);
@@ -436,6 +439,7 @@ impl BrightnessApp {
             active_tab,
             worker,
             cleaner_tab,
+            status_tab: StatusTab::new(ctx),
             monitors,
             audio,
             monitor_revisions: HashMap::new(),
@@ -789,6 +793,7 @@ impl BrightnessApp {
                 self.cleaner_tab.refresh_active(ctx);
                 self.show_toast("Refreshing drives & disk data...", ToastKind::Info);
             }
+            ActiveTab::Status => {}
         }
     }
 
@@ -813,12 +818,14 @@ impl BrightnessApp {
         let active_tab = self.active_tab;
 
         ctx.input(|i| {
-            // Ctrl+1 / Ctrl+2 tab switching (note: on Windows/Linux egui sets `command == ctrl`)
+            // On Windows/Linux egui sets `command == ctrl`.
             if (i.modifiers.ctrl || i.modifiers.command) && !i.modifiers.alt {
                 if i.key_pressed(Key::Num1) {
                     switch_tab = Some(ActiveTab::Controls);
                 } else if i.key_pressed(Key::Num2) {
                     switch_tab = Some(ActiveTab::DiskCleaner);
+                } else if i.key_pressed(Key::Num3) {
+                    switch_tab = Some(ActiveTab::Status);
                 }
                 return;
             }
@@ -874,6 +881,7 @@ impl BrightnessApp {
                         do_up_folder = true;
                     }
                 }
+                ActiveTab::Status => {}
             }
         });
 
@@ -908,17 +916,16 @@ impl BrightnessApp {
         let active_busy = match self.active_tab {
             ActiveTab::Controls => self.is_refreshing,
             ActiveTab::DiskCleaner => self.cleaner_tab.is_busy(),
+            ActiveTab::Status => false,
         };
 
         TopBottomPanel::top("header_panel")
-            .frame(
-                Frame::none().fill(theme::BG_DARK).inner_margin(Margin {
-                    left: 16.0,
-                    right: 16.0,
-                    top: 12.0,
-                    bottom: 8.0,
-                }),
-            )
+            .frame(Frame::none().fill(theme::BG_DARK).inner_margin(Margin {
+                left: 16.0,
+                right: 16.0,
+                top: 12.0,
+                bottom: 8.0,
+            }))
             .show_separator_line(false)
             .show(ctx, |ui| {
                 // Brand + Refresh Row
@@ -928,6 +935,7 @@ impl BrightnessApp {
                     let (badge_bg, badge_border) = match self.active_tab {
                         ActiveTab::Controls => (theme::ACCENT_SOFT_BG, theme::ACCENT_BORDER),
                         ActiveTab::DiskCleaner => (theme::CLEANER_SOFT_BG, theme::CLEANER_BORDER),
+                        ActiveTab::Status => (theme::AUDIO_SOFT_BG, theme::AUDIO_BORDER),
                     };
                     ui.painter()
                         .rect_filled(icon_rect, Rounding::same(10.0), badge_bg);
@@ -949,6 +957,13 @@ impl BrightnessApp {
                                 theme::CLEANER_ACCENT_LIGHT,
                             );
                         }
+                        ActiveTab::Status => {
+                            draw_status_icon(
+                                ui.painter(),
+                                icon_rect.center(),
+                                theme::AUDIO_ACCENT_LIGHT,
+                            );
+                        }
                     }
 
                     ui.add_space(4.0);
@@ -961,11 +976,6 @@ impl BrightnessApp {
                                 .strong()
                                 .color(theme::TEXT_PRIMARY),
                         );
-                        ui.label(
-                            RichText::new("Controls, CCleaner & WizTree")
-                                .size(11.5)
-                                .color(theme::TEXT_SECONDARY),
-                        );
                     });
 
                     // Inline centered segmented tab switcher in the spacious Pro header
@@ -976,7 +986,6 @@ impl BrightnessApp {
                         .rounding(Rounding::same(10.0))
                         .inner_margin(Margin::same(3.0))
                         .show(ui, |ui| {
-                            let tab_w = 148.0;
                             let tab_h = 28.0;
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 4.0;
@@ -984,7 +993,7 @@ impl BrightnessApp {
                                     ui,
                                     ActiveTab::Controls,
                                     "Controls",
-                                    Vec2::new(tab_w, tab_h),
+                                    Vec2::new(100.0, tab_h),
                                     theme::ACCENT_SOFT_BG,
                                     theme::ACCENT_BORDER,
                                     theme::ACCENT_LIGHT,
@@ -993,23 +1002,35 @@ impl BrightnessApp {
                                     ui,
                                     ActiveTab::DiskCleaner,
                                     "Disk & Cleaner",
-                                    Vec2::new(tab_w, tab_h),
+                                    Vec2::new(130.0, tab_h),
                                     theme::CLEANER_SOFT_BG,
                                     theme::CLEANER_BORDER,
                                     theme::CLEANER_ACCENT_LIGHT,
+                                );
+                                self.render_main_tab_button(
+                                    ui,
+                                    ActiveTab::Status,
+                                    "Status",
+                                    Vec2::new(86.0, tab_h),
+                                    theme::AUDIO_SOFT_BG,
+                                    theme::AUDIO_BORDER,
+                                    theme::AUDIO_ACCENT_LIGHT,
                                 );
                             });
                         });
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if self.active_tab == ActiveTab::Status {
+                            return;
+                        }
                         let btn_size = Vec2::new(88.0, 29.0);
-                        let (btn_rect, response) =
-                            ui.allocate_exact_size(btn_size, Sense::click());
+                        let (btn_rect, response) = ui.allocate_exact_size(btn_size, Sense::click());
                         let response = response
                             .on_hover_cursor(CursorIcon::PointingHand)
                             .on_hover_text(match self.active_tab {
                                 ActiveTab::Controls => "Rescan displays & audio output (R)",
                                 ActiveTab::DiskCleaner => "Refresh drives & active disk view (R)",
+                                ActiveTab::Status => unreachable!(),
                             });
 
                         let (active_bg, active_bdr, active_fg) = match self.active_tab {
@@ -1023,6 +1044,7 @@ impl BrightnessApp {
                                 theme::CLEANER_BORDER,
                                 theme::CLEANER_ACCENT_LIGHT,
                             ),
+                            ActiveTab::Status => unreachable!(),
                         };
 
                         let (bg, border, fg) = if active_busy {
@@ -1112,6 +1134,7 @@ impl BrightnessApp {
         match tab {
             ActiveTab::Controls => theme::draw_sliders_icon(painter, icon_center, 15.0, fg),
             ActiveTab::DiskCleaner => theme::draw_drive_icon(painter, icon_center, 15.0, fg),
+            ActiveTab::Status => draw_status_icon(painter, icon_center, fg),
         }
 
         let text_pos = Pos2::new(
@@ -1792,11 +1815,15 @@ impl BrightnessApp {
                                 let (hint, tooltip) = match self.active_tab {
                                     ActiveTab::Controls => (
                                         "Arrows Bright | PgUp/Dn Vol | M Mute | 1-4 | R Refresh",
-                                        "Shortcuts:\n- Arrows: Brightness +/-5%\n- Shift+Up/Down or PageUp/PageDown: Volume +/-5%\n- M: Mute/Unmute\n- 1-4: Brightness Presets\n- Ctrl+1 / Ctrl+2: Switch Tabs\n- R: Refresh",
+                                        "Shortcuts:\n- Arrows: Brightness +/-5%\n- Shift+Up/Down or PageUp/PageDown: Volume +/-5%\n- M: Mute/Unmute\n- 1-4: Brightness Presets\n- Ctrl+1 / Ctrl+2 / Ctrl+3: Switch Tabs\n- R: Refresh",
                                     ),
                                     ActiveTab::DiskCleaner => (
                                         "Click drive to analyze | Click folders to drill down | Backspace Up | R Refresh",
-                                        "Disk & Cleaner Shortcuts:\n- Click a drive card: Scan & explore disk usage\n- Click any folder row: Instant drill-down\n- Backspace: Parent folder\n- Ctrl+1 / Ctrl+2: Switch Tabs\n- R: Refresh active view",
+                                        "Disk & Cleaner Shortcuts:\n- Click a drive card: Scan & explore disk usage\n- Click any folder row: Instant drill-down\n- Backspace: Parent folder\n- Ctrl+1 / Ctrl+2 / Ctrl+3: Switch Tabs\n- R: Refresh active view",
+                                    ),
+                                    ActiveTab::Status => (
+                                        "Live sampling every second · Select a process for details",
+                                        "Click a column to sort. Use Ctrl+1, Ctrl+2 or Ctrl+3 to switch tabs.",
                                     ),
                                 };
                                 ui.add(
@@ -1862,20 +1889,24 @@ impl eframe::App for BrightnessApp {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         self.poll_worker_events();
         self.handle_shortcuts(ctx);
+        if self.status_tab.poll_tray(ctx) {
+            self.active_tab = ActiveTab::Status;
+        }
+        let status_visible = self.active_tab == ActiveTab::Status
+            && ctx.input(|input| input.viewport().minimized != Some(true));
+        self.status_tab.update(status_visible);
         self.any_slider_dragging = false;
 
         self.render_header(ctx);
         self.render_footer(ctx);
 
         CentralPanel::default()
-            .frame(
-                Frame::none().fill(theme::BG_DARK).inner_margin(Margin {
-                    left: 16.0,
-                    right: 16.0,
-                    top: 2.0,
-                    bottom: 10.0,
-                }),
-            )
+            .frame(Frame::none().fill(theme::BG_DARK).inner_margin(Margin {
+                left: 16.0,
+                right: 16.0,
+                top: 2.0,
+                bottom: 10.0,
+            }))
             .show(ctx, |ui| match self.active_tab {
                 ActiveTab::Controls => {
                     let avail_w = ui.available_width();
@@ -1986,7 +2017,13 @@ impl eframe::App for BrightnessApp {
                         self.apply_cleaner_feedback(feedback);
                     }
                 }
+                ActiveTab::Status => self.status_tab.show(ui),
             });
+
+        if self.status_tab.render_auxiliary(ctx) {
+            self.active_tab = ActiveTab::Status;
+            ctx.request_repaint();
+        }
 
         if self.is_refreshing {
             ctx.request_repaint();
@@ -2004,12 +2041,32 @@ impl eframe::App for BrightnessApp {
 // Pure Helpers (Unit-Tested)
 // ---------------------------------------------------------------------------
 
+fn draw_status_icon(painter: &egui::Painter, center: Pos2, color: Color32) {
+    let points = [
+        (-7.0, 0.0),
+        (-4.0, 0.0),
+        (-2.0, -4.0),
+        (1.0, 4.0),
+        (3.0, 0.0),
+        (7.0, 0.0),
+    ];
+    painter.add(egui::Shape::line(
+        points
+            .into_iter()
+            .map(|(x, y)| center + Vec2::new(x, y))
+            .collect(),
+        Stroke::new(1.5, color),
+    ));
+}
+
 fn parse_initial_tab(raw: Option<&str>) -> (ActiveTab, CleanerSubView, Option<PathBuf>) {
     let Some(val) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return (ActiveTab::Controls, CleanerSubView::JunkCleaner, None);
     };
 
-    if val.eq_ignore_ascii_case("cleaner") {
+    if val.eq_ignore_ascii_case("status") {
+        (ActiveTab::Status, CleanerSubView::JunkCleaner, None)
+    } else if val.eq_ignore_ascii_case("cleaner") {
         (ActiveTab::DiskCleaner, CleanerSubView::JunkCleaner, None)
     } else if val.eq_ignore_ascii_case("explorer") || val.eq_ignore_ascii_case("wiztree") {
         (ActiveTab::DiskCleaner, CleanerSubView::DiskExplorer, None)
@@ -2203,7 +2260,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_initial_tab_supports_controls_cleaner_and_explorer() {
+    fn parse_initial_tab_supports_controls_cleaner_explorer_and_status() {
         assert_eq!(
             parse_initial_tab(None),
             (ActiveTab::Controls, CleanerSubView::JunkCleaner, None)
@@ -2211,6 +2268,10 @@ mod tests {
         assert_eq!(
             parse_initial_tab(Some("cleaner")),
             (ActiveTab::DiskCleaner, CleanerSubView::JunkCleaner, None)
+        );
+        assert_eq!(
+            parse_initial_tab(Some("STATUS")),
+            (ActiveTab::Status, CleanerSubView::JunkCleaner, None)
         );
         assert_eq!(
             parse_initial_tab(Some("EXPLORER")),
