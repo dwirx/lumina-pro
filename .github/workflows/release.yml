@@ -134,16 +134,18 @@ jobs:
           }
 
           if ($extracted) {
-            @"
-$extracted
-
----
-
-### Downloads
-- **Portable Executable**: ``LuminaPro-${{ steps.meta.outputs.tag }}-windows-x86_64.exe`` — run directly without installation.
-- **Portable Archive**: ``LuminaPro-${{ steps.meta.outputs.tag }}-windows-x86_64.zip`` — includes ``LuminaPro.exe``, ``README.md``, and ``CHANGELOG.md``.
-- **Checksums**: ``SHA256SUMS.txt``
-"@ | Out-File -FilePath $notesFile -Encoding utf8
+            $tag = "${{ steps.meta.outputs.tag }}"
+            $footer = @(
+              $extracted
+              ""
+              "---"
+              ""
+              "### Downloads"
+              "- **Portable Executable**: ``LuminaPro-$tag-windows-x86_64.exe`` — run directly without installation."
+              "- **Portable Archive**: ``LuminaPro-$tag-windows-x86_64.zip`` — includes ``LuminaPro.exe``, ``README.md``, and ``CHANGELOG.md``."
+              "- **Checksums**: ``SHA256SUMS.txt``"
+            ) -join "`n"
+            $footer | Out-File -FilePath $notesFile -Encoding utf8
             "has_notes=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           } else {
             "has_notes=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
