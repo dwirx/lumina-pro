@@ -1,0 +1,590 @@
+use std::path::{Path, PathBuf};
+
+use crate::cleaner::scanner::normalize_display_path;
+use crate::cleaner::targets::is_protected_root;
+use crate::types::{CleanerError, DriveInfo};
+
+#[cfg(windows)]
+const DRIVE_REMOVABLE: u32 = 2;
+#[cfg(windows)]
+const DRIVE_FIXED: u32 = 3;
+#[cfg(windows)]
+const DRIVE_REMOTE: u32 = 4;
+#[cfg(windows)]
+const DRIVE_CDROM: u32 = 5;
+#[cfg(windows)]
+const DRIVE_RAMDISK: u32 = 6;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Strips the Win32 extended-length prefix (`\\?\` or `\\?\UNC\`) for user-facing display
+/// and `explorer.exe` / Shell API invocation.
+pub(crate) fn strip_extended_prefix(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// Enumerates all mounted Windows logical drives using Win32 Storage APIs,
+/// sorted with `C:\` first, then fixed drives, then other drives alphabetically.
+#[cfg(windows)]
+pub fn list_drives() -> Vec<DriveInfo> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::{
+        GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDriveStringsW, GetVolumeInformationW,
+    };
+
+    let mut buf = [0u16; 256];
+    let len = unsafe { GetLogicalDriveStringsW(Some(&mut buf)) } as usize;
+    if len == 0 || len > buf.len() {
+        return Vec::new();
+    }
+
+    let mut drives = Vec::new();
+    for slice in buf[..len].split(|&c| c == 0) {
+        if slice.is_empty() {
+            continue;
+        }
+        let root = String::from_utf16_lossy(slice);
+        let mut root_w: Vec<u16> = slice.to_vec();
+        root_w.push(0);
+        let pcw = PCWSTR(root_w.as_ptr());
+
+        let dtype = unsafe { GetDriveTypeW(pcw) };
+        let (drive_type, default_label) = match dtype {
+            DRIVE_FIXED => ("Fixed", "Local Disk"),
+            DRIVE_REMOVABLE => ("Removable", "Removable Disk"),
+            DRIVE_REMOTE => ("Network", "Network Drive"),
+            DRIVE_CDROM => ("Optical", "Optical Drive"),
+            DRIVE_RAMDISK => ("RAM Disk", "RAM Disk"),
+            _ => continue,
+        };
+
+        let mut free_avail: u64 = 0;
+        let mut total_bytes: u64 = 0;
+        let mut total_free: u64 = 0;
+        let space_ok = unsafe {
+            GetDiskFreeSpaceExW(
+                pcw,
+                Some(&mut free_avail),
+                Some(&mut total_bytes),
+                Some(&mut total_free),
+            )
+        }
+        .is_ok();
+
+        if !space_ok || total_bytes == 0 {
+            continue;
+        }
+
+        let mut vol_name = [0u16; 261];
+        let label = if unsafe {
+            GetVolumeInformationW(pcw, Some(&mut vol_name), None, None, None, None)
+        }
+        .is_ok()
+        {
+            let nul_pos = vol_name
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(vol_name.len());
+            let s = String::from_utf16_lossy(&vol_name[..nul_pos])
+                .trim()
+                .to_string();
+            if s.is_empty() {
+                default_label.to_string()
+            } else {
+                s
+            }
+        } else {
+            default_label.to_string()
+        };
+
+        let free_bytes = free_avail.min(total_bytes);
+        let used_bytes = total_bytes.saturating_sub(free_bytes);
+
+        drives.push(DriveInfo {
+            root,
+            label,
+            drive_type: drive_type.to_string(),
+            total_bytes,
+            free_bytes,
+            used_bytes,
+        });
+    }
+
+    drives.sort_by(|a, b| {
+        let rank = |d: &DriveInfo| -> (u8, String) {
+            let tier = if d.root.eq_ignore_ascii_case("C:\\") {
+                0
+            } else if d.drive_type == "Fixed" {
+                1
+            } else {
+                2
+            };
+            (tier, d.root.to_ascii_uppercase())
+        };
+        rank(a).cmp(&rank(b))
+    });
+
+    drives
+}
+
+#[cfg(not(windows))]
+pub fn list_drives() -> Vec<DriveInfo> {
+    Vec::new()
+}
+
+/// Fast single-drive free-space lookup (e.g. `"C:\\"`), used to report refreshed free space
+/// immediately after cleanup.
+#[cfg(windows)]
+pub(crate) fn drive_free_bytes(root: &str) -> Option<u64> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+
+    let mut root_w: Vec<u16> = root.encode_utf16().collect();
+    root_w.push(0);
+    let mut free_avail: u64 = 0;
+    let mut total_bytes: u64 = 0;
+    let mut total_free: u64 = 0;
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            PCWSTR(root_w.as_ptr()),
+            Some(&mut free_avail),
+            Some(&mut total_bytes),
+            Some(&mut total_free),
+        )
+    }
+    .is_ok();
+    if ok && total_bytes > 0 {
+        Some(free_avail.min(total_bytes))
+    } else {
+        None
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn drive_free_bytes(_root: &str) -> Option<u64> {
+    None
+}
+
+/// Returns `true` when the current process is running with Windows Administrator elevation
+/// (enabling direct NTFS `$MFT` Turbo scanning and full system cache cleanup).
+#[cfg(windows)]
+pub fn is_elevated() -> bool {
+    use std::ffi::c_void;
+    use std::mem::size_of;
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::{
+        GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    struct TokenGuard(HANDLE);
+    impl Drop for TokenGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    let mut token = HANDLE::default();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }.is_err() {
+        return false;
+    }
+    let _guard = TokenGuard(token);
+
+    let mut elevation = TOKEN_ELEVATION::default();
+    let mut ret_len: u32 = 0;
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenElevation,
+            Some((&mut elevation as *mut TOKEN_ELEVATION).cast::<c_void>()),
+            size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret_len,
+        )
+    }
+    .is_ok();
+
+    ok && elevation.TokenIsElevated != 0
+}
+
+#[cfg(not(windows))]
+pub fn is_elevated() -> bool {
+    false
+}
+
+/// Relaunches the current executable with UAC Administrator elevation (`ShellExecuteW` `"runas"`).
+#[cfg(windows)]
+pub fn relaunch_as_admin() -> Result<(), CleanerError> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let exe = std::env::current_exe()
+        .map_err(|e| CleanerError::Io(format!("failed to locate current executable: {e}")))?;
+    let exe_clean = strip_extended_prefix(&exe);
+
+    let args: Vec<String> = std::env::args()
+        .skip(1)
+        .map(|arg| {
+            if arg.contains(' ') || arg.contains('\t') {
+                format!("\"{}\"", arg.replace('"', "\\\""))
+            } else {
+                arg
+            }
+        })
+        .collect();
+    let params_joined = args.join(" ");
+
+    let verb_w: Vec<u16> = "runas\0".encode_utf16().collect();
+    let mut file_w: Vec<u16> = exe_clean.to_string_lossy().encode_utf16().collect();
+    file_w.push(0);
+
+    let params_w: Vec<u16> = if params_joined.is_empty() {
+        Vec::new()
+    } else {
+        let mut v: Vec<u16> = params_joined.encode_utf16().collect();
+        v.push(0);
+        v
+    };
+    let params_pcw = if params_w.is_empty() {
+        PCWSTR::null()
+    } else {
+        PCWSTR(params_w.as_ptr())
+    };
+
+    let res = unsafe {
+        ShellExecuteW(
+            HWND::default(),
+            PCWSTR(verb_w.as_ptr()),
+            PCWSTR(file_w.as_ptr()),
+            params_pcw,
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+
+    let code = res.0 as isize;
+    if code > 32 {
+        Ok(())
+    } else if code == 5 {
+        Err(CleanerError::Cancelled)
+    } else {
+        Err(CleanerError::Io(format!(
+            "elevation prompt declined or failed (ShellExecuteW code {code})"
+        )))
+    }
+}
+
+#[cfg(not(windows))]
+pub fn relaunch_as_admin() -> Result<(), CleanerError> {
+    Err(CleanerError::Io(
+        "Administrator relaunch is only available on Windows".into(),
+    ))
+}
+
+/// Safely moves a file or folder to the Windows Recycle Bin (`SHFileOperationW` with
+/// `FO_DELETE` + `FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT`).
+///
+/// Refuses to recycle protected system roots (drive roots, `C:\Windows`, `C:\Program Files`,
+/// `C:\Users`, etc.) or reparse points/symlinks.
+#[cfg(windows)]
+pub fn move_to_recycle_bin(path: &Path) -> Result<(), CleanerError> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{FALSE, HWND};
+    use windows::Win32::Storage::FileSystem::{
+        GetFileAttributesW, FILE_ATTRIBUTE_REPARSE_POINT, INVALID_FILE_ATTRIBUTES,
+    };
+    use windows::Win32::UI::Shell::{
+        SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FO_DELETE,
+        SHFILEOPSTRUCTW,
+    };
+
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CleanerError::InvalidPath("path is empty".into()));
+    }
+
+    let normalized = normalize_display_path(Path::new(trimmed));
+    if is_protected_root(&normalized) {
+        return Err(CleanerError::InvalidPath(format!(
+            "refusing to delete protected system path: {}",
+            normalized.display()
+        )));
+    }
+
+    let wide_check = crate::cleaner::scanner::to_extended_wide(&normalized, None);
+    let attrs = unsafe { GetFileAttributesW(PCWSTR(wide_check.as_ptr())) };
+    if attrs == INVALID_FILE_ATTRIBUTES {
+        return Err(CleanerError::InvalidPath(format!(
+            "path does not exist: {}",
+            normalized.display()
+        )));
+    }
+    if (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+        return Err(CleanerError::InvalidPath(format!(
+            "refusing to delete reparse point/symlink: {}",
+            normalized.display()
+        )));
+    }
+
+    // SHFileOperationW requires a double-null-terminated UTF-16 path string (without \\?\ prefix).
+    let mut from_w: Vec<u16> = normalized.to_string_lossy().encode_utf16().collect();
+    from_w.push(0);
+    from_w.push(0);
+
+    let mut op = SHFILEOPSTRUCTW {
+        hwnd: HWND::default(),
+        wFunc: FO_DELETE,
+        pFrom: PCWSTR(from_w.as_ptr()),
+        pTo: PCWSTR::null(),
+        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT).0 as u16,
+        fAnyOperationsAborted: FALSE,
+        hNameMappings: std::ptr::null_mut(),
+        lpszProgressTitle: PCWSTR::null(),
+    };
+
+    let code = unsafe { SHFileOperationW(&mut op) };
+    if code == 0 && !op.fAnyOperationsAborted.as_bool() {
+        Ok(())
+    } else if op.fAnyOperationsAborted.as_bool() {
+        Err(CleanerError::Cancelled)
+    } else {
+        Err(CleanerError::Io(format!(
+            "failed to move {} to Recycle Bin (SHFileOperationW error 0x{code:X})",
+            normalized.display()
+        )))
+    }
+}
+
+#[cfg(not(windows))]
+pub fn move_to_recycle_bin(_path: &Path) -> Result<(), CleanerError> {
+    Err(CleanerError::Io(
+        "Recycle Bin is only available on Windows".into(),
+    ))
+}
+
+/// Opens the Windows Recycle Bin directly in Windows Explorer.
+#[cfg(windows)]
+pub fn open_recycle_bin() -> Result<(), CleanerError> {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+
+    Command::new("explorer.exe")
+        .arg("shell:RecycleBinFolder")
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| CleanerError::Io(format!("failed to open Recycle Bin: {e}")))
+}
+
+#[cfg(not(windows))]
+pub fn open_recycle_bin() -> Result<(), CleanerError> {
+    Err(CleanerError::Io(
+        "Explorer is only available on Windows".into(),
+    ))
+}
+
+/// Opens a directory, file (highlighted via `/select`), or virtual Recycle Bin target
+/// in Windows Explorer without flashing a console window.
+#[cfg(windows)]
+pub fn open_in_explorer(path: &Path) -> Result<(), CleanerError> {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CleanerError::InvalidPath("path is empty".into()));
+    }
+
+    if trimmed.eq_ignore_ascii_case("shell:RecycleBinFolder")
+        || trimmed.eq_ignore_ascii_case("recycle-bin")
+    {
+        return open_recycle_bin();
+    }
+
+    let cleaned = strip_extended_prefix(Path::new(trimmed));
+    let normalized = normalize_explorer_path(&cleaned);
+
+    let meta = std::fs::symlink_metadata(&normalized).map_err(|_| {
+        CleanerError::InvalidPath(format!("path does not exist: {}", normalized.display()))
+    })?;
+
+    if meta.is_dir() {
+        Command::new("explorer.exe")
+            .arg(&normalized)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| {
+                CleanerError::Io(format!(
+                    "failed to open folder {}: {e}",
+                    normalized.display()
+                ))
+            })
+    } else {
+        let display_str = normalized.to_string_lossy().replace('"', "");
+        Command::new("explorer.exe")
+            .raw_arg(format!("/select,\"{display_str}\""))
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| {
+                CleanerError::Io(format!(
+                    "failed to select file {}: {e}",
+                    normalized.display()
+                ))
+            })
+    }
+}
+
+#[cfg(not(windows))]
+pub fn open_in_explorer(_path: &Path) -> Result<(), CleanerError> {
+    Err(CleanerError::Io(
+        "Explorer is only available on Windows".into(),
+    ))
+}
+
+#[cfg(windows)]
+fn normalize_explorer_path(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy().replace('/', "\\");
+    let bytes = s.as_bytes();
+    // Convert bare drive letter like "C:" into "C:\\"
+    if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        PathBuf::from(format!("{s}\\"))
+    } else {
+        PathBuf::from(s)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_extended_prefix_handles_standard_and_unc_paths() {
+        assert_eq!(
+            strip_extended_prefix(Path::new(r"\\?\C:\Windows\Temp")),
+            PathBuf::from(r"C:\Windows\Temp")
+        );
+        assert_eq!(
+            strip_extended_prefix(Path::new(r"\\?\UNC\server\share\dir")),
+            PathBuf::from(r"\\server\share\dir")
+        );
+        assert_eq!(
+            strip_extended_prefix(Path::new(r"C:\Users")),
+            PathBuf::from(r"C:\Users")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn list_drives_contains_c_drive_with_valid_capacity() {
+        let drives = list_drives();
+        assert!(!drives.is_empty(), "expected at least one logical drive");
+        let c_drive = drives
+            .iter()
+            .find(|d| d.root.eq_ignore_ascii_case("C:\\"))
+            .expect("expected C:\\ drive to be present");
+        assert!(c_drive.total_bytes > 0);
+        assert!(c_drive.free_bytes <= c_drive.total_bytes);
+        assert_eq!(
+            c_drive.used_bytes,
+            c_drive.total_bytes - c_drive.free_bytes
+        );
+        assert!(
+            drives[0].root.eq_ignore_ascii_case("C:\\"),
+            "C:\\ should be sorted first"
+        );
+    }
+
+    #[test]
+    fn open_in_explorer_rejects_empty_and_missing_paths() {
+        assert!(matches!(
+            open_in_explorer(Path::new("")),
+            Err(CleanerError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            open_in_explorer(Path::new(r"C:\__definitely_missing_lumina_path_987654321__")),
+            Err(CleanerError::InvalidPath(_))
+        ));
+    }
+
+    #[test]
+    fn move_to_recycle_bin_blocks_protected_roots_and_missing_paths() {
+        for blocked in [
+            "",
+            r"C:\",
+            r"C:",
+            r"C:\Windows",
+            r"C:\Program Files",
+            r"C:\Program Files (x86)",
+            r"C:\Users",
+            r"C:\__missing_lumina_recycle_target__",
+        ] {
+            assert!(
+                matches!(
+                    move_to_recycle_bin(Path::new(blocked)),
+                    Err(CleanerError::InvalidPath(_))
+                ),
+                "expected InvalidPath for {blocked}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn move_to_recycle_bin_rejects_reparse_point_junction() {
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "lumina_recycle_junc_{}_{nanos}",
+            std::process::id()
+        ));
+        let target = base.join("target");
+        let junction = base.join("junction");
+        std::fs::create_dir_all(&target).unwrap();
+
+        let status = Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junction.to_string_lossy(),
+                &target.to_string_lossy(),
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .expect("invoke mklink /J");
+        assert!(status.success());
+
+        assert!(matches!(
+            move_to_recycle_bin(&junction),
+            Err(CleanerError::InvalidPath(_))
+        ));
+
+        let _ = std::fs::remove_dir(&junction);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
