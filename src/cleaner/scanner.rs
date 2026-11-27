@@ -1183,7 +1183,7 @@ fn scan_dir_stats_parallel(
                 }
             })
             .collect();
-        s.sort_by(|x, y| y.size_bytes.cmp(&x.size_bytes));
+        s.sort_by_key(|x| std::cmp::Reverse(x.size_bytes));
         s.truncate(sample_limit);
         s
     } else {

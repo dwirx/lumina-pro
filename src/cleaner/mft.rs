@@ -552,8 +552,10 @@ fn parse_fixed_mft_record(record: &[u8], record_id: u64) -> Option<ParsedRecord>
                                             read_u64_le(val, 0x00).unwrap_or(0) & FILE_REF_RECORD_MASK;
                                         let utf16_slice = &val[0x42..name_end];
                                         let units: Vec<u16> = utf16_slice
-                                            .chunks_exact(2)
-                                            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                                            .as_chunks::<2>()
+                                            .0
+                                            .iter()
+                                            .map(|&c| u16::from_le_bytes(c))
                                             .collect();
                                         name = String::from_utf16_lossy(&units);
                                         name_priority = prio;

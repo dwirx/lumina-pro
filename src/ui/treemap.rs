@@ -478,7 +478,7 @@ pub fn render_treemap(
     painter.rect_stroke(
         canvas_rect,
         Rounding::same(8.0),
-        Stroke::new(1.0, theme::BORDER),
+        Stroke::new(1.0_f32, theme::BORDER),
     );
 
     let inner_bounds = canvas_rect.shrink(3.0);
@@ -545,14 +545,14 @@ pub fn render_treemap(
                     Pos2::new(draw_rect.left() + inset, draw_rect.top() + inset),
                     Pos2::new(draw_rect.right() - inset, draw_rect.top() + inset),
                 ],
-                Stroke::new(1.0, bevel),
+                Stroke::new(1.0_f32, bevel),
             );
             painter.line_segment(
                 [
                     Pos2::new(draw_rect.left() + inset, draw_rect.top() + inset),
                     Pos2::new(draw_rect.left() + inset, draw_rect.bottom() - inset),
                 ],
-                Stroke::new(1.0, bevel),
+                Stroke::new(1.0_f32, bevel),
             );
         }
 
@@ -796,7 +796,7 @@ pub fn render_category_legend(ui: &mut Ui, active_category: &mut Option<FileCate
                         Rounding::same(4.0),
                         blend_rgb(theme::SURFACE_ALT, col, 0.28),
                     );
-                    p.rect_stroke(rect, Rounding::same(4.0), Stroke::new(1.0, col));
+                    p.rect_stroke(rect, Rounding::same(4.0), Stroke::new(1.0_f32, col));
                 } else if resp.hovered() {
                     p.rect_filled(rect, Rounding::same(4.0), theme::CONTROL_BG);
                 }

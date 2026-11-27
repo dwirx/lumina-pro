@@ -324,7 +324,7 @@ pub fn render_wiztree_view(
 
     Frame::none()
         .fill(theme::CARD_BG)
-        .stroke(Stroke::new(1.0, theme::BORDER))
+        .stroke(Stroke::new(1.0_f32, theme::BORDER))
         .rounding(Rounding::same(theme::CARD_ROUNDING))
         .inner_margin(Margin::symmetric(12.0, 10.0))
         .show(ui, |ui| {
@@ -551,7 +551,7 @@ fn draw_engine_badge(ui: &mut Ui, engine: ScanEngineKind) {
 fn render_live_scan_banner(ui: &mut Ui, root: &Path, snap: &ScanProgress) {
     Frame::none()
         .fill(theme::CLEANER_SOFT_BG)
-        .stroke(Stroke::new(1.0, theme::CLEANER_BORDER))
+        .stroke(Stroke::new(1.0_f32, theme::CLEANER_BORDER))
         .rounding(Rounding::same(7.0))
         .inner_margin(Margin::symmetric(10.0, 5.0))
         .show(ui, |ui| {
@@ -616,7 +616,7 @@ fn render_sub_tab_bar(ui: &mut Ui, state: &mut WizTreeViewState) {
 
         Frame::none()
             .fill(theme::SURFACE_ALT)
-            .stroke(Stroke::new(1.0, theme::BORDER))
+            .stroke(Stroke::new(1.0_f32, theme::BORDER))
             .rounding(Rounding::same(8.0))
             .inner_margin(Margin::same(2.5))
             .show(ui, |ui| {
@@ -656,7 +656,7 @@ fn render_sub_tab_bar(ui: &mut Ui, state: &mut WizTreeViewState) {
                         let p = ui.painter();
                         p.rect_filled(rect, Rounding::same(6.0), bg);
                         if border != Color32::TRANSPARENT {
-                            p.rect_stroke(rect, Rounding::same(6.0), Stroke::new(1.0, border));
+                            p.rect_stroke(rect, Rounding::same(6.0), Stroke::new(1.0_f32, border));
                         }
                         p.text(
                             rect.center(),
@@ -703,7 +703,7 @@ fn render_recycle_confirm_bar(
 ) {
     Frame::none()
         .fill(theme::MUTED_BG)
-        .stroke(Stroke::new(1.0, theme::MUTED_BORDER))
+        .stroke(Stroke::new(1.0_f32, theme::MUTED_BORDER))
         .rounding(Rounding::same(8.0))
         .inner_margin(Margin::symmetric(10.0, 6.0))
         .show(ui, |ui| {
@@ -792,7 +792,7 @@ fn render_tree_view(
     // Navigation & quick filter strip
     Frame::none()
         .fill(theme::SURFACE_ALT)
-        .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+        .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
         .rounding(Rounding::same(8.0))
         .inner_margin(Margin::symmetric(8.0, 5.0))
         .show(ui, |ui| {
@@ -960,7 +960,7 @@ fn render_tree_view(
 
                 let row_resp = Frame::none()
                     .fill(row_bg)
-                    .stroke(Stroke::new(1.0, row_border))
+                    .stroke(Stroke::new(1.0_f32, row_border))
                     .rounding(Rounding::same(6.0))
                     .inner_margin(Margin::symmetric(8.0, 4.0))
                     .show(ui, |ui| {
@@ -1264,7 +1264,7 @@ fn render_file_view(
     // Search bar + active extension/category filter chips
     Frame::none()
         .fill(theme::SURFACE_ALT)
-        .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+        .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
         .rounding(Rounding::same(8.0))
         .inner_margin(Margin::symmetric(8.0, 5.0))
         .show(ui, |ui| {
@@ -1417,7 +1417,7 @@ fn render_file_view(
 
                 let row_resp = Frame::none()
                     .fill(row_bg)
-                    .stroke(Stroke::new(1.0, row_border))
+                    .stroke(Stroke::new(1.0_f32, row_border))
                     .rounding(Rounding::same(6.0))
                     .inner_margin(Margin::symmetric(8.0, 4.0))
                     .show(ui, |ui| {

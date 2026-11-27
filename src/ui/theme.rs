@@ -78,30 +78,30 @@ pub fn apply_theme(ctx: &Context) {
     visuals.window_rounding = Rounding::same(CARD_ROUNDING);
     visuals.menu_rounding = Rounding::same(CONTROL_ROUNDING);
     visuals.selection.bg_fill = ACCENT_SOFT_BG;
-    visuals.selection.stroke = Stroke::new(1.0, ACCENT);
+    visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT);
 
     visuals.widgets.noninteractive.bg_fill = CARD_BG;
     visuals.widgets.noninteractive.weak_bg_fill = CARD_BG;
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER);
-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
     visuals.widgets.noninteractive.rounding = Rounding::same(CONTROL_ROUNDING);
 
     visuals.widgets.inactive.bg_fill = CONTROL_BG;
     visuals.widgets.inactive.weak_bg_fill = CONTROL_BG;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, BORDER);
-    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
     visuals.widgets.inactive.rounding = Rounding::same(CONTROL_ROUNDING);
 
     visuals.widgets.hovered.bg_fill = CONTROL_BG_HOVER;
     visuals.widgets.hovered.weak_bg_fill = CONTROL_BG_HOVER;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, ACCENT_BORDER);
-    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, ACCENT_BORDER);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
     visuals.widgets.hovered.rounding = Rounding::same(CONTROL_ROUNDING);
 
     visuals.widgets.active.bg_fill = ACCENT_SOFT_BG;
     visuals.widgets.active.weak_bg_fill = ACCENT_SOFT_BG;
-    visuals.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT);
-    visuals.widgets.active.fg_stroke = Stroke::new(1.0, ACCENT_LIGHT);
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, ACCENT);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, ACCENT_LIGHT);
     visuals.widgets.active.rounding = Rounding::same(CONTROL_ROUNDING);
 
     style.visuals = visuals;
@@ -154,7 +154,7 @@ pub fn draw_pill_badge(ui: &mut Ui, text: &str, bg: Color32, border: Color32, te
         let rounding = Rounding::same(rect.height() * 0.5);
         ui.painter().rect_filled(rect, rounding, bg);
         ui.painter()
-            .rect_stroke(rect, rounding, Stroke::new(1.0, border));
+            .rect_stroke(rect, rounding, Stroke::new(1.0_f32, border));
         let text_pos = Pos2::new(
             rect.center().x - galley.size().x * 0.5,
             rect.center().y - galley.size().y * 0.5,
@@ -248,8 +248,8 @@ pub fn draw_speaker_icon(
     if muted {
         let slash_from = Pos2::new(center.x - s * 0.68, center.y - s * 0.68);
         let slash_to = Pos2::new(center.x + s * 0.72, center.y + s * 0.72);
-        painter.line_segment([slash_from, slash_to], Stroke::new(3.4, MUTED_BG));
-        painter.line_segment([slash_from, slash_to], Stroke::new(1.9, MUTED_FG));
+        painter.line_segment([slash_from, slash_to], Stroke::new(3.4_f32, MUTED_BG));
+        painter.line_segment([slash_from, slash_to], Stroke::new(1.9_f32, MUTED_FG));
         return;
     }
 
@@ -291,7 +291,7 @@ pub fn draw_refresh_icon(
     let segments = 16;
     let start_angle = -PI * 0.35 + angle_offset;
     let sweep = TAU * 0.76;
-    let stroke = Stroke::new(1.75, color);
+    let stroke = Stroke::new(1.75_f32, color);
 
     let mut points = Vec::with_capacity(segments + 1);
     for i in 0..=segments {
@@ -319,7 +319,7 @@ pub fn draw_monitor_icon(painter: &Painter, center: Pos2, size: f32, color: Colo
     let screen_h = size * 0.66;
     let screen_center = center + Vec2::new(0.0, -size * 0.12);
     let screen_rect = Rect::from_center_size(screen_center, Vec2::new(screen_w, screen_h));
-    let stroke = Stroke::new(1.8, color);
+    let stroke = Stroke::new(1.8_f32, color);
 
     painter.rect_stroke(screen_rect, Rounding::same(size * 0.12), stroke);
 
@@ -342,7 +342,7 @@ pub fn draw_drive_icon(painter: &Painter, center: Pos2, size: f32, color: Color3
     let w = size * 0.92;
     let h = size * 0.62;
     let body = Rect::from_center_size(center, Vec2::new(w, h));
-    let stroke = Stroke::new(1.5, color);
+    let stroke = Stroke::new(1.5_f32, color);
 
     painter.rect_stroke(body, Rounding::same(3.0), stroke);
     // Horizontal bay slot line
@@ -352,7 +352,7 @@ pub fn draw_drive_icon(painter: &Painter, center: Pos2, size: f32, color: Color3
             Pos2::new(body.left() + 1.0, split_y),
             Pos2::new(body.right() - 1.0, split_y),
         ],
-        Stroke::new(1.2, color),
+        Stroke::new(1.2_f32, color),
     );
     // Activity LED dot
     painter.circle_filled(
@@ -375,7 +375,7 @@ pub fn draw_folder_icon(painter: &Painter, center: Pos2, size: f32, color: Color
         Vec2::new(w, h * 0.82),
     );
     let fill = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 44);
-    let stroke = Stroke::new(1.4, color);
+    let stroke = Stroke::new(1.4_f32, color);
 
     painter.rect_filled(tab, Rounding::same(2.0), fill);
     painter.rect_filled(body, Rounding::same(2.5), fill);
@@ -395,7 +395,7 @@ pub fn draw_file_icon(painter: &Painter, center: Pos2, size: f32, color: Color32
     let h = size * 0.84;
     let rect = Rect::from_center_size(center, Vec2::new(w, h));
     let fold = w * 0.32;
-    let stroke = Stroke::new(1.35, color);
+    let stroke = Stroke::new(1.35_f32, color);
 
     let outline = vec![
         Pos2::new(rect.left(), rect.top()),
@@ -427,7 +427,7 @@ pub fn draw_sliders_icon(painter: &Painter, center: Pos2, size: f32, color: Colo
     let half = size * 0.42;
     let y1 = center.y - size * 0.18;
     let y2 = center.y + size * 0.18;
-    let stroke = Stroke::new(1.5, color);
+    let stroke = Stroke::new(1.5_f32, color);
 
     painter.line_segment(
         [Pos2::new(center.x - half, y1), Pos2::new(center.x + half, y1)],
@@ -454,7 +454,7 @@ pub fn draw_shield_icon(painter: &Painter, center: Pos2, size: f32, color: Color
         Pos2::new(center.x - hw, center.y - hh * 0.55),
     ];
     let fill = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 40);
-    painter.add(Shape::convex_polygon(pts, fill, Stroke::new(1.35, color)));
+    painter.add(Shape::convex_polygon(pts, fill, Stroke::new(1.35_f32, color)));
 }
 
 /// Draws a crisp custom checkbox with emerald checkmark.
@@ -488,13 +488,13 @@ pub fn custom_checkbox(ui: &mut Ui, checked: &mut bool) -> bool {
         };
 
         painter.rect_filled(rect, rounding, bg);
-        painter.rect_stroke(rect, rounding, Stroke::new(1.0, border));
+        painter.rect_stroke(rect, rounding, Stroke::new(1.0_f32, border));
 
         if *checked {
             let p1 = Pos2::new(rect.left() + 4.0, rect.center().y + 0.5);
             let p2 = Pos2::new(rect.center().x - 1.0, rect.bottom() - 4.0);
             let p3 = Pos2::new(rect.right() - 3.5, rect.top() + 4.5);
-            let check_stroke = Stroke::new(2.0, BG_DARK);
+            let check_stroke = Stroke::new(2.0_f32, BG_DARK);
             painter.line_segment([p1, p2], check_stroke);
             painter.line_segment([p2, p3], check_stroke);
         }
@@ -629,7 +629,7 @@ pub fn styled_slider(
             Color32::from_rgb(0xF8, 0xFA, 0xFC)
         };
         painter.circle_filled(thumb_center, thumb_r, thumb_center_fill);
-        painter.circle_stroke(thumb_center, thumb_r - 1.0, Stroke::new(2.1, fill_color));
+        painter.circle_stroke(thumb_center, thumb_r - 1.0, Stroke::new(2.1_f32, fill_color));
 
         let inner_r = if dragging { 3.0 } else { 2.4 };
         painter.circle_filled(thumb_center, inner_r, fill_color);
@@ -692,7 +692,7 @@ pub fn toggle_switch(ui: &mut Ui, on: &mut bool) -> bool {
         let border = if *on { ACCENT_LIGHT } else { BORDER };
 
         painter.rect_filled(rect, Rounding::same(radius), bg);
-        painter.rect_stroke(rect, Rounding::same(radius), Stroke::new(1.0, border));
+        painter.rect_stroke(rect, Rounding::same(radius), Stroke::new(1.0_f32, border));
 
         let circle_x = egui::lerp((rect.left() + radius)..=(rect.right() - radius), how_on);
         let knob_color = if *on {
@@ -731,7 +731,7 @@ pub fn step_button(ui: &mut Ui, label: &str, tone: SliderTone) -> Response {
 
         let rounding = Rounding::same(7.0);
         painter.rect_filled(rect, rounding, bg);
-        painter.rect_stroke(rect, rounding, Stroke::new(1.0, border));
+        painter.rect_stroke(rect, rounding, Stroke::new(1.0_f32, border));
         painter.text(
             rect.center(),
             Align2::CENTER_CENTER,
@@ -828,7 +828,7 @@ pub fn action_button(
 
         let rounding = Rounding::same(7.0);
         painter.rect_filled(rect, rounding, bg);
-        painter.rect_stroke(rect, rounding, Stroke::new(1.0, border));
+        painter.rect_stroke(rect, rounding, Stroke::new(1.0_f32, border));
         painter.text(
             rect.center(),
             Align2::CENTER_CENTER,

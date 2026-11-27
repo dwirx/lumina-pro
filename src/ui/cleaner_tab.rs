@@ -476,7 +476,7 @@ impl CleanerTab {
                     painter.rect_stroke(
                         rect,
                         Rounding::same(12.0),
-                        Stroke::new(1.0, theme::CLEANER_BORDER),
+                        Stroke::new(1.0_f32, theme::CLEANER_BORDER),
                     );
                     theme::draw_shield_icon(
                         painter,
@@ -512,7 +512,7 @@ impl CleanerTab {
                     };
                     let painter = ui.painter();
                     painter.rect_filled(rect, Rounding::same(12.0), bg);
-                    painter.rect_stroke(rect, Rounding::same(12.0), Stroke::new(1.0, border));
+                    painter.rect_stroke(rect, Rounding::same(12.0), Stroke::new(1.0_f32, border));
                     theme::draw_shield_icon(
                         painter,
                         Pos2::new(rect.left() + 14.0, rect.center().y),
@@ -548,7 +548,7 @@ impl CleanerTab {
         if self.drives.is_empty() {
             Frame::none()
                 .fill(theme::CARD_BG)
-                .stroke(Stroke::new(1.0, theme::BORDER))
+                .stroke(Stroke::new(1.0_f32, theme::BORDER))
                 .rounding(Rounding::same(10.0))
                 .inner_margin(Margin::symmetric(12.0, 10.0))
                 .show(ui, |ui| {
@@ -607,7 +607,7 @@ impl CleanerTab {
                                         ui.set_max_width(card_w);
                                         Frame::none()
                                             .fill(theme::CARD_BG)
-                                            .stroke(Stroke::new(1.0, border_color))
+                                            .stroke(Stroke::new(1.0_f32, border_color))
                                             .rounding(Rounding::same(9.0))
                                             .inner_margin(Margin::symmetric(9.0, 7.0))
                                             .show(ui, |ui| {
@@ -814,7 +814,7 @@ impl CleanerTab {
 
         Frame::none()
             .fill(theme::SURFACE_ALT)
-            .stroke(Stroke::new(1.0, theme::BORDER))
+            .stroke(Stroke::new(1.0_f32, theme::BORDER))
             .rounding(Rounding::same(9.0))
             .inner_margin(Margin::same(3.0))
             .show(ui, |ui| {
@@ -856,7 +856,7 @@ impl CleanerTab {
                             painter.rect_stroke(
                                 rect,
                                 Rounding::same(7.0),
-                                Stroke::new(1.0, border),
+                                Stroke::new(1.0_f32, border),
                             );
                         }
                         painter.text(
@@ -901,7 +901,7 @@ impl CleanerTab {
 
         Frame::none()
             .fill(theme::CARD_BG)
-            .stroke(Stroke::new(1.0, theme::BORDER))
+            .stroke(Stroke::new(1.0_f32, theme::BORDER))
             .rounding(Rounding::same(theme::CARD_ROUNDING))
             .inner_margin(Margin::symmetric(12.0, 10.0))
             .show(ui, |ui| {
@@ -1109,7 +1109,7 @@ impl CleanerTab {
 
                     Frame::none()
                         .fill(bg)
-                        .stroke(Stroke::new(1.0, border))
+                        .stroke(Stroke::new(1.0_f32, border))
                         .rounding(Rounding::same(8.0))
                         .inner_margin(Margin::symmetric(10.0, 7.0))
                         .show(ui, |ui| {
@@ -1187,7 +1187,7 @@ impl CleanerTab {
                     ui.add_space(6.0);
                     Frame::none()
                         .fill(theme::ACCENT_SOFT_BG)
-                        .stroke(Stroke::new(1.0, theme::ACCENT_BORDER))
+                        .stroke(Stroke::new(1.0_f32, theme::ACCENT_BORDER))
                         .rounding(Rounding::same(7.0))
                         .inner_margin(Margin::symmetric(10.0, 5.0))
                         .show(ui, |ui| {
@@ -1231,7 +1231,7 @@ impl CleanerTab {
                     };
                     Frame::none()
                         .fill(theme::CLEANER_SOFT_BG)
-                        .stroke(Stroke::new(1.0, theme::CLEANER_BORDER))
+                        .stroke(Stroke::new(1.0_f32, theme::CLEANER_BORDER))
                         .rounding(Rounding::same(7.0))
                         .inner_margin(Margin::symmetric(10.0, 6.0))
                         .show(ui, |ui| {
@@ -1327,7 +1327,7 @@ impl CleanerTab {
                             // Collapsible Group Header Strip with Group Select Toggle
                             let header_resp = Frame::none()
                                 .fill(theme::SURFACE_ALT)
-                                .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+                                .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
                                 .rounding(Rounding::same(7.0))
                                 .inner_margin(Margin::symmetric(10.0, 5.0))
                                 .show(ui, |ui| {
@@ -1423,7 +1423,7 @@ impl CleanerTab {
 
                                 Frame::none()
                                     .fill(row_bg)
-                                    .stroke(Stroke::new(1.0, row_border))
+                                    .stroke(Stroke::new(1.0_f32, row_border))
                                     .rounding(Rounding::same(8.0))
                                     .inner_margin(Margin::symmetric(9.0, 6.0))
                                     .show(ui, |ui| {
@@ -1629,7 +1629,7 @@ impl CleanerTab {
                                             ui.add_space(5.0);
                                             Frame::none()
                                                 .fill(theme::BG_DARK)
-                                                .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+                                                .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
                                                 .rounding(Rounding::same(6.0))
                                                 .inner_margin(Margin::symmetric(10.0, 6.0))
                                                 .show(ui, |ui| {

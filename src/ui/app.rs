@@ -934,7 +934,7 @@ impl BrightnessApp {
                     ui.painter().rect_stroke(
                         icon_rect,
                         Rounding::same(10.0),
-                        Stroke::new(1.0, badge_border),
+                        Stroke::new(1.0_f32, badge_border),
                     );
                     match self.active_tab {
                         ActiveTab::Controls => {
@@ -972,7 +972,7 @@ impl BrightnessApp {
                     ui.add_space(16.0);
                     Frame::none()
                         .fill(theme::SURFACE_ALT)
-                        .stroke(Stroke::new(1.0, theme::BORDER))
+                        .stroke(Stroke::new(1.0_f32, theme::BORDER))
                         .rounding(Rounding::same(10.0))
                         .inner_margin(Margin::same(3.0))
                         .show(ui, |ui| {
@@ -1040,7 +1040,7 @@ impl BrightnessApp {
                         painter.rect_stroke(
                             btn_rect,
                             Rounding::same(8.0),
-                            Stroke::new(1.0, border),
+                            Stroke::new(1.0_f32, border),
                         );
 
                         let spin_angle = if active_busy {
@@ -1097,7 +1097,7 @@ impl BrightnessApp {
         let painter = ui.painter();
         painter.rect_filled(rect, Rounding::same(8.0), bg);
         if border != Color32::TRANSPARENT {
-            painter.rect_stroke(rect, Rounding::same(8.0), Stroke::new(1.0, border));
+            painter.rect_stroke(rect, Rounding::same(8.0), Stroke::new(1.0_f32, border));
         }
 
         // Icon + label centered together inside tab pill
@@ -1155,7 +1155,7 @@ impl BrightnessApp {
 
         Frame::none()
             .fill(theme::CARD_BG)
-            .stroke(Stroke::new(1.0, card_border))
+            .stroke(Stroke::new(1.0_f32, card_border))
             .rounding(Rounding::same(theme::CARD_ROUNDING))
             .inner_margin(Margin::symmetric(14.0, 10.0))
             .show(ui, |ui| {
@@ -1171,7 +1171,7 @@ impl BrightnessApp {
                             ui.painter().rect_stroke(
                                 icon_rect,
                                 Rounding::same(8.0),
-                                Stroke::new(1.0, icon_border),
+                                Stroke::new(1.0_f32, icon_border),
                             );
                             theme::draw_speaker_icon(
                                 ui.painter(),
@@ -1221,7 +1221,7 @@ impl BrightnessApp {
                         ui.painter().rect_stroke(
                             icon_rect,
                             Rounding::same(8.0),
-                            Stroke::new(1.0, icon_border),
+                            Stroke::new(1.0_f32, icon_border),
                         );
                         theme::draw_speaker_icon(
                             ui.painter(),
@@ -1311,7 +1311,7 @@ impl BrightnessApp {
                             ui.painter().rect_stroke(
                                 m_rect,
                                 Rounding::same(6.0),
-                                Stroke::new(1.0, m_bdr),
+                                Stroke::new(1.0_f32, m_bdr),
                             );
                             ui.painter().text(
                                 m_rect.center(),
@@ -1421,7 +1421,7 @@ impl BrightnessApp {
 
                 let painter = ui.painter();
                 painter.rect_filled(rect, Rounding::same(10.0), bg);
-                painter.rect_stroke(rect, Rounding::same(10.0), Stroke::new(1.0, border));
+                painter.rect_stroke(rect, Rounding::same(10.0), Stroke::new(1.0_f32, border));
 
                 painter.text(
                     Pos2::new(rect.center().x, rect.top() + 14.0),
@@ -1466,7 +1466,7 @@ impl BrightnessApp {
 
         Frame::none()
             .fill(theme::CARD_BG)
-            .stroke(Stroke::new(1.0, card_border))
+            .stroke(Stroke::new(1.0_f32, card_border))
             .rounding(Rounding::same(theme::CARD_ROUNDING))
             .inner_margin(Margin::symmetric(14.0, 9.0))
             .show(ui, |ui| {
@@ -1572,7 +1572,7 @@ impl BrightnessApp {
 
         let frame_resp = Frame::none()
             .fill(theme::CARD_BG)
-            .stroke(Stroke::new(1.0, border_color))
+            .stroke(Stroke::new(1.0_f32, border_color))
             .rounding(Rounding::same(theme::CARD_ROUNDING))
             .inner_margin(Margin::symmetric(14.0, 9.0))
             .show(ui, |ui| {
@@ -1688,7 +1688,7 @@ impl BrightnessApp {
         ui.add_space(12.0);
         Frame::none()
             .fill(theme::CARD_BG)
-            .stroke(Stroke::new(1.0, theme::BORDER))
+            .stroke(Stroke::new(1.0_f32, theme::BORDER))
             .rounding(Rounding::same(theme::CARD_ROUNDING))
             .inner_margin(Margin::symmetric(24.0, 28.0))
             .show(ui, |ui| {
@@ -1765,7 +1765,7 @@ impl BrightnessApp {
                         Pos2::new(panel_rect.left(), panel_rect.top()),
                         Pos2::new(panel_rect.right(), panel_rect.top()),
                     ],
-                    Stroke::new(1.0, theme::BORDER_SUBTLE),
+                    Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
                 );
 
                 ui.horizontal(|ui| {
@@ -1838,7 +1838,7 @@ impl BrightnessApp {
                             ui.painter().rect_stroke(
                                 rect,
                                 Rounding::same(6.0),
-                                Stroke::new(1.0, border),
+                                Stroke::new(1.0_f32, border),
                             );
                             ui.painter().text(
                                 rect.center(),
@@ -2232,6 +2232,6 @@ mod tests {
         assert_eq!(icon.width, 32);
         assert_eq!(icon.height, 32);
         assert_eq!(icon.rgba.len(), 32 * 32 * 4);
-        assert!(icon.rgba.chunks_exact(4).any(|px| px[3] > 200));
+        assert!(icon.rgba.as_chunks::<4>().0.iter().any(|px| px[3] > 200));
     }
 }
