@@ -20,7 +20,7 @@ fn caption(ui: &mut Ui, text: impl Into<String>) {
     );
 }
 
-fn headroom(s: &StatusSnapshot) -> Option<u8> {
+pub(super) fn headroom(s: &StatusSnapshot) -> Option<u8> {
     let cpu = s.cpu_percent?;
     let memory = memory_percent(s)?;
     Some((100.0 - (cpu + memory) * 0.5).clamp(0.0, 100.0).round() as u8)

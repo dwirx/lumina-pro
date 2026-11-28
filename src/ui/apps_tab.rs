@@ -45,6 +45,8 @@ impl Drop for SizeWorker {
 
 #[derive(Default)]
 pub struct AppsTab {
+    startup: super::startup::Startup,
+    startup_open: bool,
     inventory: AppInventory,
     view: View,
     largest_first: bool,
@@ -61,6 +63,9 @@ pub struct AppsTab {
 }
 
 impl AppsTab {
+    pub fn open_startup(&mut self) {
+        self.startup_open = true;
+    }
     fn set_inventory(&mut self, inventory: AppInventory, ctx: &Context) {
         self.sizes = None;
         self.inventory = inventory;
@@ -139,6 +144,10 @@ impl AppsTab {
     }
 
     pub fn refresh(&mut self, ctx: &Context) {
+        if self.startup_open {
+            self.startup.refresh(ctx);
+            return;
+        }
         if self.worker.is_some() {
             return;
         }
@@ -151,13 +160,17 @@ impl AppsTab {
     }
 
     pub fn show(&mut self, ui: &mut Ui) {
-        if !self.loaded {
+        if !self.loaded && !self.startup_open {
             self.refresh(ui.ctx());
         }
         self.poll(ui.ctx());
         self.poll_sizes();
         ui.add_enabled_ui(self.confirmation.is_none(), |ui| {
             self.toolbar(ui);
+            if self.startup_open {
+                self.startup.show(ui, &self.search);
+                return;
+            }
             self.feedback(ui);
             ui.horizontal_top(|ui| {
                 let list_width = (ui.available_width() * 0.43).clamp(210.0, 420.0);
@@ -184,11 +197,19 @@ impl AppsTab {
             let installed = format!("Installed ({})", self.inventory.installed.len());
             let leftovers = format!("Leftovers ({})", self.inventory.removed.len());
             for (view, label) in [(View::Installed, installed), (View::Leftovers, leftovers)] {
-                if ui.selectable_label(self.view == view, label).clicked() && self.view != view {
+                if ui
+                    .selectable_label(!self.startup_open && self.view == view, label)
+                    .clicked()
+                    && (self.view != view || self.startup_open)
+                {
+                    self.startup_open = false;
                     self.view = view;
                     self.current = None;
                     self.selected.clear();
                 }
+            }
+            if ui.selectable_label(self.startup_open, "Startup").clicked() {
+                self.startup_open = true;
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui

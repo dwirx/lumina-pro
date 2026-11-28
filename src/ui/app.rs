@@ -477,6 +477,10 @@ impl BrightnessApp {
         let initial_env = std::env::var("LUMINA_INITIAL_TAB").ok();
         let chosen_tab = initial_tab_arg.or(initial_env.as_deref());
         let (active_tab, initial_sub_view, initial_scan_path) = parse_initial_tab(chosen_tab);
+        let mut apps_tab = AppsTab::default();
+        if chosen_tab.is_some_and(|s| s.trim().eq_ignore_ascii_case("startup")) {
+            apps_tab.open_startup();
+        }
         let mut cleaner_tab = CleanerTab::new();
         cleaner_tab.set_initial_view(initial_sub_view, initial_scan_path);
 
@@ -484,7 +488,7 @@ impl BrightnessApp {
             active_tab,
             worker,
             cleaner_tab,
-            apps_tab: AppsTab::default(),
+            apps_tab,
             optimize_tab: OptimizeTab::default(),
             status_tab: StatusTab::new(ctx),
             monitors,
@@ -1991,7 +1995,7 @@ fn parse_initial_tab(raw: Option<&str>) -> (ActiveTab, CleanerSubView, Option<Pa
 
     if val.eq_ignore_ascii_case("status") {
         (ActiveTab::Status, CleanerSubView::JunkCleaner, None)
-    } else if val.eq_ignore_ascii_case("apps") {
+    } else if val.eq_ignore_ascii_case("apps") || val.eq_ignore_ascii_case("startup") {
         (ActiveTab::Apps, CleanerSubView::JunkCleaner, None)
     } else if val.eq_ignore_ascii_case("optimize") {
         (ActiveTab::Optimize, CleanerSubView::JunkCleaner, None)

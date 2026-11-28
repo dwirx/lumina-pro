@@ -81,6 +81,8 @@ impl OperationResult {
 
 #[cfg(windows)]
 pub use native::{execute, preview};
+#[cfg(windows)]
+pub(crate) use native::powershell;
 
 #[cfg(not(windows))]
 pub fn preview() -> Result<OptimizePreview, String> {
@@ -547,7 +549,7 @@ if ($json) { $request = $json | ConvertFrom-Json }
         }
     }
 
-    fn powershell<T: DeserializeOwned>(
+    pub(crate) fn powershell<T: DeserializeOwned>(
         scripts: &[&str],
         input: Option<&serde_json::Value>,
     ) -> Result<T, String> {
@@ -601,9 +603,9 @@ if ($json) { $request = $json | ConvertFrom-Json }
                 None => format!("Windows PowerShell returned {}.", output.status),
             });
         }
-        sent.map_err(|error| format!("Could not send the Optimize selection. {error}"))?;
+        sent.map_err(|error| format!("Could not send the Windows selection. {error}"))?;
         serde_json::from_slice(&output.stdout)
-            .map_err(|error| format!("Windows returned an unreadable Optimize result. {error}"))
+            .map_err(|error| format!("Windows returned an unreadable Windows result. {error}"))
     }
 
     const STARTUP_FUNCTIONS: &str = r#"

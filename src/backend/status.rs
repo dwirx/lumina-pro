@@ -2,6 +2,8 @@ use std::path::PathBuf;
 
 #[derive(Clone, Debug, Default)]
 pub struct StatusSnapshot {
+    pub sensors: super::sensors::Sensors,
+    pub swap_used: Option<u64>,
     pub cpu_name: String,
     pub cpu_mhz: u64,
     pub display_adapter: String,
@@ -165,6 +167,7 @@ mod windows_status {
                     .first()
                     .map(|cpu| cpu.brand().to_owned())
                     .unwrap_or_default(),
+                sensors: crate::backend::sensors::latest(),
                 cpu_count: self.system.cpus().len(),
                 cpu_mhz: self.system.cpus().first().map_or(0, |cpu| cpu.frequency()),
                 display_adapter: self.display_adapter.clone(),
@@ -178,7 +181,8 @@ mod windows_status {
             }
 
             self.system
-                .refresh_memory_specifics(MemoryRefreshKind::nothing().with_ram());
+                .refresh_memory_specifics(MemoryRefreshKind::nothing().with_ram().with_swap());
+            snapshot.swap_used = Some(self.system.used_swap());
             let total = self.system.total_memory();
             if total != 0 {
                 snapshot.memory_total = Some(total);

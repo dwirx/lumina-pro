@@ -105,6 +105,9 @@ Open **Clean** to scan supported locations for the current installation. The cat
 
 ### 4. WizTree Pro Disk Analyzer & Treemap
 
+- Select a drive and choose **Map selected drive**. Use **This folder** or **Largest files** beside the treemap, or switch to **Detailed tables**. Explicit CLI folder targets begin scanning immediately.
+
+
 Built for maximum Windows scanning speed and visual clarity:
 
 - **Clickable 4-Column Drive Strip**: displays all mounted drives (`C:\` first) with color-coded usage bars (`<70%` emerald, `70–85%` amber, `>85%` coral). Click any drive card to immediately analyze it in WizTree, or click **`Open`** to open it in Windows Explorer.
@@ -121,12 +124,16 @@ Built for maximum Windows scanning speed and visual clarity:
 
 ### 5. Live System Status
 
+- Health shows CPU and memory headroom. Thermal shows the Windows thermal-zone temperature and a supported GPU sensor. Battery capacity and charge state use hardware readings when available.
+
 - Open **Status** with `Ctrl+3` or `--tab status`. The charts update about once per second and show up to 30 samples. Disk shows read and write rates, and Network shows download and upload rates. Readings depend on the available Windows counters and hardware.
 - Search processes by name, PID, or executable path, click a column to sort, and select a process to see its executable, parent process, and uptime when Windows makes those details available.
 - Left-click the Lumina notification-area icon or choose **Tray panel** in Status to open the live monitor. It shows CPU and GPU activity, memory, free space on the Windows drive, network traffic, disk activity, battery, and the five busiest processes. Select a process for details. Session counters track completed maintenance until Lumina exits. Right-click for **Open Status**, **Keep Screen On**, **Clean Screen**, and **Quit**. The runner animates faster as CPU load rises. Minimizing the main window keeps the tray active.
 - **Keep Screen On** keeps the display awake while Lumina is running. **Clean Screen** opens a black fullscreen window. Press `Esc` or `Alt+F4` to exit.
 
 ### 6. Apps
+
+- Open **Startup** to filter boot/logon scheduled tasks and third-party services. Review the entry before changing automatic startup. Protected and delayed-start services are view-only. Service changes take effect on a future start.
 
 - The installed list shows each app's version and size. Select an app to see whether the size comes from its installer or a background measurement of its installation folder. Measurements skip linked folders. Missing or incomplete measurements appear as unavailable.
 - Review classic Windows installers, current-user Store apps, and Scoop packages. Lumina launches the registered uninstaller after confirmation and checks whether the app still appears in the inventory.

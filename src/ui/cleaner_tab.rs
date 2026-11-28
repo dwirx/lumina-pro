@@ -98,6 +98,8 @@ pub struct CleanerTab {
 
     // WizTree Pro Analyzer
     pending_initial_scan: Option<PathBuf>,
+    choosing_drive: bool,
+    chosen_root: Option<PathBuf>,
     wiztree: WizTreeViewState,
 }
 
@@ -125,6 +127,8 @@ impl CleanerTab {
             confirm_single_clean_id: None,
             last_clean_report: None,
             pending_initial_scan: None,
+            choosing_drive: true,
+            chosen_root: None,
             wiztree: WizTreeViewState::new(),
         }
     }
@@ -165,11 +169,10 @@ impl CleanerTab {
             }
             CleanerSubView::DiskExplorer if !self.analysis_opened => {
                 self.analysis_opened = true;
-                let path = self
-                    .pending_initial_scan
-                    .take()
-                    .unwrap_or_else(|| self.wiztree.target_root().to_path_buf());
-                self.wiztree.start_scan(path, ctx);
+                if let Some(path) = self.pending_initial_scan.take() {
+                    self.choosing_drive = false;
+                    self.wiztree.start_scan(path, ctx);
+                }
             }
             _ => {}
         }
@@ -184,6 +187,7 @@ impl CleanerTab {
                     self.start_junk_scan(ctx);
                 }
             }
+            CleanerSubView::DiskExplorer if self.choosing_drive => {}
             CleanerSubView::DiskExplorer => {
                 let root = self.wiztree.target_root().to_path_buf();
                 self.wiztree.start_scan(root, ctx);
@@ -416,6 +420,10 @@ impl CleanerTab {
         self.ensure_initialized(ctx);
         let mut feedback = self.poll_jobs(ctx);
 
+        if self.sub_view == CleanerSubView::DiskExplorer && self.choosing_drive {
+            return self.drive_landing(ui, ctx).or(feedback);
+        }
+
         // 1. Compact Top Status Bar with Admin / MFT Turbo Badge or Relaunch Button
         if let Some(fb) = self.render_admin_status_bar(ui, ctx) {
             feedback = Some(fb);
@@ -424,9 +432,16 @@ impl CleanerTab {
 
         // 2. Compact Responsive 2-4 Column Drive Cards Strip
         if self.sub_view == CleanerSubView::DiskExplorer {
-            if let Some(fb) = self.render_drive_strip(ui, ctx) {
-                feedback = Some(fb);
-            }
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(!self.wiztree.is_scanning(), egui::Button::new("All drives"))
+                    .clicked()
+                {
+                    self.choosing_drive = true;
+                    self.start_drive_refresh(ctx);
+                }
+                ui.label(self.wiztree.target_root().display().to_string());
+            });
             ui.add_space(7.0);
         }
 
@@ -454,6 +469,83 @@ impl CleanerTab {
     // -----------------------------------------------------------------------
     // Section 1: Admin Elevation Status / Turbo MFT Bar
     // -----------------------------------------------------------------------
+
+    fn drive_landing(&mut self, ui: &mut Ui, ctx: &Context) -> Option<CleanerFeedback> {
+        let root = self
+            .chosen_root
+            .as_ref()
+            .and_then(|path| self.drives.iter().find(|d| Path::new(&d.root) == path))
+            .or_else(|| {
+                self.drives.iter().find(|d| {
+                    paths_match_case_insensitive(Path::new(&d.root), self.wiztree.target_root())
+                })
+            })
+            .or_else(|| self.drives.first())
+            .cloned();
+        ui.vertical_centered(|ui| {
+            ui.add_space((ui.available_height() * 0.12).clamp(12.0, 90.0));
+            super::planet::show(ui, (ui.available_height() * 0.31).clamp(72.0, 165.0), false);
+            ui.add_space(12.0);
+            ui.heading("Map your disk");
+            ui.label("Choose a drive to explore folders and find your largest files.");
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                ui.add_space(((ui.available_width() - 285.0) * 0.5).max(0.0));
+                egui::ComboBox::from_id_salt("analyze_drive")
+                    .width(285.0)
+                    .selected_text(
+                        root.as_ref()
+                            .map_or_else(|| "Choose a drive".into(), drive_display_title),
+                    )
+                    .show_ui(ui, |ui| {
+                        for drive in &self.drives {
+                            let label = format!(
+                                "{} · {} free of {}",
+                                drive_display_title(drive),
+                                format_bytes(drive.free_bytes),
+                                format_bytes(drive.total_bytes)
+                            );
+                            if ui
+                                .selectable_label(
+                                    root.as_ref().is_some_and(|r| r.root == drive.root),
+                                    label,
+                                )
+                                .clicked()
+                            {
+                                self.chosen_root = Some(PathBuf::from(&drive.root));
+                            }
+                        }
+                    });
+            });
+            if let Some(d) = &root {
+                ui.label(format!(
+                    "{} free of {}",
+                    format_bytes(d.free_bytes),
+                    format_bytes(d.total_bytes)
+                ));
+            }
+            if ui
+                .add_enabled(
+                    root.is_some() && !self.wiztree.is_scanning(),
+                    egui::Button::new("Map selected drive"),
+                )
+                .clicked()
+            {
+                if let Some(d) = root {
+                    self.choosing_drive = false;
+                    self.wiztree.start_scan(PathBuf::from(d.root), ctx);
+                }
+            }
+        });
+        let drive_action = ui
+            .collapsing("Drive details", |ui| self.render_drive_strip(ui, ctx))
+            .body_returned
+            .flatten();
+        if self.wiztree.is_scanning() {
+            self.choosing_drive = false;
+        }
+        drive_action
+    }
 
     fn render_admin_status_bar(&mut self, ui: &mut Ui, ctx: &Context) -> Option<CleanerFeedback> {
         let mut feedback: Option<CleanerFeedback> = None;

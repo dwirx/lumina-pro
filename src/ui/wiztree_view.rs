@@ -78,6 +78,7 @@ pub struct WizTreeViewState {
     // Active sub-tab & split treemap toggle
     active_tab: WizTreeSubTab,
     show_treemap: bool,
+    map_first: bool,
 
     // Tree View navigation & filter
     current_dir: PathBuf,
@@ -119,6 +120,7 @@ impl WizTreeViewState {
             scan_job: None,
             active_tab: WizTreeSubTab::TreeView,
             show_treemap: true,
+            map_first: true,
             current_dir: default_root,
             tree_filter: String::new(),
             cached_children_dir: None,
@@ -162,6 +164,17 @@ impl WizTreeViewState {
         }
         self.analyze_tools.reset();
         self.cancel_scan();
+        if self.target_root != root {
+            self.disk_tree = None;
+            self.selected_path = None;
+            self.cached_children.clear();
+            self.cached_file_results.clear();
+            self.recycled_paths.clear();
+            self.active_ext_filter = None;
+            self.active_category_filter = None;
+            self.tree_filter.clear();
+            self.file_query.clear();
+        }
         self.target_root = root.clone();
         self.current_dir = root.clone();
         self.cached_children_dir = None;
@@ -353,7 +366,13 @@ pub fn render_wiztree_view(
             ui.add_space(8.0);
 
             // 2. WizTree 3-View Sub-Bar (Tree View | File View | File Types) + Treemap Toggle
-            render_sub_tab_bar(ui, state);
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut state.map_first, true, "Disk map");
+                ui.selectable_value(&mut state.map_first, false, "Detailed tables");
+            });
+            if !state.map_first {
+                render_sub_tab_bar(ui, state);
+            }
 
             if let Some(path) = state.confirm_recycle_path.take() {
                 state.analyze_tools.review_one(path);
@@ -383,6 +402,10 @@ pub fn render_wiztree_view(
 
             ui.add_space(6.0);
 
+            if state.map_first {
+                render_map_workspace(ui, ctx, state, &mut outcome);
+                return;
+            }
             // Allocate vertical split between active table view and bottom Squarified Treemap.
             let total_avail_h = ui.available_height().max(200.0);
             let treemap_block_h = if state.show_treemap {
@@ -1764,6 +1787,126 @@ fn render_file_types_view(ui: &mut Ui, state: &mut WizTreeViewState, area_height
 // Section 4: Bottom Split Interactive Squarified Treemap
 // ---------------------------------------------------------------------------
 
+fn render_map_workspace(
+    ui: &mut Ui,
+    ctx: &Context,
+    state: &mut WizTreeViewState,
+    outcome: &mut WizTreeOutcome,
+) {
+    let h = (ui.available_height() - 48.0).clamp(195.0, 640.0);
+    ui.horizontal(|ui| {
+        if ui.button("Up").clicked() {
+            state.navigate_up();
+        }
+        ui.add(egui::Label::new(state.current_dir.display().to_string()).truncate());
+    });
+    ui.horizontal_top(|ui| {
+        let side = (ui.available_width() * 0.27).clamp(155.0, 260.0);
+        ui.allocate_ui_with_layout(
+            egui::vec2(side, h),
+            egui::Layout::top_down(Align::Min),
+            |ui| {
+                ui.set_width(side);
+                ui.horizontal(|ui| {
+                    ui.selectable_value(
+                        &mut state.active_tab,
+                        WizTreeSubTab::TreeView,
+                        "This folder",
+                    );
+                    ui.selectable_value(
+                        &mut state.active_tab,
+                        WizTreeSubTab::FileView,
+                        "Largest files",
+                    );
+                });
+                if state.active_tab == WizTreeSubTab::FileTypes {
+                    state.active_tab = WizTreeSubTab::TreeView;
+                }
+                let count_size =
+                    |(count, size): (usize, u64), bytes| (count + 1, size.saturating_add(bytes));
+                let (listed_count, listed_bytes) = if state.active_tab == WizTreeSubTab::TreeView {
+                    state.ensure_children_cache();
+                    state
+                        .cached_children
+                        .iter()
+                        .filter(|item| !state.is_recycled(&item.path))
+                        .map(|item| item.size_bytes)
+                        .take(300)
+                        .fold((0, 0), count_size)
+                } else {
+                    state.ensure_file_search_cache();
+                    state
+                        .cached_file_results
+                        .iter()
+                        .filter(|item| !state.is_recycled(&item.path))
+                        .map(|item| item.size_bytes)
+                        .take(300)
+                        .fold((0, 0), count_size)
+                };
+                ui.label(
+                    RichText::new(format!(
+                        "{} listed · {}",
+                        listed_count,
+                        format_bytes(listed_bytes)
+                    ))
+                    .small()
+                    .color(theme::TEXT_SECONDARY),
+                );
+                let mut pick = None;
+                egui::ScrollArea::vertical()
+                    .id_salt("map_sidebar")
+                    .max_height(h - 30.0)
+                    .show(ui, |ui| {
+                        let mut row = |name: &str, path: &Path, bytes: u64, dir: bool| {
+                            let resp = ui.add_sized(
+                                [side, 35.0],
+                                egui::Button::new(format!(
+                                    "{}{} · {}",
+                                    name,
+                                    if dir { " /" } else { "" },
+                                    format_bytes(bytes)
+                                ))
+                                .selected(state.selected_path.as_deref() == Some(path))
+                                .truncate(),
+                            );
+                            if resp.on_hover_text(path.display().to_string()).clicked() {
+                                pick = Some((path.to_owned(), dir));
+                            }
+                        };
+                        if state.active_tab == WizTreeSubTab::TreeView {
+                            for item in state
+                                .cached_children
+                                .iter()
+                                .filter(|it| !state.is_recycled(&it.path))
+                                .take(300)
+                            {
+                                row(&item.name, &item.path, item.size_bytes, item.is_dir);
+                            }
+                        } else {
+                            for item in state
+                                .cached_file_results
+                                .iter()
+                                .filter(|it| !state.is_recycled(&it.path))
+                                .take(300)
+                            {
+                                row(&item.name, &item.path, item.size_bytes, false);
+                            }
+                        }
+                    });
+                if let Some((path, dir)) = pick {
+                    if dir {
+                        state.set_current_dir(path);
+                    } else {
+                        state.selected_path = Some(path);
+                    }
+                }
+            },
+        );
+        ui.separator();
+        ui.vertical(|ui| render_bottom_treemap(ui, ctx, state, h - 30.0, outcome));
+    });
+}
+
 fn render_bottom_treemap(
     ui: &mut Ui,
     ctx: &Context,
@@ -1838,20 +1981,22 @@ fn render_bottom_treemap(
         }
     };
 
-    // Compact header strip + interactive category legend
     ui.horizontal(|ui| {
-        ui.add(
-            egui::Label::new(
-                RichText::new(title)
-                    .size(10.5)
-                    .strong()
-                    .color(theme::TEXT_SECONDARY),
-            )
-            .truncate(),
-        );
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        let category = state
+            .active_category_filter
+            .map_or_else(|| "File types".to_owned(), |cat| cat.to_string());
+        ui.menu_button(category, |ui| {
+            ui.set_max_width(240.0);
             treemap::render_category_legend(ui, &mut state.active_category_filter);
+            if ui.button("Show all types").clicked() {
+                state.active_category_filter = None;
+                ui.close_menu();
+            }
         });
+        ui.add(
+            egui::Label::new(RichText::new(&title).small().color(theme::TEXT_SECONDARY)).truncate(),
+        )
+        .on_hover_text(title);
     });
 
     ui.add_space(3.0);
@@ -2084,6 +2229,42 @@ mod tests {
             is_dir,
             modified_unix: 0,
             category: FileCategory::Other,
+        }
+    }
+
+    #[test]
+    fn disk_map_fits_supported_window_widths() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("src")
+            .join("ui");
+        let tree = cleaner::scan_disk_tree(&root, Default::default(), Default::default()).unwrap();
+        let mut state = WizTreeViewState::new();
+        state.current_dir.clone_from(&root);
+        state.target_root = root;
+        state.disk_tree = Some(tree);
+        let ctx = Context::default();
+        for width in [720.0, 900.0, 1200.0] {
+            for tab in [WizTreeSubTab::TreeView, WizTreeSubTab::FileView] {
+                state.active_tab = tab;
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 650.0),
+                    )),
+                    ..Default::default()
+                };
+                let _ = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let available = ui.available_width();
+                        render_map_workspace(ui, ctx, &mut state, &mut WizTreeOutcome::default());
+                        assert!(
+                            ui.min_rect().width() <= available + 1.0,
+                            "map exceeds {width}: {:?}",
+                            ui.min_rect()
+                        );
+                    });
+                });
+            }
         }
     }
 

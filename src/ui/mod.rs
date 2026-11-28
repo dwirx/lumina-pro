@@ -4,6 +4,8 @@ mod app_icons;
 mod apps_tab;
 pub mod cleaner_tab;
 mod optimize_tab;
+mod startup;
+mod planet;
 mod status_tab;
 mod status_tray;
 pub mod theme;

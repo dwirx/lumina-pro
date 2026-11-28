@@ -7,6 +7,7 @@ pub mod activity {
     pub static REMOVED_APPS: AtomicU64 = AtomicU64::new(0);
     pub static OPTIMIZATIONS: AtomicU64 = AtomicU64::new(0);
 }
+pub mod sensors;
 mod app_size;
 pub mod apps;
 pub mod audio;

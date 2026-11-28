@@ -165,6 +165,10 @@ pub struct StatusTab {
 impl StatusTab {
     pub fn new(ctx: Context) -> Self {
         let tray = StatusTray::new(ctx.clone());
+        Self::with_tray(ctx, tray)
+    }
+
+    fn with_tray(ctx: Context, tray: Option<StatusTray>) -> Self {
         Self {
             worker: StatusWorker::new(ctx, tray.as_ref()),
             tray,
@@ -313,11 +317,15 @@ impl StatusTab {
             );
         }
         ui.add_space(5.0);
-        for offset in [0, 3] {
-            let width = (ui.available_width() - 2.0 * ui.spacing().item_spacing.x) / 3.0;
+        for row in [[6, 0, 1, 2], [5, 7, 4, 8]] {
+            let width = (ui.available_width() - 3.0 * ui.spacing().item_spacing.x) / 4.0;
             ui.horizontal(|ui| {
-                for index in offset..offset + 3 {
-                    self.metric_card(ui, index, width);
+                for index in row {
+                    if index < 6 {
+                        self.metric_card(ui, index, width);
+                    } else {
+                        self.overview_card(ui, index, width);
+                    }
                 }
             });
         }
@@ -327,9 +335,103 @@ impl StatusTab {
         self.show_process_details(ui.ctx());
     }
 
+    fn overview_card(&self, ui: &mut Ui, index: usize, width: f32) {
+        let sample = self.snapshot.as_ref();
+        let frame = Frame::none()
+            .fill(theme::CARD_BG)
+            .stroke(Stroke::new(1.0, theme::BORDER))
+            .rounding(theme::CARD_ROUNDING)
+            .inner_margin(Margin::same(10.0));
+        frame.show(ui, |ui| ui.vertical(|ui| {
+            ui.set_width(width - 22.0);
+            ui.set_min_height(88.0);
+            ui.spacing_mut().item_spacing.y = 3.0;
+            let title = match index {6 => "Health", 7 => "Free space", _ => "Thermal"};
+            ui.label(RichText::new(title).size(12.0).strong().color(theme::ACCENT_LIGHT));
+            match index {
+                6 => {
+                    let score = sample.and_then(tray_panel::headroom);
+                    ui.horizontal(|ui| {
+                        super::planet::show(ui, 31.0, true);
+                        let value = score.map_or_else(|| "—".into(), |n| format!("{n}%"));
+                        ui.label(RichText::new(value).size(21.0).strong());
+                    }).response.on_hover_text("Headroom is the mean of free CPU and memory percentages.");
+                    let msg = match sample {
+                        Some(s) if memory_percent(s).is_some_and(|v| v >= 85.0) => "High memory use",
+                        Some(s) if s.cpu_percent.is_some_and(|v| v >= 80.0) => "High CPU load",
+                        _ => "CPU / memory headroom",
+                    };
+                    ui.label(RichText::new(msg).small());
+                    if let Some(s) = sample {
+                        let uptime = format!("Up {}d {}h", s.uptime_secs / 86400, (s.uptime_secs / 3600) % 24);
+                        ui.label(RichText::new(uptime).small()).on_hover_text(&s.cpu_name);
+                    }
+                }
+                7 => {
+                    let space = sample.and_then(|s| s.system_drive);
+                    let value = space.map_or_else(|| "—".into(), |(free, _)| format_bytes(free));
+                    ui.label(RichText::new(value).strong().size(21.0));
+                    if let Some((free, total)) = space {
+                        ui.add(egui::ProgressBar::new(1.0 - free as f32 / total as f32).desired_height(5.0))
+                            .on_hover_text(format!("{} total", format_bytes(total)));
+                    }
+                    if let Some(s) = sample {
+                        let io = format!("Read {} · Write {}", rate(s.disk_read_per_sec), rate(s.disk_write_per_sec));
+                        ui.add(egui::Label::new(RichText::new(&io).small()).truncate()).on_hover_text(io);
+                    }
+                }
+                _ => {
+                    let rows = [("System", sample.and_then(|s| s.sensors.system_c)), ("GPU", sample.and_then(|s| s.sensors.gpu_c))];
+                    for (label, value) in rows {
+                        let reading = value.map_or_else(|| "—".into(), |v| format!("{v:.0} °C"));
+                        ui.label(format!("{label}   {reading}"));
+                    }
+                    ui.label(RichText::new("Hardware sensors").small()).on_hover_text(
+                        "System uses a thermal zone. GPU uses a supported hardware provider or NVIDIA driver. A dash indicates no reading."
+                    );
+                }
+            }
+        }));
+    }
+
     fn metric_card(&self, ui: &mut Ui, index: usize, width: f32) {
         let (label, color) = METRICS[index];
-        let (value, detail) = metric_text(self.snapshot.as_ref(), index);
+        let (value, mut detail) = metric_text(self.snapshot.as_ref(), index);
+        if let Some(s) = &self.snapshot {
+            if index == 5 && s.battery.is_some() {
+                detail = match s.sensors.battery_state.as_deref() {
+                    Some("Charging") => "Charging".into(),
+                    Some("Idle") if s.battery.is_some_and(|b| b.plugged_in == Some(true)) => {
+                        "Plugged in, not charging".into()
+                    }
+                    _ => detail,
+                };
+            }
+            detail = match index {
+                0 => format!(
+                    "{} threads · {:.2} GHz",
+                    s.cpu_count,
+                    s.cpu_mhz as f64 / 1000.0
+                ),
+                1 if !s.display_adapter.is_empty() => s.display_adapter.clone(),
+                2 => format!(
+                    "{} · {} swap",
+                    detail,
+                    s.swap_used.map_or_else(|| "—".into(), format_bytes)
+                ),
+                4 if !s.network_label.is_empty() => s.network_label.clone(),
+                5 => match (s.sensors.full_mwh, s.sensors.design_mwh) {
+                    (Some(f), Some(d)) if d > 0 => format!(
+                        "{} · {:.0}% health · {:.1} Wh",
+                        detail,
+                        (100.0 * f as f64 / d as f64).min(100.0),
+                        f as f64 / 1000.0
+                    ),
+                    _ => detail,
+                },
+                _ => detail,
+            };
+        }
         let margin = 10.0;
 
         Frame::none()
@@ -341,7 +443,41 @@ impl StatusTab {
                 ui.vertical(|ui| {
                     ui.set_width(width - 2.0 * (margin + 1.0));
                     ui.spacing_mut().item_spacing.y = 3.0;
-                    ui.label(RichText::new(label).size(12.0).strong().color(color));
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(label).size(12.0).strong().color(color));
+                        let tag = self.snapshot.as_ref().and_then(|s| match index {
+                            0 if s.cpu_mhz > 0 => {
+                                Some(format!("{:.2} GHz", s.cpu_mhz as f64 / 1000.0))
+                            }
+                            1 => s.sensors.gpu_c.map(|v| format!("{v:.0} °C")),
+                            2 => memory_percent(s).map(|p| {
+                                if p >= 85.0 {
+                                    "High use".into()
+                                } else {
+                                    "Normal use".into()
+                                }
+                            }),
+                            5 => s
+                                .sensors
+                                .full_mwh
+                                .zip(s.sensors.design_mwh)
+                                .filter(|(_, d)| *d > 0)
+                                .map(|(f, d)| {
+                                    format!(
+                                        "{:.0}% health",
+                                        (100.0 * f as f64 / d as f64).min(100.0)
+                                    )
+                                }),
+                            _ => None,
+                        });
+                        if let Some(tag) = tag {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(tag).size(10.0).color(theme::TEXT_SECONDARY),
+                                );
+                            });
+                        }
+                    });
                     match self
                         .snapshot
                         .as_ref()
@@ -365,12 +501,13 @@ impl StatusTab {
                     self.draw_history(ui, index, color);
                     ui.add(
                         egui::Label::new(
-                            RichText::new(detail)
+                            RichText::new(&detail)
                                 .size(11.0)
                                 .color(theme::TEXT_SECONDARY),
                         )
                         .truncate(),
-                    );
+                    )
+                    .on_hover_text(&detail);
                 });
             });
     }
@@ -815,6 +952,18 @@ fn process_row(ui: &mut Ui, process: &ProcessStats, widths: [f32; 4], selected: 
     ];
     let mut left = rect.left();
     for (index, (value, width)) in values.into_iter().zip(widths).enumerate() {
+        if index == 1 {
+            if let Some(load) = process.cpu_percent {
+                let track = egui::Rect::from_min_size(
+                    Pos2::new(left + 8.0, rect.bottom() - 3.0),
+                    Vec2::new((width - 16.0).max(1.0), 2.0),
+                );
+                painter.rect_filled(track, 1.0, theme::BORDER);
+                let mut bar = track;
+                bar.set_width(track.width() * load.clamp(0.0, 100.0) / 100.0);
+                painter.rect_filled(bar, 1.0, STATUS_ACCENT);
+            }
+        }
         let galley = egui::WidgetText::from(value).into_galley(
             ui,
             Some(egui::TextWrapMode::Truncate),
@@ -1028,4 +1177,47 @@ fn process_age(started_at: u64) -> Option<String> {
     } else {
         format!("{elapsed} s")
     })
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    #[test]
+    fn dashboard_fits_supported_window_widths_with_live_data() {
+        let ctx = Context::default();
+        let mut tab = StatusTab::with_tray(ctx.clone(), None);
+        tab.snapshot = Some(StatusSnapshot {
+            memory_used: Some(13_000_000_000),
+            memory_total: Some(16_000_000_000),
+            cpu_percent: Some(66.0),
+            cpu_mhz: 2160,
+            disk_read_per_sec: Some(123_456_789),
+            network_down_per_sec: Some(123_456_789),
+            network_up_per_sec: Some(234_567_890),
+            system_drive: Some((70_000_000_000, 251_000_000_000)),
+            display_adapter: "Discrete laptop graphics adapter".into(),
+            ..Default::default()
+        });
+        for width in [720.0, 900.0, 1200.0] {
+            let screen = egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 650.0));
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        let available = ui.available_width();
+                        tab.show(ui);
+                        assert!(
+                            ui.min_rect().width() <= available + 1.0,
+                            "dashboard exceeds {width}: {:?}",
+                            ui.min_rect()
+                        );
+                    });
+                },
+            );
+        }
+    }
 }
