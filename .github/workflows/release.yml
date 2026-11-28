@@ -158,7 +158,7 @@ jobs:
           name: Lumina Pro ${{ steps.meta.outputs.tag }}
           body_path: ${{ steps.notes.outputs.has_notes == 'true' && 'dist/RELEASE_NOTES.md' || '' }}
           generate_release_notes: ${{ steps.notes.outputs.has_notes != 'true' }}
-          prerelease: ${{ github.event_name == 'workflow_dispatch' && inputs.prerelease || false }}
+          prerelease: ${{ contains(steps.meta.outputs.version, '-') || (github.event_name == 'workflow_dispatch' && inputs.prerelease) }}
           files: |
             dist/LuminaPro-${{ steps.meta.outputs.tag }}-windows-x86_64.exe
             dist/LuminaPro-${{ steps.meta.outputs.tag }}-windows-x86_64.zip

@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.0-beta.1] - 2026-11-29
+
+- Monitor live system activity and inspect processes from Status or the compact Windows tray panel.
+- Review installed app sizes and versions, and manage startup tasks and services.
+- Explore disk usage with the drive chooser, folder map, and largest-files view.
+- Preview Mercury Optimize maintenance and recheck SSD retrim eligibility before execution.
+- Open the timed Clean Screen overlay from the tray and hold the exit button to leave early.
+
 ## [0.1.0] - 2026-11-28
 
 ### Added
