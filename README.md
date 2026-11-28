@@ -1,4 +1,4 @@
-# Lumina Pro — Controls, Disk & Cleaner, and Status (`win-brightness`)
+# Lumina Pro (`win-brightness`)
 
 [![CI](https://github.com/dwirx/lumina-pro/actions/workflows/ci.yml/badge.svg)](https://github.com/dwirx/lumina-pro/actions/workflows/ci.yml)
 [![Release](https://github.com/dwirx/lumina-pro/actions/workflows/release.yml/badge.svg)](https://github.com/dwirx/lumina-pro/actions/workflows/release.yml)
@@ -9,9 +9,11 @@ A fast, standalone, native **Windows 10/11 desktop & CLI utility written in Rust
 
 1. **Multi-Monitor Screen Brightness Control** — WMI (laptop panels), DDC/CI (external monitors), and safe Software Gamma fallback.
 2. **Windows System Volume & Mute Control** — Native Core Audio (`IAudioEndpointVolume`) that automatically tracks your active output device.
-3. **CCleaner+ Drive C: Quick Cleaner** — 15 safe & grouped Windows/Browser/App/GPU/Dev cache categories with expandable pre-clean file previews, Dry Run simulation, single-category clean, and 1-click Administrator elevation.
-4. **WizTree Pro Disk Space Analyzer** — Direct NTFS `$MFT` Turbo scanner (plus parallel Win32 `FindFirstFileExW` fallback), instant `<1 ms` folder drill-down, drive-wide File View search, File Types breakdown, Interactive Squarified Treemap, safe Move to Recycle Bin, and Open in Explorer.
+3. **Clean** — Windows, browser, application, graphics, and developer cache cleanup with a catalog of more than 200 supported locations.
+4. **Analyze** — System-drive treemap, file search, bulk Recycle Bin moves, and file-use checks through Windows Restart Manager.
 5. **Live System Status** — CPU, GPU, memory, disk I/O, network traffic, battery, and a searchable process list with a compact tray panel.
+6. **Apps** — Installed apps, their registered uninstallers, and reviewable leftovers.
+7. **Optimize** — Windows shell refresh and maintenance with a preview before changes.
 
 > **Ringkasan (Bahasa Indonesia):** Utilitas Windows ringan berbasis Rust (1 file `.exe` portable) untuk mengatur kecerahan banyak layar, volume sistem, pembersihan sampah Drive `C:` ala **CCleaner+**, serta analisis ruang disk super cepat ala **WizTree** lengkap dengan **Direct NTFS `$MFT`**, **Treemap interaktif**, tombol **Open Folder**, dan mode **Administrator 1-klik** — tersedia melalui GUI modern maupun CLI.
 
@@ -26,6 +28,8 @@ A fast, standalone, native **Windows 10/11 desktop & CLI utility written in Rust
   - [3. CCleaner+ Drive C: Quick Cleaner](#3-ccleaner-drive-c-quick-cleaner)
   - [4. WizTree Pro Disk Analyzer & Treemap](#4-wiztree-pro-disk-analyzer--treemap)
   - [5. Live System Status](#5-live-system-status)
+  - [6. Apps](#6-apps)
+  - [7. Optimize](#7-optimize)
 - [Administrator Mode & NTFS MFT Turbo](#administrator-mode--ntfs-mft-turbo)
 - [GUI Keyboard Shortcuts](#gui-keyboard-shortcuts)
 - [CLI Reference](#cli-reference)
@@ -93,33 +97,11 @@ Automatically detects every active Windows display and binds the optimal control
 
 ### 3. CCleaner+ Drive C: Quick Cleaner
 
-Scans **15 dynamic Windows cleanup categories** in parallel and organizes them into 3 collapsible groups with inline pre-clean inspection:
+Open **Clean** to scan supported locations for the current installation. The catalog covers browser channels and profiles, application caches, and Windows, graphics, and developer caches. Only categories of rebuildable content with scan results are preselected.
 
-| Category ID | Group | Default Tier | Admin Hint | What Is Cleaned |
-| --- | --- | --- | --- | --- |
-| `user-temp` | Windows System | Safe | No | `%TEMP%` and `%LOCALAPPDATA%\Temp` |
-| `win-temp` | Windows System | Safe | Yes | `C:\Windows\Temp` |
-| `recycle-bin` | Windows System | Safe | No | Windows Recycle Bin (`SHQueryRecycleBinW` / `SHEmptyRecycleBinW`) |
-| `win-update-cache` | Windows System | Safe | Yes | `SoftwareDistribution\Download` & Delivery Optimization caches |
-| `inet-cache` | Windows System | Safe | No | Windows `INetCache` & Temporary Internet Files |
-| `thumb-cache` | Windows System | Safe | No | Explorer `thumbcache_*.db` & `iconcache_*.db` |
-| `crash-wer` | Windows System | Safe | Yes | `CrashDumps`, WER reports, `Minidump`, `LiveKernelReports`, `MEMORY.DMP` |
-| `win-logs` | Windows System | Safe | Yes | CBS/DISM/WindowsUpdate logs, `Panther`, `Debug`, UWP `TempState` & `AC\INetCache` |
-| `win-defender-font-cache` | Windows System | Safe | Yes | Defender scan history cache & Windows `FontCache` |
-| `directx-cache` | Windows System | Safe | No | `%LOCALAPPDATA%\D3DSCache` |
-| `prefetch` | Windows System | Advanced | Yes | `C:\Windows\Prefetch` (rebuilt by Windows) |
-| `browser-cache` | Browsers & Apps | Safe | No | **Caches only** (`Cache`, `Code Cache`, `GPUCache`, `Dawn*`, `Service Worker\CacheStorage`) for Chrome, Edge, Brave, Vivaldi, Opera/GX, Arc & Firefox |
-| `app-caches` | Browsers & Apps | Safe | No | Safe caches for Discord (Stable/Canary/PTB), Spotify, Slack, Teams, VS Code, Cursor, Windsurf, Antigravity, Steam, Epic Games, Telegram & Adobe Media Cache |
-| `gpu-shader-cache` | GPU & Developer | Safe | No | NVIDIA (`DXCache`, `GLCache`, `NV_Cache`), AMD (`DxCache`, `DxcCache`, `GLCache`), Intel (`ShaderCache`) |
-| `dev-caches` | GPU & Developer | Advanced | No | npm, Yarn, pnpm, Bun, pip, uv, Cargo registry cache, NuGet, Go build, Deno & Gradle caches |
-
-**Quick Cleaner GUI capabilities:**
-- **Expandable Pre-Clean Preview**: click any category row or `>` to view the top 15 largest files/folders inside that category before cleaning.
-- **Per-Item & Single-Category Control**: `Open` (highlight in Explorer) or safely `Recycle` individual previewed files, or click **`Clean This`** to clean just one category.
-- **Filter, Hide Empty & Group Toggles**: real-time filter box across categories & preview filenames, `Hide Empty` toggle, `Expand/Collapse Previews`, and per-group `Select` / `Clear`.
-- **Dry Run Simulation & Post-Clean Report Card**: test exact deletable/locked counts with **Dry Run**, then review freed bytes, deleted files/folders, skipped count, duration, and updated `C:\` free space in a dismissible report banner.
-
----
+- Review the category list and file previews, then use **Dry Run** or confirm **Clean Selected**. The cleaner skips files it cannot open exclusively and rejects junctions and reparse points.
+- Opt in individually to caches that may include offline content, developer caches, and the Recycle Bin. Windows system Temp, crash dumps, and NVIDIA installer packages require administrator rights and individual selection.
+- **Delivery Optimization…** opens Windows Disk Cleanup without Lumina requesting elevation. Select **Delivery Optimization Files** in the Windows dialog when it is offered, and review the other selections before continuing. The direct PowerShell cache-removal cmdlet requires an elevated session.
 
 ### 4. WizTree Pro Disk Analyzer & Treemap
 
@@ -140,9 +122,21 @@ Built for maximum Windows scanning speed and visual clarity:
 ### 5. Live System Status
 
 - Open **Status** with `Ctrl+3` or `--tab status`. The charts update about once per second and show up to 30 samples. Disk shows read and write rates, and Network shows download and upload rates. Readings depend on the available Windows counters and hardware.
-- Search processes by name or PID, click a column to sort, and select a process to see its executable, parent process, and uptime when Windows makes those details available.
+- Search processes by name, PID, or executable path, click a column to sort, and select a process to see its executable, parent process, and uptime when Windows makes those details available.
 - Left-click the Lumina notification-area icon to open the compact panel. Right-click for **Open Status**, **Keep Screen On**, **Clean Screen**, and **Quit**. The runner animates faster as CPU load rises. Minimizing the main window keeps the tray active.
-- **Keep Screen On** keeps the display awake while Lumina is running. **Clean Screen** opens a black fullscreen window. Press `Esc` to exit.
+- **Keep Screen On** keeps the display awake while Lumina is running. **Clean Screen** opens a black fullscreen window. Press `Esc` or `Alt+F4` to exit.
+
+### 6. Apps
+
+- Review classic Windows installers, current-user Store apps, and Scoop packages. Lumina launches the registered uninstaller after confirmation and checks whether the app still appears in the inventory.
+- Review app-specific folders, AI model directories, and supported registry keys separately. Leftover items start unchecked. Files go to the Recycle Bin and supported registry keys are exported before removal.
+- Previously inventoried apps that later disappear and recognized Scoop persistence folders can be reviewed under **Leftovers**. Coverage depends on app identity and available install records.
+
+### 7. Optimize
+
+- Preview and select **Restart Start and Search**, **Refresh icons**, or **Flush DNS**. Restart targets the current Windows session.
+- Broken startup detection is scoped to supported current-user Run entries and Startup shortcuts with a verified missing local target. Lumina creates a backup before changing them.
+- SSD retrim is offered for verified SSD volumes at most once every seven days. The read-only Windows image scan is offered every 30 days. These two operations require an elevated session. The intervals start after Lumina successfully completes each task.
 
 ## Administrator Mode & NTFS MFT Turbo
 
@@ -164,10 +158,13 @@ Clicking **`Relaunch as Admin`** (in the top status bar, Quick Cleaner banner, o
 | Shortcut | Context | Action |
 | --- | --- | --- |
 | `Ctrl+1` | Global | Switch to **Controls** tab (Brightness & Volume) |
-| `Ctrl+2` | Global | Switch to **Disk & Cleaner** tab |
-| `Ctrl+3` | Global | Switch to **Status** tab |
+| `Ctrl+2` | Global | Open **Clean** |
+| `Ctrl+3` | Global | Open **Status** |
+| `Ctrl+4` | Global | Open **Apps** |
+| `Ctrl+5` | Global | Open **Optimize** |
+| `Ctrl+6` | Global | Open **Analyze** |
 | `Esc` | Compact Status or Clean Screen | Close the compact window or exit fullscreen cleaning mode |
-| `R` | Controls or Disk & Cleaner | Refresh displays, audio, or the active disk view |
+| `R` | Controls, Clean, Apps, Optimize, or Analyze | Refresh the active view when a text field is unfocused |
 | `Up` / `Right` | Controls tab | Increase brightness by `+5%` |
 | `Down` / `Left` | Controls tab | Decrease brightness by `-5%` |
 | `1` / `2` / `3` / `4` | Controls tab | Apply brightness preset (`20%` / `45%` / `75%` / `100%`) |
@@ -187,8 +184,10 @@ Running `win-brightness.exe` with **no arguments** opens the GUI (and automatica
 ```powershell
 win-brightness.exe                  # Open GUI (default Controls tab)
 win-brightness.exe --tab controls   # Open GUI on Controls tab
-win-brightness.exe --tab cleaner    # Open GUI directly on CCleaner+ Quick Cleaner
-win-brightness.exe --tab wiztree    # Open GUI directly on WizTree Analyzer
+win-brightness.exe --tab clean      # Open cache cleanup
+win-brightness.exe --tab apps       # Open installed apps
+win-brightness.exe --tab optimize   # Open maintenance preview
+win-brightness.exe --tab analyze    # Open system drive analysis
 win-brightness.exe --tab status     # Open GUI directly on live System Status
 ```
 
@@ -231,7 +230,7 @@ win-brightness.exe --clean-scan                         # Grouped reclaimable sp
 win-brightness.exe --clean-details browser-cache        # Preview top 15 largest items in a category
 win-brightness.exe --clean-run --dry-run                # Safe simulation (no files deleted)
 win-brightness.exe --clean-run                          # Clean Safe categories
-win-brightness.exe --clean-run --include-dev            # Clean Safe + Advanced/Developer caches
+win-brightness.exe --clean-run --include-dev            # Clean safe and developer caches
 
 # WizTree Pro Disk Analysis
 win-brightness.exe --analyze                            # Analyze C:\ (NTFS MFT Turbo if Admin)
@@ -257,7 +256,7 @@ win-brightness.exe --help
 - **Protected System Root Rails**: `is_protected_root()` unconditionally refuses to clean or recycle drive roots (`C:\`), `C:\Windows`, `C:\Windows\System32`, `C:\Windows\SysWOW64`, `C:\Users`, `C:\Program Files`, `C:\Program Files (x86)`, `C:\ProgramData`, and user profile roots.
 - **Caches-Only Browser & App Rules**: browser and desktop app cleaners strictly target disposable cache/shader/log directories and **never** touch bookmarks, saved passwords, cookies, history, extensions, or user documents.
 - **Nested Path Deduplication**: `dedup_nested_paths()` strips overlapping descendant paths before parallel cleanup to eliminate race conditions and double-counting.
-- **Two-Step Confirmation & Undoable Recycle**: GUI cleanup requires explicit 2-step confirmation (`Clean Selected` -> `Confirm Clean`), and WizTree/preview file removal moves files to the **Windows Recycle Bin** (`SHFileOperationW` with `FOF_ALLOWUNDO`) rather than permanently erasing them.
+- **Two-Step Confirmation & Undoable Recycle**: GUI cleanup requires explicit 2-step confirmation (`Clean Selected` -> `Confirm Clean`), and WizTree/preview file removal moves files to the **Windows Recycle Bin** (`IFileOperation` with `FOFX_RECYCLEONDELETE`) rather than permanently erasing them.
 - **100% Offline & Local**: zero telemetry, zero network requests, zero background services.
 
 ---

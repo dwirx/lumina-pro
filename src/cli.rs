@@ -261,7 +261,7 @@ pub struct CliArgs {
     )]
     pub clean_run: bool,
 
-    /// Include Advanced / Developer caches when running --clean-run
+    /// Include developer caches when running --clean-run
     #[arg(long = "include-dev", requires = "clean_run")]
     pub include_dev: bool,
 
@@ -348,7 +348,7 @@ pub struct CliArgs {
     )]
     pub open: Option<String>,
 
-    /// Launch the GUI directly onto a tab ("controls", "cleaner", "wiztree", or "status")
+    /// Launch a GUI tab (controls, clean, apps, optimize, analyze, or status)
     #[arg(long, value_name = "TAB")]
     pub tab: Option<String>,
 }
@@ -837,7 +837,11 @@ fn handle_clean_run<C: CleanerBackend, W: Write>(
     let categories = cleaner.scan_clean_categories();
     let selected_ids: Vec<String> = categories
         .iter()
-        .filter(|cat| include_dev || !cat.is_advanced)
+        .filter(|cat| {
+            !cat.requires_admin_hint
+                && !cat.is_recycle_bin
+                && (!cat.is_advanced || (include_dev && cat.group == CleanGroup::GpuDev))
+        })
         .map(|cat| cat.id.clone())
         .collect();
 
@@ -853,7 +857,7 @@ fn handle_clean_run<C: CleanerBackend, W: Write>(
         "Cleanup complete"
     };
     let scope = if include_dev {
-        "Safe + Advanced"
+        "Safe + Developer"
     } else {
         "Safe only"
     };
@@ -2048,7 +2052,7 @@ mod tests {
             vec!["user-temp".to_string(), "dev-cache".to_string()]
         );
         assert_eq!(cleaner.last_dry_run, Some(true));
-        assert!(String::from_utf8(out).unwrap().contains("Safe + Advanced"));
+        assert!(String::from_utf8(out).unwrap().contains("Safe + Developer"));
     }
 
     #[test]

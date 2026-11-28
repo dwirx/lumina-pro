@@ -147,16 +147,16 @@ pub enum TreemapAction {
 /// Distinct, refined dark-mode accent color per [`FileCategory`].
 pub fn file_category_color(category: FileCategory) -> Color32 {
     match category {
-        FileCategory::Video => Color32::from_rgb(0xF4, 0x3F, 0x5E),      // Coral
-        FileCategory::Audio => Color32::from_rgb(0xA8, 0x55, 0xF7),      // Violet
-        FileCategory::Image => Color32::from_rgb(0x10, 0xB9, 0x81),      // Emerald
-        FileCategory::Archive => Color32::from_rgb(0xF5, 0x9E, 0x0B),    // Amber
+        FileCategory::Video => Color32::from_rgb(0xF4, 0x3F, 0x5E), // Coral
+        FileCategory::Audio => Color32::from_rgb(0xA8, 0x55, 0xF7), // Violet
+        FileCategory::Image => Color32::from_rgb(0x10, 0xB9, 0x81), // Emerald
+        FileCategory::Archive => Color32::from_rgb(0xF5, 0x9E, 0x0B), // Amber
         FileCategory::Executable => Color32::from_rgb(0x0E, 0xA5, 0xE9), // Sky
-        FileCategory::Document => Color32::from_rgb(0x3B, 0x82, 0xF6),   // Blue
-        FileCategory::Code => Color32::from_rgb(0x14, 0xB8, 0xA6),       // Teal
-        FileCategory::DiskImage => Color32::from_rgb(0xEC, 0x48, 0x99),  // Pink
-        FileCategory::System => Color32::from_rgb(0x64, 0x74, 0x8B),     // Slate
-        FileCategory::Other => Color32::from_rgb(0x47, 0x55, 0x69),      // Muted Steel
+        FileCategory::Document => Color32::from_rgb(0x3B, 0x82, 0xF6), // Blue
+        FileCategory::Code => Color32::from_rgb(0x14, 0xB8, 0xA6),  // Teal
+        FileCategory::DiskImage => Color32::from_rgb(0xEC, 0x48, 0x99), // Pink
+        FileCategory::System => Color32::from_rgb(0x64, 0x74, 0x8B), // Slate
+        FileCategory::Other => Color32::from_rgb(0x47, 0x55, 0x69), // Muted Steel
     }
 }
 
@@ -174,7 +174,12 @@ pub const LEGEND_CATEGORIES: [FileCategory; 9] = [
 ];
 
 /// Returns `(fill, border, highlight_bevel)` colors for a treemap block.
-fn block_palette(item: &TreemapItem, hovered: bool, selected: bool, dimmed: bool) -> (Color32, Color32, Color32) {
+fn block_palette(
+    item: &TreemapItem,
+    hovered: bool,
+    selected: bool,
+    dimmed: bool,
+) -> (Color32, Color32, Color32) {
     let base = if item.is_dir {
         // Folder containers get a warm-tinted dark slate subtly infused with their dominant category.
         let warm_folder = Color32::from_rgb(0xD9, 0x9B, 0x38);
@@ -605,7 +610,12 @@ pub fn render_treemap(
             } else {
                 block.item.name.clone()
             };
-            let title = fit_ascii_label(&clipped, &display_name, FontId::proportional(11.0), text_rect.width());
+            let title = fit_ascii_label(
+                &clipped,
+                &display_name,
+                FontId::proportional(11.0),
+                text_rect.width(),
+            );
             clipped.text(
                 Pos2::new(text_rect.left(), text_rect.top()),
                 Align2::LEFT_TOP,
@@ -620,8 +630,12 @@ pub fn render_treemap(
                     format_bytes(block.item.size_bytes),
                     block.share * 100.0
                 );
-                let meta_fit =
-                    fit_ascii_label(&clipped, &meta, FontId::proportional(10.0), text_rect.width());
+                let meta_fit = fit_ascii_label(
+                    &clipped,
+                    &meta,
+                    FontId::proportional(10.0),
+                    text_rect.width(),
+                );
                 clipped.text(
                     Pos2::new(text_rect.left(), text_rect.top() + 14.0),
                     Align2::LEFT_TOP,
@@ -700,16 +714,14 @@ pub fn render_treemap(
                 }
 
                 ui.separator();
-                let safe = is_safe_to_recycle(&target_item.path);
+                let safe = crate::cleaner::is_analyze_recyclable(&target_item.path);
                 let recycle_btn = ui.add_enabled(
                     safe,
-                    egui::Button::new(
-                        egui::RichText::new("Move to Recycle Bin").color(if safe {
-                            theme::MUTED_FG
-                        } else {
-                            theme::TEXT_MUTED
-                        }),
-                    ),
+                    egui::Button::new(egui::RichText::new("Move to Recycle Bin").color(if safe {
+                        theme::MUTED_FG
+                    } else {
+                        theme::TEXT_MUTED
+                    })),
                 );
                 if recycle_btn
                     .on_disabled_hover_text("Protected system root cannot be recycled")
@@ -783,7 +795,9 @@ pub fn render_category_legend(ui: &mut Ui, active_category: &mut Option<FileCate
             let col = file_category_color(cat);
             let label = cat.to_string();
             let font = FontId::proportional(10.0);
-            let galley = ui.painter().layout_no_wrap(label.clone(), font, theme::TEXT_SECONDARY);
+            let galley = ui
+                .painter()
+                .layout_no_wrap(label.clone(), font, theme::TEXT_SECONDARY);
             let desired = Vec2::new(galley.size().x + 16.0, 16.0);
             let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
             let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
@@ -917,7 +931,12 @@ mod tests {
     #[test]
     fn treemap_single_item_fills_exact_bounds() {
         let bounds = Rect::from_min_size(Pos2::new(12.0, 24.0), Vec2::new(500.0, 250.0));
-        let items = vec![sample_item("movie.mkv", 4_000_000_000, false, FileCategory::Video)];
+        let items = vec![sample_item(
+            "movie.mkv",
+            4_000_000_000,
+            false,
+            FileCategory::Video,
+        )];
         let blocks = compute_squarified_treemap(&items, bounds);
 
         assert_eq!(blocks.len(), 1);
@@ -991,7 +1010,12 @@ mod tests {
     fn treemap_handles_many_items_and_extreme_skew_without_nan() {
         let bounds = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 220.0));
         let mut items = Vec::with_capacity(120);
-        items.push(sample_item("huge.vhdx", 50_000_000_000, false, FileCategory::DiskImage));
+        items.push(sample_item(
+            "huge.vhdx",
+            50_000_000_000,
+            false,
+            FileCategory::DiskImage,
+        ));
         for i in 0..119 {
             items.push(sample_item(
                 &format!("file_{i}.log"),
@@ -1046,7 +1070,9 @@ mod tests {
         assert!(!is_safe_to_recycle(Path::new(r"C:\Program Files")));
         assert!(!is_safe_to_recycle(Path::new(r"C:\Program Files (x86)")));
         assert!(!is_safe_to_recycle(Path::new(r"C:\Users")));
-        assert!(is_safe_to_recycle(Path::new(r"C:\Users\alice\Downloads\big.iso")));
+        assert!(is_safe_to_recycle(Path::new(
+            r"C:\Users\alice\Downloads\big.iso"
+        )));
         assert!(is_safe_to_recycle(Path::new(r"D:\Games\OldBuild")));
     }
 }

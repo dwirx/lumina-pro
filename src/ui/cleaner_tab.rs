@@ -72,6 +72,8 @@ struct CleanReportBanner {
 
 pub struct CleanerTab {
     initialized: bool,
+    clean_opened: bool,
+    analysis_opened: bool,
     is_elevated: bool,
     sub_view: CleanerSubView,
 
@@ -103,6 +105,8 @@ impl CleanerTab {
     pub fn new() -> Self {
         Self {
             initialized: false,
+            clean_opened: false,
+            analysis_opened: false,
             is_elevated: cleaner::is_elevated(),
             sub_view: CleanerSubView::JunkCleaner,
             drives: Vec::new(),
@@ -134,6 +138,14 @@ impl CleanerTab {
         }
     }
 
+    pub fn set_view(&mut self, view: CleanerSubView) {
+        self.sub_view = view;
+    }
+
+    pub fn view(&self) -> CleanerSubView {
+        self.sub_view
+    }
+
     pub fn is_busy(&self) -> bool {
         self.drive_job.is_some()
             || self.junk_scan_job.is_some()
@@ -141,16 +153,25 @@ impl CleanerTab {
             || self.wiztree.is_scanning()
     }
 
-    /// Triggers initial drive enumeration + CCleaner+ junk scan on first visit to this tab.
-    pub fn ensure_initialized(&mut self, ctx: &Context) {
-        if self.initialized {
-            return;
+    fn ensure_initialized(&mut self, ctx: &Context) {
+        if !self.initialized {
+            self.initialized = true;
+            self.start_drive_refresh(ctx);
         }
-        self.initialized = true;
-        self.start_drive_refresh(ctx);
-        self.start_junk_scan(ctx);
-        if let Some(path) = self.pending_initial_scan.take() {
-            self.wiztree.start_scan(path, ctx);
+        match self.sub_view {
+            CleanerSubView::JunkCleaner if !self.clean_opened => {
+                self.clean_opened = true;
+                self.start_junk_scan(ctx);
+            }
+            CleanerSubView::DiskExplorer if !self.analysis_opened => {
+                self.analysis_opened = true;
+                let path = self
+                    .pending_initial_scan
+                    .take()
+                    .unwrap_or_else(|| self.wiztree.target_root().to_path_buf());
+                self.wiztree.start_scan(path, ctx);
+            }
+            _ => {}
         }
     }
 
@@ -398,16 +419,13 @@ impl CleanerTab {
         ui.add_space(6.0);
 
         // 2. Compact Responsive 2-4 Column Drive Cards Strip
-        if let Some(fb) = self.render_drive_strip(ui, ctx) {
-            feedback = Some(fb);
+        if self.sub_view == CleanerSubView::DiskExplorer {
+            if let Some(fb) = self.render_drive_strip(ui, ctx) {
+                feedback = Some(fb);
+            }
+            ui.add_space(7.0);
         }
-        ui.add_space(7.0);
 
-        // 3. Sub-view Switcher (CCleaner+ Quick Cleaner | WizTree Analyzer)
-        self.render_subview_switcher(ui);
-        ui.add_space(7.0);
-
-        // 4. Active Sub-view Body
         let sub_fb = match self.sub_view {
             CleanerSubView::JunkCleaner => self.render_ccleaner_view(ui, ctx),
             CleanerSubView::DiskExplorer => {
@@ -437,12 +455,14 @@ impl CleanerTab {
         let mut feedback: Option<CleanerFeedback> = None;
 
         ui.horizontal(|ui| {
-            let drives_summary = if self.drives.is_empty() {
+            let drives_summary = if self.sub_view == CleanerSubView::JunkCleaner {
+                "Rebuildable caches are preselected. Review opt-in items before cleanup.".to_owned()
+            } else if self.drives.is_empty() {
                 "Scanning Windows drives...".to_owned()
             } else {
                 let total_free: u64 = self.drives.iter().map(|d| d.free_bytes).sum();
                 format!(
-                    "{} drives mounted | {} total free  (click any drive to analyze in WizTree)",
+                    "{} drives mounted · {} total free · Select a drive to analyze",
                     self.drives.len(),
                     format_bytes(total_free)
                 )
@@ -566,7 +586,11 @@ impl CleanerTab {
         }
 
         let drives_snapshot = self.drives.clone();
-        let max_strip_h = if drives_snapshot.len() > 4 { 142.0 } else { 96.0 };
+        let max_strip_h = if drives_snapshot.len() > 4 {
+            142.0
+        } else {
+            96.0
+        };
 
         ScrollArea::vertical()
             .id_salt("drive_strip_scroll")
@@ -784,6 +808,7 @@ impl CleanerTab {
             feedback = Some(open_path_feedback(&path));
         } else if let Some(root) = scan_drive_root {
             self.sub_view = CleanerSubView::DiskExplorer;
+            self.analysis_opened = true;
             self.wiztree.start_scan(root.clone(), ctx);
             feedback = Some(CleanerFeedback::Info(format!(
                 "Analyzing {} in WizTree...",
@@ -795,88 +820,7 @@ impl CleanerTab {
     }
 
     // -----------------------------------------------------------------------
-    // Section 3: Sub-View Segmented Switcher
-    // -----------------------------------------------------------------------
-
-    fn render_subview_switcher(&mut self, ui: &mut Ui) {
-        let total_reclaimable: u64 = self.categories.iter().map(|c| c.size_bytes).sum();
-        let junk_label = if !self.categories.is_empty() && total_reclaimable > 0 {
-            format!("CCleaner+ Quick Cleaner ({})", format_bytes(total_reclaimable))
-        } else {
-            "CCleaner+ Quick Cleaner".to_owned()
-        };
-
-        let explorer_label = if let Some(root) = self.wiztree.scanned_root() {
-            format!("WizTree Analyzer ({})", short_target_label(root))
-        } else {
-            "WizTree Analyzer".to_owned()
-        };
-
-        Frame::none()
-            .fill(theme::SURFACE_ALT)
-            .stroke(Stroke::new(1.0_f32, theme::BORDER))
-            .rounding(Rounding::same(9.0))
-            .inner_margin(Margin::same(3.0))
-            .show(ui, |ui| {
-                let avail = ui.available_width();
-                let seg_w = ((avail - 4.0) * 0.5).max(140.0);
-                let seg_h = 28.0;
-
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-
-                    for (view, label) in [
-                        (CleanerSubView::JunkCleaner, junk_label),
-                        (CleanerSubView::DiskExplorer, explorer_label),
-                    ] {
-                        let active = self.sub_view == view;
-                        let (rect, resp) =
-                            ui.allocate_exact_size(Vec2::new(seg_w, seg_h), Sense::click());
-                        let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-
-                        let (bg, border, fg) = if active {
-                            (
-                                theme::CLEANER_SOFT_BG,
-                                theme::CLEANER_BORDER,
-                                theme::CLEANER_ACCENT_LIGHT,
-                            )
-                        } else if resp.hovered() {
-                            (theme::CARD_BG_HOVER, theme::BORDER, theme::TEXT_PRIMARY)
-                        } else {
-                            (
-                                Color32::TRANSPARENT,
-                                Color32::TRANSPARENT,
-                                theme::TEXT_SECONDARY,
-                            )
-                        };
-
-                        let painter = ui.painter();
-                        painter.rect_filled(rect, Rounding::same(7.0), bg);
-                        if border != Color32::TRANSPARENT {
-                            painter.rect_stroke(
-                                rect,
-                                Rounding::same(7.0),
-                                Stroke::new(1.0_f32, border),
-                            );
-                        }
-                        painter.text(
-                            rect.center(),
-                            Align2::CENTER_CENTER,
-                            label,
-                            FontId::proportional(12.0),
-                            fg,
-                        );
-
-                        if resp.clicked() {
-                            self.sub_view = view;
-                        }
-                    }
-                });
-            });
-    }
-
-    // -----------------------------------------------------------------------
-    // Section 4A: CCleaner+ Grouped Quick Cleaner with Inline File Previews
+    // Clean workspace
     // -----------------------------------------------------------------------
 
     fn render_ccleaner_view(&mut self, ui: &mut Ui, ctx: &Context) -> Option<CleanerFeedback> {
@@ -905,6 +849,17 @@ impl CleanerTab {
             .rounding(Rounding::same(theme::CARD_ROUNDING))
             .inner_margin(Margin::symmetric(12.0, 10.0))
             .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.heading("Cache cleanup");
+                    ui.label(RichText::new(format!("{} supported cache locations", cleaner::supported_cache_locations())).color(theme::TEXT_SECONDARY));
+                    if ui.button("Delivery Optimization…").on_hover_text("Open Windows Disk Cleanup and select Delivery Optimization Files").clicked() {
+                        feedback = Some(match cleaner::open_delivery_cleanup() {
+                            Ok(()) => CleanerFeedback::Info("In Windows Disk Cleanup, select Delivery Optimization Files and review the other selections.".into()),
+                            Err(error) => CleanerFeedback::Error(error.to_string()),
+                        });
+                    }
+                });
+                ui.add_space(5.0);
                 // Top action toolbar
                 ui.horizontal(|ui| {
                     if is_scanning {
@@ -967,21 +922,6 @@ impl CleanerTab {
                         .clicked()
                         {
                             self.selected_ids.clear();
-                            self.confirming_clean = false;
-                        }
-
-                        if theme::action_button(
-                            ui,
-                            "All",
-                            Vec2::new(40.0, 24.0),
-                            ActionStyle::Neutral,
-                            !busy && !self.categories.is_empty(),
-                        )
-                        .on_hover_text("Select all categories including Advanced / Developer caches")
-                        .clicked()
-                        {
-                            self.selected_ids =
-                                self.categories.iter().map(|c| c.id.clone()).collect();
                             self.confirming_clean = false;
                         }
 
@@ -1321,7 +1261,7 @@ impl CleanerTab {
                             let group_collapsed = self.collapsed_groups.contains(&group);
                             let group_accent = group_accent_color(group);
                             let all_group_selected =
-                                items.iter().all(|c| self.selected_ids.contains(&c.id));
+                                items.iter().filter(|c| bulk_selectable(c)).all(|c| self.selected_ids.contains(&c.id));
                             let mut toggle_group_sel = false;
 
                             // Collapsible Group Header Strip with Group Select Toggle
@@ -1406,6 +1346,7 @@ impl CleanerTab {
 
                             for cat in items {
                                 let mut checked = self.selected_ids.contains(&cat.id);
+                                let allowed = !cat.requires_admin_hint || self.is_elevated;
                                 let is_expanded = self.expanded_categories.contains(&cat.id);
                                 let has_preview = !cat.top_items.is_empty();
                                 let is_empty_cat = cat.size_bytes == 0 && cat.file_count == 0;
@@ -1460,16 +1401,16 @@ impl CleanerTab {
                                                 }
 
                                                 // Selection checkbox
-                                                if !busy && theme::custom_checkbox(ui, &mut checked) {
+                                                if !busy && allowed && theme::custom_checkbox(ui, &mut checked) {
                                                     if checked {
                                                         self.selected_ids.insert(cat.id.clone());
                                                     } else {
                                                         self.selected_ids.remove(&cat.id);
                                                     }
                                                     self.confirming_clean = false;
-                                                } else if busy {
-                                                    let mut readonly = checked;
-                                                    let _ = theme::custom_checkbox(ui, &mut readonly);
+                                                } else if busy || !allowed {
+                                                    ui.add_enabled(false, egui::Checkbox::without_text(&mut checked))
+                                                        .on_disabled_hover_text(if allowed { "Cleanup is running" } else { "Administrator rights required" });
                                                 }
 
                                                 // Category name (clickable to expand!) + aligned badges & file count
@@ -1653,7 +1594,7 @@ impl CleanerTab {
                                                                     .confirm_single_clean_id
                                                                     .as_deref()
                                                                     == Some(cat.id.as_str());
-                                                                if confirming_this && !busy {
+                                                                if confirming_this && !busy && allowed {
                                                                     if theme::action_button(
                                                                         ui,
                                                                         "Cancel",
@@ -1684,7 +1625,7 @@ impl CleanerTab {
                                                                     "Clean This",
                                                                     Vec2::new(72.0, 19.0),
                                                                     ActionStyle::EmeraldSubtle,
-                                                                    !busy
+                                                                    !busy && allowed
                                                                         && (cat.size_bytes > 0
                                                                             || cat.file_count > 0),
                                                                 )
@@ -2047,24 +1988,6 @@ fn drive_grid_columns(drive_count: usize, avail_w: f32) -> usize {
 }
 
 /// Shortens a scanned path into a compact label suitable for sub-tab pills (<= 10 chars).
-fn short_target_label(path: &Path) -> String {
-    let raw = path.to_string_lossy();
-    if raw.len() <= 4 {
-        return raw.into_owned();
-    }
-    let leaf = path
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| raw.into_owned());
-    if leaf.chars().count() <= 10 {
-        leaf
-    } else {
-        let truncated: String = leaf.chars().take(9).collect();
-        format!("{truncated}.")
-    }
-}
-
 fn group_accent_color(group: CleanGroup) -> Color32 {
     match group {
         CleanGroup::WindowsSystem => theme::CLEANER_ACCENT_LIGHT,
@@ -2113,16 +2036,18 @@ fn preserve_selection_after_rescan(
     kept
 }
 
+fn bulk_selectable(category: &CleanCategory) -> bool {
+    !category.is_advanced && !category.requires_admin_hint && !category.is_recycle_bin
+}
+
 fn toggle_group_selection(selected: &mut HashSet<String>, items: &[CleanCategory]) {
-    let all_selected = items.iter().all(|c| selected.contains(&c.id));
-    if all_selected {
-        for cat in items {
-            selected.remove(&cat.id);
+    let eligible = items.iter().filter(|cat| bulk_selectable(cat));
+    if eligible.clone().all(|cat| selected.contains(&cat.id)) {
+        for item in eligible {
+            selected.remove(&item.id);
         }
     } else {
-        for cat in items {
-            selected.insert(cat.id.clone());
-        }
+        selected.extend(eligible.map(|cat| cat.id.clone()));
     }
 }
 
@@ -2188,7 +2113,7 @@ fn sort_drives_c_first(drives: &mut [DriveInfo]) {
 fn default_safe_selection(categories: &[CleanCategory]) -> HashSet<String> {
     categories
         .iter()
-        .filter(|c| !c.is_advanced && (c.size_bytes > 0 || c.file_count > 0))
+        .filter(|c| bulk_selectable(c) && (c.size_bytes > 0 || c.file_count > 0))
         .map(|c| c.id.clone())
         .collect()
 }
@@ -2322,7 +2247,13 @@ mod tests {
         let cats = vec![
             sample_cat("user-temp", CleanGroup::WindowsSystem, 500_000, 12, false),
             sample_cat("empty-safe", CleanGroup::WindowsSystem, 0, 0, false),
-            sample_cat("browser-cache", CleanGroup::BrowsersApps, 1_500_000, 88, false),
+            sample_cat(
+                "browser-cache",
+                CleanGroup::BrowsersApps,
+                1_500_000,
+                88,
+                false,
+            ),
             sample_cat("dev-caches", CleanGroup::GpuDev, 9_000_000, 500, true),
         ];
 
@@ -2385,21 +2316,17 @@ mod tests {
     }
 
     #[test]
-    fn short_target_label_keeps_subtab_compact() {
-        assert_eq!(short_target_label(Path::new(r"C:\")), r"C:\");
-        assert_eq!(short_target_label(Path::new(r"C:\Windows\Logs")), "Logs");
-        assert_eq!(
-            short_target_label(Path::new(r"C:\Users\VeryLongFolderName")),
-            "VeryLongF."
-        );
-    }
-
-    #[test]
     fn filter_hide_empty_group_toggle_and_rescan_preservation_work() {
         let cats = vec![
             sample_cat("user-temp", CleanGroup::WindowsSystem, 500_000, 12, false),
             sample_cat("empty-safe", CleanGroup::WindowsSystem, 0, 0, false),
-            sample_cat("browser-cache", CleanGroup::BrowsersApps, 1_500_000, 88, false),
+            sample_cat(
+                "browser-cache",
+                CleanGroup::BrowsersApps,
+                1_500_000,
+                88,
+                false,
+            ),
             sample_cat("dev-caches", CleanGroup::GpuDev, 9_000_000, 500, true),
         ];
 

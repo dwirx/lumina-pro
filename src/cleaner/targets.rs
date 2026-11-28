@@ -6,12 +6,16 @@ use std::time::Instant;
 
 use rayon::prelude::*;
 
-use crate::cleaner::drives::drive_free_bytes;
+use crate::cleaner::cache_catalog::{
+    browser_paths, child_directories, desktop_paths, is_local_absolute, is_plain_path,
+    supported_locations,
+};
+use crate::cleaner::drives::{drive_free_bytes, is_elevated};
 use crate::cleaner::scanner::{
     find_matching_files, merge_top_samples, normalize_display_path, scan_path_stats_with_samples,
 };
 use crate::types::{
-    format_bytes, CleanCategory, CleanExecutionResult, CleanFileSample, CleanGroup,
+    format_bytes, CleanCategory, CleanExecutionResult, CleanFileSample, CleanGroup, CleanerError,
 };
 
 const TOP_ITEMS_PER_CATEGORY: usize = 15;
@@ -57,7 +61,7 @@ fn dedup_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
         let norm = normalize_display_path(&p);
         let key = norm.to_string_lossy().to_ascii_lowercase();
         if seen.insert(key) {
-            out.push(norm);
+            out.push(p);
         }
     }
     out
@@ -71,7 +75,7 @@ fn dedup_nested_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
 
     let mut kept: Vec<(PathBuf, String)> = Vec::with_capacity(unique.len());
     for path in unique {
-        let lower = path
+        let lower = normalize_display_path(&path)
             .to_string_lossy()
             .trim_end_matches('\\')
             .to_ascii_lowercase();
@@ -108,257 +112,15 @@ fn first_existing_or(paths: &[PathBuf], fallback: PathBuf) -> PathBuf {
         .unwrap_or_else(|| nearest_existing_path(fallback))
 }
 
-/// Discovers Chromium-family browser cache directories across all profiles (Default, Profile *),
-/// strictly limited to cache directories (never touching bookmarks, cookies, history, or logins).
-fn collect_chromium_caches(user_data_dir: &Path, out: &mut Vec<PathBuf>) {
-    if !user_data_dir.is_dir() {
-        return;
-    }
-
-    for top_cache in [
-        "ShaderCache",
-        "GrShaderCache",
-        "GraphiteDawnCache",
-        "Crashpad\\reports",
-    ] {
-        let candidate = user_data_dir.join(top_cache);
-        if candidate.is_dir() {
-            out.push(candidate);
-        }
-    }
-
-    let Ok(entries) = std::fs::read_dir(user_data_dir) else {
-        return;
-    };
-
-    for entry in entries.flatten() {
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
-        if !ft.is_dir() || ft.is_symlink() {
-            continue;
-        }
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let is_profile = name.eq_ignore_ascii_case("Default")
-            || name.eq_ignore_ascii_case("Guest Profile")
-            || name.to_ascii_lowercase().starts_with("profile ");
-        if !is_profile {
-            continue;
-        }
-
-        let profile_dir = entry.path();
-        for sub in [
-            "Cache",
-            "Code Cache",
-            "GPUCache",
-            "DawnCache",
-            "DawnGraphiteCache",
-            "DawnWebGPUCache",
-            "GrShaderCache",
-            r"Service Worker\CacheStorage",
-            r"Service Worker\ScriptCache",
-        ] {
-            let candidate = profile_dir.join(sub);
-            if candidate.is_dir() {
-                out.push(candidate);
-            }
-        }
-    }
-}
-
-/// Discovers all browser cache directories (Chrome, Edge, Brave, Vivaldi, Opera, Arc, Firefox).
-fn discover_browser_caches(local_app_data: Option<&Path>) -> (PathBuf, Vec<PathBuf>) {
-    let mut paths = Vec::new();
-    let mut fallback_open = PathBuf::from(r"C:\Users");
-
-    if let Some(lad) = local_app_data {
-        fallback_open = lad.to_path_buf();
-
-        let chromium_roots = [
-            lad.join(r"Google\Chrome\User Data"),
-            lad.join(r"Microsoft\Edge\User Data"),
-            lad.join(r"BraveSoftware\Brave-Browser\User Data"),
-            lad.join(r"Vivaldi\User Data"),
-            lad.join(r"Arc\User Data"),
-        ];
-        for root in &chromium_roots {
-            collect_chromium_caches(root, &mut paths);
-        }
-
-        for opera_dir in [
-            lad.join(r"Opera Software\Opera Stable"),
-            lad.join(r"Opera Software\Opera GX Stable"),
-        ] {
-            if opera_dir.is_dir() {
-                for sub in [
-                    "Cache",
-                    "Code Cache",
-                    "GPUCache",
-                    r"Service Worker\CacheStorage",
-                ] {
-                    let candidate = opera_dir.join(sub);
-                    if candidate.is_dir() {
-                        paths.push(candidate);
-                    }
-                }
-            }
-        }
-
-        let ff_profiles = lad.join(r"Mozilla\Firefox\Profiles");
-        if ff_profiles.is_dir() {
-            if let Ok(entries) = std::fs::read_dir(&ff_profiles) {
-                for entry in entries.flatten() {
-                    let Ok(ft) = entry.file_type() else {
-                        continue;
-                    };
-                    if !ft.is_dir() || ft.is_symlink() {
-                        continue;
-                    }
-                    for sub in [r"cache2\entries", "startupCache", "thumbnails"] {
-                        let candidate = entry.path().join(sub);
-                        if candidate.is_dir() {
-                            paths.push(candidate);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    let paths = dedup_nested_paths(paths);
-    let open_path = first_existing_or(&paths, fallback_open);
-    (open_path, paths)
-}
-
-/// Discovers safe desktop application cache directories (Discord, Spotify, Slack, Teams,
-/// VS Code, Cursor, Windsurf, Antigravity, Steam, Epic Games, Telegram, Adobe) —
-/// strictly caches & logs only, never logins, settings, or game saves.
-fn discover_app_caches(
-    local_app_data: Option<&Path>,
-    app_data: Option<&Path>,
-) -> (PathBuf, Vec<PathBuf>) {
-    let mut paths = Vec::new();
-    let fallback_open = app_data
-        .or(local_app_data)
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Users"));
-
-    if let Some(ad) = app_data {
-        // Electron/Chromium desktop apps under %APPDATA%
-        for app_root in [
-            "discord",
-            "discordcanary",
-            "discordptb",
-            "Slack",
-            r"Microsoft\Teams",
-            "Code",
-            "Cursor",
-            "Windsurf",
-            "Antigravity",
-        ] {
-            let base = ad.join(app_root);
-            if !base.is_dir() {
-                continue;
-            }
-            for sub in [
-                "Cache",
-                "Code Cache",
-                "GPUCache",
-                "DawnCache",
-                "DawnGraphiteCache",
-                "DawnWebGPUCache",
-                "CachedData",
-                "CachedExtensionVSIXs",
-                "logs",
-            ] {
-                let candidate = base.join(sub);
-                if candidate.is_dir() {
-                    paths.push(candidate);
-                }
-            }
-        }
-
-        // Telegram Desktop media cache & Adobe media cache (strictly cache folders)
-        for rel in [
-            r"Telegram Desktop\tdata\user_data\cache",
-            r"Adobe\Common\Media Cache Files",
-            r"Adobe\Common\Media Cache",
-        ] {
-            let p = ad.join(rel);
-            if p.is_dir() {
-                paths.push(p);
-            }
-        }
-    }
-
-    if let Some(lad) = local_app_data {
-        // Spotify local cache data
-        for rel in [r"Spotify\Data", r"Spotify\Storage", r"Spotify\Browser\Cache"] {
-            let p = lad.join(rel);
-            if p.is_dir() {
-                paths.push(p);
-            }
-        }
-        // New Microsoft Teams (MSIX) WebView cache
-        let teams_pkg = lad.join(r"Packages\MSTeams_8wekyb3d8bbwe\LocalCache\Microsoft\MSTeams\EBWebView\Default\Cache");
-        if teams_pkg.is_dir() {
-            paths.push(teams_pkg);
-        }
-        // Steam & Epic Games Launcher web caches
-        for rel in [
-            r"Steam\htmlcache",
-            r"Steam\appcache\httpcache",
-            r"EpicGamesLauncher\Saved\webcache",
-            r"EpicGamesLauncher\Saved\webcache_4430",
-        ] {
-            let p = lad.join(rel);
-            if p.is_dir() {
-                paths.push(p);
-            }
-        }
-    }
-
-    // Standard Steam install directory CEF/HTTP caches
-    for steam_cache in [
-        PathBuf::from(r"C:\Program Files (x86)\Steam\appcache\httpcache"),
-        PathBuf::from(r"C:\Program Files (x86)\Steam\config\htmlcache"),
-    ] {
-        if steam_cache.is_dir() {
-            paths.push(steam_cache);
-        }
-    }
-
-    let paths = dedup_nested_paths(paths);
-    let open_path = first_existing_or(&paths, fallback_open);
-    (open_path, paths)
-}
-
-/// Discovers UWP package `TempState` and `AC\INetCache` folders under `%LOCALAPPDATA%\Packages\*`.
-fn discover_uwp_temp_states(local_app_data: Option<&Path>) -> Vec<PathBuf> {
-    let Some(lad) = local_app_data else {
+/// Store app temporary directories can contain downloads awaiting completion.
+fn discover_store_temp_states(local_app_data: Option<&Path>) -> Vec<PathBuf> {
+    let Some(local) = local_app_data else {
         return Vec::new();
     };
-    let packages = lad.join("Packages");
-    let Ok(entries) = std::fs::read_dir(&packages) else {
-        return Vec::new();
-    };
-
-    let mut out = Vec::new();
-    for entry in entries.flatten() {
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
-        if !ft.is_dir() || ft.is_symlink() {
-            continue;
-        }
-        for rel in ["TempState", r"AC\INetCache"] {
-            let candidate = entry.path().join(rel);
-            if candidate.is_dir() {
-                out.push(candidate);
-            }
-        }
-    }
-    out
+    child_directories(&local.join("Packages"))
+        .flat_map(|root| [root.join("TempState"), root.join(r"AC\INetCache")])
+        .filter(|path| path.is_dir())
+        .collect()
 }
 
 /// Builds the full list of CCleaner+ Drive C: cleanup category definitions dynamically.
@@ -369,41 +131,15 @@ fn discover_category_specs() -> Vec<CategorySpec> {
     let app_data = env_path("APPDATA");
     let user_profile = env_path("USERPROFILE");
 
-    // 1. User Temporary Files
-    let mut user_temp_paths = Vec::new();
-    if let Some(p) = env_path("TEMP") {
-        user_temp_paths.push(p);
-    }
-    if let Some(p) = env_path("TMP") {
-        user_temp_paths.push(p);
-    }
-    if let Some(lad) = &local_app_data {
-        user_temp_paths.push(lad.join("Temp"));
-    }
-    let user_temp_paths = dedup_paths(user_temp_paths);
-    let user_temp_open = first_existing_or(
-        &user_temp_paths,
-        local_app_data
-            .as_ref()
-            .map(|p| p.join("Temp"))
-            .unwrap_or_else(std::env::temp_dir),
-    );
+    // An arbitrary TEMP/TMP override can point at personal folders.
+    let user_temp = local_app_data
+        .as_ref()
+        .map_or_else(std::env::temp_dir, |local| local.join("Temp"));
 
-    // 2. Windows Temporary Files
     let win_temp = sys_root.join("Temp");
 
-    // 4. Windows Update & Delivery Optimization Cache
+    // Delivery Optimization is managed by Windows Disk Cleanup separately.
     let wu_download = sys_root.join(r"SoftwareDistribution\Download");
-    let do_cache = sys_root.join(
-        r"ServiceProfiles\NetworkService\AppData\Local\Microsoft\Windows\DeliveryOptimization\Cache",
-    );
-    let prog_do_cache = prog_data.join(r"Microsoft\Windows\DeliveryOptimization\Cache");
-    let wu_paths = dedup_nested_paths(
-        [wu_download.clone(), do_cache, prog_do_cache]
-            .into_iter()
-            .filter(|p| p.is_dir())
-            .collect(),
-    );
 
     // 5. Thumbnail & Icon Cache (`thumbcache_*.db`, `iconcache_*.db` only!)
     let explorer_cache_dir = local_app_data
@@ -411,7 +147,8 @@ fn discover_category_specs() -> Vec<CategorySpec> {
         .map(|p| p.join(r"Microsoft\Windows\Explorer"))
         .unwrap_or_else(|| PathBuf::from(r"C:\Users"));
     let mut thumb_paths = Vec::new();
-    if explorer_cache_dir.is_dir() {
+    if local_app_data.is_some() && is_plain_path(&explorer_cache_dir) && explorer_cache_dir.is_dir()
+    {
         for (p, _) in find_matching_files(&explorer_cache_dir, "thumbcache_*.db") {
             thumb_paths.push(p);
         }
@@ -470,11 +207,21 @@ fn discover_category_specs() -> Vec<CategorySpec> {
         sys_root.join("Panther"),
         sys_root.join("Debug"),
     ] {
-        if p.is_dir() {
-            log_paths.push(p);
+        if is_plain_path(&p) && p.is_dir() {
+            log_paths.extend(
+                find_matching_files(&p, "*.log")
+                    .into_iter()
+                    .map(|(path, _)| path),
+            );
         }
     }
-    log_paths.extend(discover_uwp_temp_states(local_app_data.as_deref()));
+    if is_plain_path(&cbs_logs) && cbs_logs.is_dir() {
+        log_paths.extend(
+            find_matching_files(&cbs_logs, "CbsPersist*.cab")
+                .into_iter()
+                .map(|(path, _)| path),
+        );
+    }
     let log_paths = dedup_nested_paths(log_paths);
     let logs_open = first_existing_or(&log_paths, cbs_logs);
 
@@ -500,29 +247,15 @@ fn discover_category_specs() -> Vec<CategorySpec> {
             .unwrap_or_else(|| sys_root.clone()),
     );
 
-    // 7c. Windows Defender Scan History & Font Cache (Admin)
-    let mut defender_font_paths = Vec::new();
-    for p in [
-        prog_data.join(r"Microsoft\Windows Defender\Scans\History\Results\Quick"),
-        prog_data.join(r"Microsoft\Windows Defender\Scans\History\Results\Resource"),
-        sys_root.join(r"ServiceProfiles\LocalService\AppData\Local\FontCache"),
-    ] {
-        if p.is_dir() {
-            defender_font_paths.push(p);
-        }
-    }
-    let defender_font_paths = dedup_nested_paths(defender_font_paths);
-    let defender_font_open = first_existing_or(
-        &defender_font_paths,
-        prog_data.join(r"Microsoft\Windows Defender\Scans\History"),
-    );
+    // Keep the legacy category ID for CLI scripts. Only font cache files are cleaned.
+    let font_cache = sys_root.join(r"ServiceProfiles\LocalService\AppData\Local\FontCache");
 
     // 8. DirectX Shader Cache
     let d3ds_dir = local_app_data
         .as_ref()
         .map(|p| p.join("D3DSCache"))
         .unwrap_or_else(|| sys_root.clone());
-    let d3ds_paths = if d3ds_dir.is_dir() {
+    let d3ds_paths = if local_app_data.is_some() && d3ds_dir.is_dir() {
         vec![d3ds_dir.clone()]
     } else {
         Vec::new()
@@ -536,12 +269,31 @@ fn discover_category_specs() -> Vec<CategorySpec> {
         Vec::new()
     };
 
-    // 10. Browser Caches
-    let (browser_open, browser_paths) = discover_browser_caches(local_app_data.as_deref());
+    // Product-specific cache roots are partitioned by whether they can hold offline data.
+    let browser = browser_paths(local_app_data.as_deref());
+    let mut app = desktop_paths(local_app_data.as_deref(), app_data.as_deref());
+    if let Some(program_files) = env_path("ProgramFiles(x86)") {
+        for leaf in [r"Steam\appcache\httpcache", r"Steam\config\htmlcache"] {
+            let path = program_files.join(leaf);
+            if is_plain_path(&path) && path.is_dir() {
+                app.rebuildable.push(path);
+            }
+        }
+    }
+    let cache_open = app_data
+        .as_ref()
+        .or(local_app_data.as_ref())
+        .unwrap_or(&sys_root);
+    let store_paths = discover_store_temp_states(local_app_data.as_deref());
+    let store_open = local_app_data
+        .as_ref()
+        .map_or_else(|| sys_root.clone(), |local| local.join("Packages"));
 
-    // 11. Desktop App Caches (Discord, Spotify, Slack, Teams, VS Code, Cursor, Steam, Epic, Telegram, Adobe)
-    let (app_open, app_paths) =
-        discover_app_caches(local_app_data.as_deref(), app_data.as_deref());
+    let nvidia_downloader = prog_data.join(r"NVIDIA Corporation\Downloader");
+    let mut nvidia_installers = vec![nvidia_downloader.clone()];
+    if let Some(root) = sys_root.ancestors().last() {
+        nvidia_installers.push(root.join(r"NVIDIA\DisplayDriver"));
+    }
 
     // 12. GPU Driver Shader Caches (NVIDIA, AMD, Intel)
     let mut gpu_paths = Vec::new();
@@ -588,7 +340,9 @@ fn discover_category_specs() -> Vec<CategorySpec> {
             "pnpm-cache",
             r"pnpm\metadata-cache",
             "go-build",
-            "deno",
+            r"deno\deps",
+            r"deno\npm",
+            r"deno\gen",
         ] {
             let p = lad.join(rel);
             if p.is_dir() {
@@ -610,7 +364,11 @@ fn discover_category_specs() -> Vec<CategorySpec> {
     }
     let cargo_cache = env_path("CARGO_HOME")
         .map(|p| p.join(r"registry\cache"))
-        .or_else(|| user_profile.as_ref().map(|p| p.join(r".cargo\registry\cache")));
+        .or_else(|| {
+            user_profile
+                .as_ref()
+                .map(|p| p.join(r".cargo\registry\cache"))
+        });
     if let Some(cc) = cargo_cache {
         if cc.is_dir() {
             dev_paths.push(cc);
@@ -627,7 +385,9 @@ fn discover_category_specs() -> Vec<CategorySpec> {
     let dev_paths = dedup_nested_paths(dev_paths);
     let dev_open = first_existing_or(
         &dev_paths,
-        local_app_data.unwrap_or_else(|| PathBuf::from(r"C:\Users")),
+        local_app_data
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(r"C:\Users")),
     );
 
     vec![
@@ -635,55 +395,55 @@ fn discover_category_specs() -> Vec<CategorySpec> {
         CategorySpec {
             id: "user-temp",
             name: "User Temporary Files",
-            description: "Temporary files created by apps in %TEMP% and %LOCALAPPDATA%\\Temp. In-use files are skipped automatically.",
+            description: "The standard local Temporary Files folder, which can contain active downloads or app work in progress. Review before selecting.",
             group: CleanGroup::WindowsSystem,
-            open_path: user_temp_open,
-            paths: dedup_nested_paths(user_temp_paths),
-            is_advanced: false,
+            open_path: nearest_existing_path(user_temp.clone()),
+            paths: if local_app_data.is_some() { vec![user_temp] } else { Vec::new() },
+            is_advanced: true,
             is_recycle_bin: false,
             requires_admin_hint: false,
         },
         CategorySpec {
             id: "win-temp",
             name: "Windows Temporary Files",
-            description: "System-wide temporary files stored in C:\\Windows\\Temp.",
+            description: "System-wide temporary files in the Windows folder. Requires Administrator and explicit selection.",
             group: CleanGroup::WindowsSystem,
             open_path: nearest_existing_path(win_temp.clone()),
             paths: if win_temp.is_dir() { vec![win_temp] } else { Vec::new() },
-            is_advanced: false,
+            is_advanced: true,
             is_recycle_bin: false,
             requires_admin_hint: true,
         },
         CategorySpec {
             id: "recycle-bin",
             name: "Recycle Bin",
-            description: "Deleted files waiting in the Windows Recycle Bin across mounted drives.",
+            description: "Files in the Windows Recycle Bin. Emptying the bin permanently removes them.",
             group: CleanGroup::WindowsSystem,
             open_path: PathBuf::from("shell:RecycleBinFolder"),
             paths: Vec::new(),
-            is_advanced: false,
+            is_advanced: true,
             is_recycle_bin: true,
             requires_admin_hint: false,
         },
         CategorySpec {
             id: "win-update-cache",
-            name: "Windows Update & Delivery Cache",
-            description: "Downloaded Windows Update packages and Delivery Optimization peer cache.",
+            name: "Windows Update Download Cache",
+            description: "Downloaded Windows Update packages. Use Windows Disk Cleanup for Delivery Optimization files.",
             group: CleanGroup::WindowsSystem,
-            open_path: first_existing_or(&wu_paths, wu_download),
-            paths: wu_paths,
-            is_advanced: false,
+            open_path: nearest_existing_path(wu_download.clone()),
+            paths: vec![wu_download],
+            is_advanced: true,
             is_recycle_bin: false,
             requires_admin_hint: true,
         },
         CategorySpec {
             id: "inet-cache",
             name: "Windows Internet & WebView Cache",
-            description: "Windows INetCache and temporary web cache files safely rebuilt by Windows.",
+            description: "Windows web cache, which can include temporary browser or Office attachments. Review before selecting.",
             group: CleanGroup::WindowsSystem,
             open_path: inet_open,
             paths: inet_paths,
-            is_advanced: false,
+            is_advanced: true,
             is_recycle_bin: false,
             requires_admin_hint: false,
         },
@@ -705,29 +465,29 @@ fn discover_category_specs() -> Vec<CategorySpec> {
             group: CleanGroup::WindowsSystem,
             open_path: wer_open,
             paths: wer_paths,
-            is_advanced: false,
+            is_advanced: true,
             is_recycle_bin: false,
             requires_admin_hint: true,
         },
         CategorySpec {
             id: "win-logs",
-            name: "Windows & App Temp Logs",
-            description: "CBS/DISM/WindowsUpdate servicing logs, setup logs, and UWP app TempState/INetCache directories.",
+            name: "Windows Servicing & Setup Logs",
+            description: "Windows servicing and setup diagnostics. Preserve these when troubleshooting Windows.",
             group: CleanGroup::WindowsSystem,
             open_path: logs_open,
             paths: log_paths,
-            is_advanced: false,
+            is_advanced: true,
             is_recycle_bin: false,
             requires_admin_hint: true,
         },
         CategorySpec {
             id: "win-defender-font-cache",
-            name: "Defender History & Font Cache",
-            description: "Windows Defender scan history cache and system FontCache files (rebuilt automatically by Windows).",
+            name: "Windows Font Cache",
+            description: "Compiled font cache. Windows rebuilds it as needed.",
             group: CleanGroup::WindowsSystem,
-            open_path: defender_font_open,
-            paths: defender_font_paths,
-            is_advanced: false,
+            open_path: nearest_existing_path(font_cache.clone()),
+            paths: vec![font_cache],
+            is_advanced: true,
             is_recycle_bin: false,
             requires_admin_hint: true,
         },
@@ -757,10 +517,10 @@ fn discover_category_specs() -> Vec<CategorySpec> {
         CategorySpec {
             id: "browser-cache",
             name: "Browser Caches",
-            description: "Web & Service Worker caches only (Chrome, Edge, Brave, Vivaldi, Opera, Arc, Firefox). Never touches bookmarks, passwords, cookies, or history.",
+            description: "Regenerable browser HTTP, code and shader caches across installed profiles. Offline web content has its own selection.",
             group: CleanGroup::BrowsersApps,
-            open_path: browser_open,
-            paths: browser_paths,
+            open_path: first_existing_or(&browser.rebuildable, cache_open.clone()),
+            paths: browser.rebuildable,
             is_advanced: false,
             is_recycle_bin: false,
             requires_admin_hint: false,
@@ -768,11 +528,44 @@ fn discover_category_specs() -> Vec<CategorySpec> {
         CategorySpec {
             id: "app-caches",
             name: "Desktop App Caches",
-            description: "Safe cache folders for Discord, Spotify, Slack, Teams, VS Code, Cursor, Windsurf, Steam, Epic, Telegram & Adobe (never touches logins or settings).",
+            description: "Regenerable desktop app HTTP, code, media preview and GPU caches. Offline downloads and extension packages have their own selection.",
             group: CleanGroup::BrowsersApps,
-            open_path: app_open,
-            paths: app_paths,
+            open_path: first_existing_or(&app.rebuildable, cache_open.clone()),
+            paths: app.rebuildable,
             is_advanced: false,
+            is_recycle_bin: false,
+            requires_admin_hint: false,
+        },
+        CategorySpec {
+            id: "browser-offline-cache",
+            name: "Browser Offline Content",
+            description: "Service worker caches can hold offline web apps or saved content. Select only when you can download it again.",
+            group: CleanGroup::BrowsersApps,
+            open_path: first_existing_or(&browser.review, cache_open.clone()),
+            paths: browser.review,
+            is_advanced: true,
+            is_recycle_bin: false,
+            requires_admin_hint: false,
+        },
+        CategorySpec {
+            id: "app-offline-cache",
+            name: "App Offline Content & Packages",
+            description: "Offline media, desktop app service worker caches and cached editor extensions. Removing them may require downloading again.",
+            group: CleanGroup::BrowsersApps,
+            open_path: first_existing_or(&app.review, cache_open.clone()),
+            paths: app.review,
+            is_advanced: true,
+            is_recycle_bin: false,
+            requires_admin_hint: false,
+        },
+        CategorySpec {
+            id: "store-temp-state",
+            name: "Store App Temporary State",
+            description: "Temporary Store app state and web cache. Some apps use these folders for pending transfers.",
+            group: CleanGroup::BrowsersApps,
+            open_path: nearest_existing_path(store_open),
+            paths: store_paths,
+            is_advanced: true,
             is_recycle_bin: false,
             requires_admin_hint: false,
         },
@@ -789,6 +582,17 @@ fn discover_category_specs() -> Vec<CategorySpec> {
             requires_admin_hint: false,
         },
         CategorySpec {
+            id: "nvidia-installers",
+            name: "NVIDIA Downloaded Installers",
+            description: "Downloaded or extracted NVIDIA installer packages. Requires Administrator and explicit selection.",
+            group: CleanGroup::GpuDev,
+            open_path: first_existing_or(&nvidia_installers, nvidia_downloader),
+            paths: nvidia_installers,
+            is_advanced: true,
+            is_recycle_bin: false,
+            requires_admin_hint: true,
+        },
+        CategorySpec {
             id: "dev-caches",
             name: "Developer & Package Caches",
             description: "npm, Yarn, pnpm, Bun, pip, uv, Cargo registry, NuGet, Go build, Deno, and Gradle caches (re-downloaded when needed).",
@@ -800,6 +604,52 @@ fn discover_category_specs() -> Vec<CategorySpec> {
             requires_admin_hint: false,
         },
     ]
+}
+
+/// Number of configured product and cache path rules supported by the discovery catalog.
+pub fn supported_cache_locations() -> usize {
+    supported_locations()
+}
+
+/// Open Microsoft's Delivery Optimization cleanup workflow without requesting elevation.
+#[cfg(windows)]
+pub fn open_delivery_cleanup() -> Result<(), CleanerError> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use std::path::{Component, Prefix};
+    use std::process::Command;
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{FOLDERID_System, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
+
+    let system = unsafe {
+        let wide =
+            SHGetKnownFolderPath(&FOLDERID_System, KF_FLAG_DEFAULT, None).map_err(|error| {
+                CleanerError::Io(format!(
+                    "Could not resolve the Windows system folder: {error}"
+                ))
+            })?;
+        let path = PathBuf::from(OsString::from_wide(wide.as_wide()));
+        CoTaskMemFree(Some(wide.0.cast()));
+        path
+    };
+
+    let mut command = Command::new(system.join("cleanmgr.exe"));
+    if let Some(Component::Prefix(prefix)) = system.components().next() {
+        if let Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) = prefix.kind() {
+            command.arg("/d").arg(char::from(letter).to_string());
+        }
+    }
+    command
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| CleanerError::Io(format!("Could not open Windows Disk Cleanup: {error}")))
+}
+
+#[cfg(not(windows))]
+pub fn open_delivery_cleanup() -> Result<(), CleanerError> {
+    Err(CleanerError::Io(
+        "Disk Cleanup is available on Windows.".into(),
+    ))
 }
 
 /// Queries total Recycle Bin size (bytes) and item count via `SHQueryRecycleBinW`.
@@ -815,10 +665,7 @@ fn query_recycle_bin() -> (u64, u64) {
     };
 
     if unsafe { SHQueryRecycleBinW(PCWSTR::null(), &mut info) }.is_ok() {
-        (
-            info.i64Size.max(0) as u64,
-            info.i64NumItems.max(0) as u64,
-        )
+        (info.i64Size.max(0) as u64, info.i64NumItems.max(0) as u64)
     } else {
         (0, 0)
     }
@@ -875,7 +722,10 @@ pub fn scan_clean_categories(cancel: Option<&AtomicBool>) -> Vec<CleanCategory> 
 
     specs
         .into_par_iter()
-        .map(|spec| {
+        .map(|mut spec| {
+            spec.paths
+                .retain(|path| !is_protected_root(path) && is_plain_path(path));
+            spec.paths = dedup_nested_paths(spec.paths);
             let (size_bytes, file_count, top_items) =
                 if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                     (0, 0, Vec::new())
@@ -952,7 +802,13 @@ pub(crate) fn is_protected_root(path: &Path) -> bool {
         return true;
     }
 
-    for var in ["USERPROFILE", "LOCALAPPDATA", "APPDATA", "PROGRAMDATA", "SystemRoot"] {
+    for var in [
+        "USERPROFILE",
+        "LOCALAPPDATA",
+        "APPDATA",
+        "PROGRAMDATA",
+        "SystemRoot",
+    ] {
         if let Some(env_p) = env_path(var) {
             let env_trimmed = env_p
                 .to_string_lossy()
@@ -976,6 +832,13 @@ struct CleanStats {
 }
 
 impl CleanStats {
+    fn skipped() -> Self {
+        Self {
+            skipped_files: 1,
+            ..Self::default()
+        }
+    }
+
     fn merge(&mut self, other: CleanStats) {
         self.freed_bytes = self.freed_bytes.saturating_add(other.freed_bytes);
         self.deleted_files = self.deleted_files.saturating_add(other.deleted_files);
@@ -1000,19 +863,30 @@ pub fn clean_categories(
         .map(|s| s.to_ascii_lowercase())
         .collect();
 
+    let mut notes = Vec::new();
+    let allow_system_cleanup = dry_run || is_elevated();
     let chosen: Vec<&CleanCategory> = categories
         .iter()
         .filter(|cat| selected_set.contains(&cat.id.to_ascii_lowercase()))
+        .filter(|cat| {
+            if cat.requires_admin_hint && !allow_system_cleanup {
+                notes.push(format!(
+                    "{} requires Administrator and was skipped.",
+                    cat.name
+                ));
+                return false;
+            }
+            true
+        })
         .collect();
 
     if chosen.is_empty() {
         return CleanExecutionResult {
             duration_ms: started.elapsed().as_millis() as u64,
+            notes,
             ..CleanExecutionResult::default()
         };
     }
-
-    let any_admin_hint = chosen.iter().any(|c| c.requires_admin_hint);
     let include_recycle = chosen.iter().any(|c| c.is_recycle_bin);
 
     let mut target_paths = Vec::new();
@@ -1033,8 +907,6 @@ pub fn clean_categories(
             a
         });
 
-    let mut notes = Vec::new();
-
     if include_recycle && !cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
         let (freed, removed, skipped, note) = empty_recycle_bin(dry_run);
         total.freed_bytes = total.freed_bytes.saturating_add(freed);
@@ -1050,14 +922,7 @@ pub fn clean_categories(
     }
 
     if total.skipped_files > 0 {
-        if any_admin_hint {
-            notes.push(
-                "Some in-use or protected items were safely skipped (Administrator rights may clean additional Windows caches)."
-                    .to_string(),
-            );
-        } else {
-            notes.push("Some in-use files were safely skipped.".to_string());
-        }
+        notes.push("Some in-use, inaccessible or redirected items were skipped.".to_string());
     }
 
     if !dry_run {
@@ -1080,36 +945,13 @@ fn clean_target_path(path: &Path, dry_run: bool, cancel: Option<&AtomicBool>) ->
     if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
         return CleanStats::default();
     }
-    if is_protected_root(path) {
-        return CleanStats::default();
+    if is_protected_root(path) || !is_local_absolute(path) {
+        return CleanStats::skipped();
     }
 
     #[cfg(windows)]
     {
-        use windows::core::PCWSTR;
-        use windows::Win32::Storage::FileSystem::{
-            GetFileAttributesW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-            INVALID_FILE_ATTRIBUTES,
-        };
-
-        let wide = crate::cleaner::scanner::to_extended_wide(path, None);
-        let attrs = unsafe { GetFileAttributesW(PCWSTR(wide.as_ptr())) };
-        if attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
-            return CleanStats::default();
-        }
-        if (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
-            clean_dir_contents(path, dry_run, cancel, false)
-        } else {
-            let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-            let mut stats = CleanStats::default();
-            if dry_run || delete_file_safe(path, attrs) {
-                stats.freed_bytes = size;
-                stats.deleted_files = 1;
-            } else {
-                stats.skipped_files = 1;
-            }
-            stats
-        }
+        windows_clean::clean(path, dry_run, cancel)
     }
 
     #[cfg(not(windows))]
@@ -1117,184 +959,226 @@ fn clean_target_path(path: &Path, dry_run: bool, cancel: Option<&AtomicBool>) ->
         let Ok(meta) = std::fs::symlink_metadata(path) else {
             return CleanStats::default();
         };
-        if meta.file_type().is_symlink() {
-            return CleanStats::default();
+        if !is_plain_path(path) {
+            return CleanStats::skipped();
         }
         if meta.is_dir() {
             clean_dir_contents(path, dry_run, cancel, false)
+        } else if dry_run || std::fs::remove_file(path).is_ok() {
+            CleanStats {
+                freed_bytes: meta.len(),
+                deleted_files: 1,
+                ..CleanStats::default()
+            }
         } else {
-            let size = meta.len();
-            let mut stats = CleanStats::default();
-            if dry_run || std::fs::remove_file(path).is_ok() {
-                stats.freed_bytes = size;
-                stats.deleted_files = 1;
-            } else {
-                stats.skipped_files = 1;
+            CleanStats::skipped()
+        }
+    }
+}
+
+#[cfg(windows)]
+mod windows_clean {
+    use super::CleanStats;
+    use std::fs;
+    use std::mem::size_of;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::fs::MetadataExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{BOOLEAN, HANDLE};
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FileDispositionInfo, FileDispositionInfoEx, GetFileInformationByHandle,
+        SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_DIRECTORY,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_FLAG_DELETE,
+        FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_INFO,
+        FILE_DISPOSITION_INFO_EX, FILE_DISPOSITION_INFO_EX_FLAGS, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_MODE,
+        FILE_SHARE_NONE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+
+    pub(super) fn clean(path: &Path, dry_run: bool, cancel: Option<&AtomicBool>) -> CleanStats {
+        // Hold parent directories without FILE_SHARE_DELETE so a junction cannot replace a
+        // previously checked ancestor between validation and deletion.
+        let parents: Vec<_> = path
+            .ancestors()
+            .skip(1)
+            .filter(|parent| parent.has_root())
+            .collect();
+        let Some(_parents) = parents
+            .into_iter()
+            .rev()
+            .map(lock_directory)
+            .collect::<Option<Vec<_>>>()
+        else {
+            return CleanStats::skipped();
+        };
+
+        let Ok(metadata) = fs::symlink_metadata(path) else {
+            return CleanStats::skipped();
+        };
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+            return CleanStats::skipped();
+        }
+
+        if metadata.is_dir() {
+            clean_contents(path, dry_run, cancel)
+        } else {
+            clean_file(path, dry_run)
+        }
+    }
+
+    fn clean_contents(dir: &Path, dry_run: bool, cancel: Option<&AtomicBool>) -> CleanStats {
+        let Some(_directory) = lock_directory(dir) else {
+            return CleanStats::skipped();
+        };
+        let Ok(entries) = fs::read_dir(dir) else {
+            return CleanStats::skipped();
+        };
+
+        // Materialize names before modifying this directory. DirEntry preserves exact UTF-16 names.
+        let entries: Vec<_> = entries.collect();
+        let mut stats = CleanStats::default();
+        for entry in entries {
+            if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                return stats;
             }
-            stats
-        }
-    }
-}
-
-#[cfg(windows)]
-fn delete_file_safe(path: &Path, attrs: u32) -> bool {
-    use windows::core::PCWSTR;
-    use windows::Win32::Storage::FileSystem::{
-        DeleteFileW, SetFileAttributesW, FILE_ATTRIBUTE_READONLY, FILE_FLAGS_AND_ATTRIBUTES,
-    };
-
-    let wide = crate::cleaner::scanner::to_extended_wide(path, None);
-    let pcw = PCWSTR(wide.as_ptr());
-
-    if unsafe { DeleteFileW(pcw) }.is_ok() {
-        return true;
-    }
-
-    if (attrs & FILE_ATTRIBUTE_READONLY.0) != 0 {
-        let cleared = FILE_FLAGS_AND_ATTRIBUTES(attrs & !FILE_ATTRIBUTE_READONLY.0);
-        if unsafe { SetFileAttributesW(pcw, cleared) }.is_ok()
-            && unsafe { DeleteFileW(pcw) }.is_ok()
-        {
-            return true;
-        }
-    }
-
-    false
-}
-
-#[cfg(windows)]
-fn remove_dir_safe(path: &Path, attrs: u32) -> bool {
-    use windows::core::PCWSTR;
-    use windows::Win32::Storage::FileSystem::{
-        RemoveDirectoryW, SetFileAttributesW, FILE_ATTRIBUTE_READONLY, FILE_FLAGS_AND_ATTRIBUTES,
-    };
-
-    let wide = crate::cleaner::scanner::to_extended_wide(path, None);
-    let pcw = PCWSTR(wide.as_ptr());
-
-    if unsafe { RemoveDirectoryW(pcw) }.is_ok() {
-        return true;
-    }
-
-    if (attrs & FILE_ATTRIBUTE_READONLY.0) != 0 {
-        let cleared = FILE_FLAGS_AND_ATTRIBUTES(attrs & !FILE_ATTRIBUTE_READONLY.0);
-        if unsafe { SetFileAttributesW(pcw, cleared) }.is_ok()
-            && unsafe { RemoveDirectoryW(pcw) }.is_ok()
-        {
-            return true;
-        }
-    }
-
-    false
-}
-
-#[cfg(windows)]
-fn clean_dir_contents(
-    dir: &Path,
-    dry_run: bool,
-    cancel: Option<&AtomicBool>,
-    remove_self: bool,
-) -> CleanStats {
-    use std::ffi::c_void;
-    use windows::core::PCWSTR;
-    use windows::Win32::Storage::FileSystem::{
-        FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
-        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FIND_FIRST_EX_LARGE_FETCH,
-        WIN32_FIND_DATAW,
-    };
-
-    use crate::cleaner::scanner::{
-        decode_wide_name, is_dot_or_dotdot, to_extended_wide, FindHandleGuard,
-    };
-
-    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-        return CleanStats::default();
-    }
-
-    let pattern = to_extended_wide(dir, Some("*"));
-    let mut data = WIN32_FIND_DATAW::default();
-
-    let handle = match unsafe {
-        FindFirstFileExW(
-            PCWSTR(pattern.as_ptr()),
-            FindExInfoBasic,
-            (&mut data as *mut WIN32_FIND_DATAW).cast::<c_void>(),
-            FindExSearchNameMatch,
-            None,
-            FIND_FIRST_EX_LARGE_FETCH,
-        )
-    } {
-        Ok(h) if !h.is_invalid() => FindHandleGuard(h),
-        Err(err) => {
-            use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
-            let mut stats = CleanStats::default();
-            if err.code() == ERROR_ACCESS_DENIED.to_hresult() {
-                stats.skipped_files = 1;
+            let Ok(entry) = entry else {
+                stats.merge(CleanStats::skipped());
+                continue;
+            };
+            let Ok(meta) = entry.metadata() else {
+                stats.merge(CleanStats::skipped());
+                continue;
+            };
+            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+                stats.merge(CleanStats::skipped());
+                continue;
             }
-            return stats;
-        }
-        _ => return CleanStats::default(),
-    };
 
-    let mut files_to_delete: Vec<(PathBuf, u64, u32)> = Vec::new();
-    let mut subdirs_to_clean: Vec<(PathBuf, u32)> = Vec::new();
-
-    loop {
-        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-            break;
-        }
-
-        if !is_dot_or_dotdot(&data.cFileName) {
-            let attrs = data.dwFileAttributes;
-            if (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) == 0 {
-                let name = decode_wide_name(&data.cFileName);
-                let child = dir.join(name);
-                if (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
-                    subdirs_to_clean.push((child, attrs));
-                } else {
-                    let size =
-                        ((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64);
-                    files_to_delete.push((child, size, attrs));
+            let path = entry.path();
+            if meta.is_dir() {
+                let child = clean_contents(&path, dry_run, cancel);
+                let can_remove = child.skipped_files == 0
+                    && !cancel.is_some_and(|flag| flag.load(Ordering::Relaxed));
+                stats.merge(child);
+                if can_remove {
+                    if delete_path(&path, true, dry_run).is_some() {
+                        stats.deleted_dirs = stats.deleted_dirs.saturating_add(1);
+                    } else {
+                        stats.merge(CleanStats::skipped());
+                    }
                 }
+            } else {
+                stats.merge(clean_file(&path, dry_run));
+            }
+        }
+        stats
+    }
+
+    fn clean_file(path: &Path, dry_run: bool) -> CleanStats {
+        delete_path(path, false, dry_run).map_or_else(CleanStats::skipped, |bytes| CleanStats {
+            freed_bytes: bytes,
+            deleted_files: 1,
+            ..CleanStats::default()
+        })
+    }
+
+    fn lock_directory(path: &Path) -> Option<OwnedHandle> {
+        let (handle, info) = open_path(
+            path,
+            (FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES).0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+        )?;
+        (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0).then_some(handle)
+    }
+
+    fn open_path(
+        path: &Path,
+        desired_access: u32,
+        share_mode: FILE_SHARE_MODE,
+    ) -> Option<(OwnedHandle, BY_HANDLE_FILE_INFORMATION)> {
+        let mut wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .map(|unit| {
+                if unit == u16::from(b'/') {
+                    u16::from(b'\\')
+                } else {
+                    unit
+                }
+            })
+            .collect();
+        let prefix: Vec<u16> = r"\\?\".encode_utf16().collect();
+        if !wide.starts_with(&prefix) {
+            wide.splice(0..0, prefix);
+        }
+        wide.push(0);
+        let raw = unsafe {
+            CreateFileW(
+                PCWSTR(wide.as_ptr()),
+                desired_access,
+                share_mode,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                None,
+            )
+        }
+        .ok()?;
+        let handle = unsafe { OwnedHandle::from_raw_handle(raw.0) };
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        unsafe { GetFileInformationByHandle(raw, &mut info) }.ok()?;
+        (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0).then_some((handle, info))
+    }
+
+    fn delete_path(path: &Path, is_directory: bool, dry_run: bool) -> Option<u64> {
+        // Exclusive open also skips files in use by apps that allow shared deletion.
+        let (handle, info) = open_path(path, DELETE.0 | FILE_READ_ATTRIBUTES.0, FILE_SHARE_NONE)?;
+        if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0) != is_directory {
+            return None;
+        }
+
+        if !dry_run {
+            let raw_handle = HANDLE(handle.as_raw_handle());
+            let disposition = FILE_DISPOSITION_INFO_EX {
+                Flags: FILE_DISPOSITION_INFO_EX_FLAGS(
+                    FILE_DISPOSITION_FLAG_DELETE.0
+                        | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE.0,
+                ),
+            };
+            let status = unsafe {
+                SetFileInformationByHandle(
+                    raw_handle,
+                    FileDispositionInfoEx,
+                    (&disposition as *const FILE_DISPOSITION_INFO_EX).cast(),
+                    size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
+                )
+            };
+            if status.is_err() {
+                // Older filesystems can support basic disposition without the extended flags.
+                let basic = FILE_DISPOSITION_INFO {
+                    DeleteFile: BOOLEAN(1),
+                };
+                unsafe {
+                    SetFileInformationByHandle(
+                        raw_handle,
+                        FileDispositionInfo,
+                        (&basic as *const FILE_DISPOSITION_INFO).cast(),
+                        size_of::<FILE_DISPOSITION_INFO>() as u32,
+                    )
+                }
+                .ok()?;
             }
         }
 
-        if unsafe { FindNextFileW(handle.0, &mut data) }.is_err() {
-            break;
-        }
-    }
-
-    drop(handle);
-
-    let mut stats = CleanStats::default();
-
-    for (file_path, size, attrs) in files_to_delete {
-        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-            return stats;
-        }
-        if dry_run || delete_file_safe(&file_path, attrs) {
-            stats.freed_bytes = stats.freed_bytes.saturating_add(size);
-            stats.deleted_files = stats.deleted_files.saturating_add(1);
+        if is_directory || info.nNumberOfLinks > 1 {
+            Some(0)
         } else {
-            stats.skipped_files = stats.skipped_files.saturating_add(1);
+            Some((u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow))
         }
     }
-
-    for (sub_path, sub_attrs) in subdirs_to_clean {
-        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-            return stats;
-        }
-        let child_stats = clean_dir_contents(&sub_path, dry_run, cancel, true);
-        let child_had_skipped = child_stats.skipped_files > 0;
-        stats.merge(child_stats);
-
-        if dry_run || (!child_had_skipped && remove_dir_safe(&sub_path, sub_attrs)) {
-            stats.deleted_dirs = stats.deleted_dirs.saturating_add(1);
-        }
-    }
-
-    let _ = remove_self;
-    stats
 }
 
 #[cfg(not(windows))]
@@ -1358,6 +1242,151 @@ mod tests {
         dir
     }
 
+    #[cfg(windows)]
+    fn make_junction(link: &Path, destination: &Path) {
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+
+        let status = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(destination)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x0800_0000)
+            .status()
+            .expect("invoke mklink /J");
+        assert!(status.success());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn skips_an_open_file_even_if_the_handle_shares_delete_access() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::{
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+
+        let root = make_temp_dir("locked");
+        let locked = root.join("in-use.bin");
+        let free = root.join("available.bin");
+        fs::write(&locked, b"in use").unwrap();
+        fs::write(&free, b"ready").unwrap();
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
+            .open(&locked)
+            .unwrap();
+
+        let preview = clean_target_path(&root, true, None);
+        assert_eq!(
+            (
+                preview.freed_bytes,
+                preview.deleted_files,
+                preview.skipped_files
+            ),
+            (5, 1, 1)
+        );
+        assert!(free.exists());
+
+        let result = clean_target_path(&root, false, None);
+        assert_eq!(
+            (
+                result.freed_bytes,
+                result.deleted_files,
+                result.skipped_files
+            ),
+            (5, 1, 1)
+        );
+        assert!(locked.exists());
+        assert!(!free.exists());
+
+        drop(lock);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn skips_a_target_below_a_junction_ancestor() {
+        let root = make_temp_dir("redirect");
+        let destination = make_temp_dir("redirect_destination");
+        let cache = destination.join("Cache");
+        fs::create_dir(&cache).unwrap();
+        let important = cache.join("keep.txt");
+        fs::write(&important, b"keep").unwrap();
+        let junction = root.join("RedirectedProfile");
+        make_junction(&junction, &destination);
+
+        let redirected_cache = junction.join("Cache");
+        assert!(!is_plain_path(&redirected_cache));
+        let result = clean_target_path(&redirected_cache, false, None);
+        assert_eq!((result.deleted_files, result.skipped_files), (0, 1));
+        assert!(important.exists());
+
+        fs::remove_dir(&junction).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+        fs::remove_dir_all(&destination).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn catalog_keeps_offline_content_and_application_data_out_of_default_caches() {
+        let root = make_temp_dir("catalog");
+        let local = root.join("Local");
+        let roaming = root.join("Roaming");
+        let chrome = local.join(r"Google\Chrome\User Data\Default");
+        let shader = chrome.join("GPUCache");
+        let offline_browser = chrome.join(r"Service Worker\CacheStorage");
+        let session = chrome.join("Local Storage");
+        let spotify_media = local.join(r"Spotify\Storage");
+        let editor_cache = roaming.join(r"Code\CachedData");
+        let editor_extensions = roaming.join(r"Code\CachedExtensionVSIXs");
+        for folder in [
+            &shader,
+            &offline_browser,
+            &session,
+            &spotify_media,
+            &editor_cache,
+            &editor_extensions,
+        ] {
+            fs::create_dir_all(folder).unwrap();
+        }
+
+        let browser = browser_paths(Some(&local));
+        assert_eq!(browser.rebuildable, vec![shader]);
+        assert_eq!(browser.review, vec![offline_browser]);
+
+        let desktop = desktop_paths(Some(&local), Some(&roaming));
+        assert_eq!(desktop.rebuildable, vec![editor_cache]);
+        assert_eq!(desktop.review, vec![editor_extensions, spotify_media]);
+        assert!(supported_cache_locations() > 200);
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn admin_and_mixed_data_categories_require_an_explicit_selection() {
+        let specs = discover_category_specs();
+        assert!(specs
+            .iter()
+            .filter(|spec| spec.requires_admin_hint)
+            .all(|spec| spec.is_advanced));
+        for id in [
+            "browser-offline-cache",
+            "app-offline-cache",
+            "store-temp-state",
+            "user-temp",
+            "recycle-bin",
+        ] {
+            assert!(specs.iter().any(|spec| spec.id == id && spec.is_advanced));
+        }
+        for id in ["win-temp", "crash-wer", "nvidia-installers"] {
+            assert!(specs
+                .iter()
+                .any(|spec| spec.id == id && spec.requires_admin_hint));
+        }
+    }
+
     #[test]
     fn protected_roots_are_blocked_from_deletion() {
         assert!(is_protected_root(Path::new(r"C:\")));
@@ -1367,7 +1396,9 @@ mod tests {
         assert!(is_protected_root(Path::new(r"C:\Program Files")));
         assert!(is_protected_root(Path::new(r"C:\Program Files (x86)")));
         assert!(!is_protected_root(Path::new(r"C:\Windows\Temp")));
-        assert!(!is_protected_root(Path::new(r"C:\Users\demo\AppData\Local\Temp")));
+        assert!(!is_protected_root(Path::new(
+            r"C:\Users\demo\AppData\Local\Temp"
+        )));
     }
 
     #[test]
@@ -1449,25 +1480,9 @@ mod tests {
 
         #[cfg(windows)]
         let junction = {
-            use std::os::windows::process::CommandExt;
-            use std::process::{Command, Stdio};
-
-            let j = root.join("link_to_external");
-            let status = Command::new("cmd")
-                .args([
-                    "/C",
-                    "mklink",
-                    "/J",
-                    &j.to_string_lossy(),
-                    &external.to_string_lossy(),
-                ])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .creation_flags(0x0800_0000)
-                .status()
-                .expect("invoke mklink /J");
-            assert!(status.success());
-            j
+            let link = root.join("link_to_external");
+            make_junction(&link, &external);
+            link
         };
 
         let cat = CleanCategory {
@@ -1489,7 +1504,7 @@ mod tests {
         assert_eq!(result.freed_bytes, 4000);
         assert_eq!(result.deleted_files, 2);
         assert_eq!(result.deleted_dirs, 1);
-        assert_eq!(result.skipped_files, 0);
+        assert_eq!(result.skipped_files, u64::from(cfg!(windows)));
 
         assert!(root.exists());
         assert!(!f1.exists());
@@ -1542,8 +1557,12 @@ mod tests {
         ];
         let out = dedup_nested_paths(input);
         assert_eq!(out.len(), 2);
-        assert!(out.iter().any(|p| p.to_string_lossy().eq_ignore_ascii_case(r"C:\Temp")));
-        assert!(out.iter().any(|p| p.to_string_lossy().eq_ignore_ascii_case(r"C:\Temp2\Keep")));
+        assert!(out
+            .iter()
+            .any(|p| p.to_string_lossy().eq_ignore_ascii_case(r"C:\Temp")));
+        assert!(out
+            .iter()
+            .any(|p| p.to_string_lossy().eq_ignore_ascii_case(r"C:\Temp2\Keep")));
     }
 
     #[test]
@@ -1574,7 +1593,11 @@ mod tests {
             CleanGroup::WindowsSystem
         );
         assert_eq!(
-            specs.iter().find(|s| s.id == "browser-cache").unwrap().group,
+            specs
+                .iter()
+                .find(|s| s.id == "browser-cache")
+                .unwrap()
+                .group,
             CleanGroup::BrowsersApps
         );
         assert_eq!(
@@ -1582,15 +1605,37 @@ mod tests {
             CleanGroup::BrowsersApps
         );
         assert_eq!(
-            specs.iter().find(|s| s.id == "gpu-shader-cache").unwrap().group,
+            specs
+                .iter()
+                .find(|s| s.id == "gpu-shader-cache")
+                .unwrap()
+                .group,
             CleanGroup::GpuDev
         );
         assert_eq!(
             specs.iter().find(|s| s.id == "dev-caches").unwrap().group,
             CleanGroup::GpuDev
         );
-        assert!(specs.iter().find(|s| s.id == "dev-caches").unwrap().is_advanced);
-        assert!(specs.iter().find(|s| s.id == "prefetch").unwrap().is_advanced);
-        assert!(specs.iter().find(|s| s.id == "recycle-bin").unwrap().is_recycle_bin);
+        assert!(
+            specs
+                .iter()
+                .find(|s| s.id == "dev-caches")
+                .unwrap()
+                .is_advanced
+        );
+        assert!(
+            specs
+                .iter()
+                .find(|s| s.id == "prefetch")
+                .unwrap()
+                .is_advanced
+        );
+        assert!(
+            specs
+                .iter()
+                .find(|s| s.id == "recycle-bin")
+                .unwrap()
+                .is_recycle_bin
+        );
     }
 }

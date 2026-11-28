@@ -19,6 +19,7 @@ const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 const HISTORY_LENGTH: usize = 30;
 const COMPACT_SIZE: [f32; 2] = [328.0, 220.0];
 const STATUS_ACCENT: Color32 = theme::AUDIO_ACCENT_LIGHT;
+const SECONDARY_RATE: Color32 = Color32::from_rgb(0xeb, 0xb0, 0x78);
 const METRICS: [(&str, Color32); 6] = [
     ("CPU", STATUS_ACCENT),
     ("GPU", Color32::from_rgb(0xb6, 0xa4, 0xff)),
@@ -145,7 +146,8 @@ pub struct StatusTab {
     tray: Option<StatusTray>,
     snapshot: Option<StatusSnapshot>,
     processes_ready: bool,
-    history: VecDeque<[Option<f32>; 6]>,
+    history: VecDeque<[Option<f32>; 8]>,
+    last_reading: Option<Instant>,
     process_query: String,
     sort_column: ProcessColumn,
     descending: bool,
@@ -154,6 +156,7 @@ pub struct StatusTab {
     clean_screen: Option<Instant>,
     keep_screen_on: bool,
     power_error: bool,
+    power_pending: bool,
 }
 
 impl StatusTab {
@@ -165,6 +168,7 @@ impl StatusTab {
             snapshot: None,
             processes_ready: false,
             history: VecDeque::with_capacity(HISTORY_LENGTH),
+            last_reading: None,
             process_query: String::new(),
             sort_column: ProcessColumn::Cpu,
             descending: true,
@@ -173,6 +177,7 @@ impl StatusTab {
             clean_screen: None,
             keep_screen_on: false,
             power_error: false,
+            power_pending: false,
         }
     }
 
@@ -209,9 +214,10 @@ impl StatusTab {
                     focus_main_window(ctx);
                 }
                 TrayAction::ToggleKeepScreenOn => self.toggle_keep_screen_on(),
-                TrayAction::KeepScreenOnFailed(previous) => {
-                    self.keep_screen_on = previous;
-                    self.power_error = true;
+                TrayAction::KeepScreenOnChanged { enabled, succeeded } => {
+                    self.keep_screen_on = enabled;
+                    self.power_pending = false;
+                    self.power_error = !succeeded;
                 }
                 TrayAction::CleanScreen => self.start_clean_screen(),
                 TrayAction::Quit => ctx.send_viewport_cmd(ViewportCommand::Close),
@@ -239,6 +245,7 @@ impl StatusTab {
             ) {
                 self.history.clear();
                 self.snapshot = None;
+                self.last_reading = None;
                 self.worker.take_sample();
             }
         }
@@ -247,8 +254,12 @@ impl StatusTab {
         if let Some(StatusReading {
             snapshot,
             mode: sampled_mode,
-        }) = self.worker.take_sample()
+        }) = self
+            .worker
+            .take_sample()
+            .filter(|reading| reading.mode == mode)
         {
+            self.last_reading = Some(Instant::now());
             self.processes_ready = sampled_mode == SamplingMode::Dashboard;
             if self.history.len() == HISTORY_LENGTH {
                 self.history.pop_front();
@@ -257,12 +268,14 @@ impl StatusTab {
                 snapshot.cpu_percent,
                 snapshot.gpu_percent,
                 memory_percent(&snapshot),
-                combined_rate(snapshot.disk_read_per_sec, snapshot.disk_write_per_sec),
-                combined_rate(snapshot.network_down_per_sec, snapshot.network_up_per_sec),
+                snapshot.disk_read_per_sec.map(|value| value as f32),
+                snapshot.network_down_per_sec.map(|value| value as f32),
                 snapshot
                     .battery
                     .as_ref()
                     .map(|battery| f32::from(battery.percent)),
+                snapshot.disk_write_per_sec.map(|value| value as f32),
+                snapshot.network_up_per_sec.map(|value| value as f32),
             ]);
             self.snapshot = Some(snapshot);
         }
@@ -271,25 +284,22 @@ impl StatusTab {
     pub fn show(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
             ui.heading("System status");
-            if self.tray.is_some() {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button("Clean Screen").clicked() {
-                        self.start_clean_screen();
-                    }
-                    if ui
-                        .selectable_label(self.keep_screen_on, "Keep Screen On")
-                        .clicked()
-                    {
-                        self.toggle_keep_screen_on();
-                    }
-                    if self.power_error {
-                        ui.label(
-                            RichText::new("Display power request failed").color(theme::STATUS_ERR),
-                        );
-                    }
-                });
-            }
+            self.show_freshness(ui);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("Clean Screen").clicked() {
+                    self.start_clean_screen();
+                }
+                if self.tray.is_some() && self.power_button(ui) {
+                    self.toggle_keep_screen_on();
+                }
+            });
         });
+        if self.power_error {
+            ui.label(
+                RichText::new("Windows could not change the display power request")
+                    .color(theme::STATUS_ERR),
+            );
+        }
         ui.add_space(5.0);
         for offset in [0, 3] {
             let width = (ui.available_width() - 2.0 * ui.spacing().item_spacing.x) / 3.0;
@@ -320,12 +330,26 @@ impl StatusTab {
                     ui.set_width(width - 2.0 * (margin + 1.0));
                     ui.spacing_mut().item_spacing.y = 3.0;
                     ui.label(RichText::new(label).size(12.0).strong().color(color));
-                    ui.label(
-                        RichText::new(value)
-                            .size(24.0)
-                            .strong()
-                            .color(theme::TEXT_PRIMARY),
-                    );
+                    match self
+                        .snapshot
+                        .as_ref()
+                        .and_then(|sample| rate_pair(sample, index))
+                    {
+                        Some((primary, secondary)) => {
+                            ui.columns(2, |cols| {
+                                rate_value(&mut cols[0], primary, color);
+                                rate_value(&mut cols[1], secondary, SECONDARY_RATE);
+                            });
+                        }
+                        None => {
+                            ui.label(
+                                RichText::new(value)
+                                    .size(23.0)
+                                    .strong()
+                                    .color(theme::TEXT_PRIMARY),
+                            );
+                        }
+                    }
                     self.draw_history(ui, index, color);
                     ui.add(
                         egui::Label::new(
@@ -339,39 +363,79 @@ impl StatusTab {
             });
     }
 
+    fn show_freshness(&self, ui: &mut Ui) {
+        let (label, color) = match self.last_reading {
+            Some(time) if time.elapsed() < Duration::from_secs(4) => {
+                ui.ctx()
+                    .request_repaint_after(Duration::from_secs(4).saturating_sub(time.elapsed()));
+                ("Live", theme::STATUS_OK)
+            }
+            Some(_) => ("Updates delayed", theme::ACCENT_LIGHT),
+            None => ("Sampling…", theme::TEXT_SECONDARY),
+        };
+        let (dot, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
+        ui.painter().circle_filled(dot.center(), 3.0, color);
+        ui.label(RichText::new(label).small().color(color));
+    }
+
     fn draw_history(&self, ui: &mut Ui, index: usize, color: Color32) {
         let (rect, response) =
-            ui.allocate_exact_size(Vec2::new(ui.available_width(), 22.0), Sense::hover());
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), 25.0), Sense::hover());
         let painter = ui.painter_at(rect);
-        let baseline = rect.bottom() - 1.0;
-        let step = rect.width() / HISTORY_LENGTH as f32;
-        let sample_max = self
-            .history
-            .iter()
-            .filter_map(|sample| sample[index])
-            .fold(1.0, f32::max);
-        let ceiling = if matches!(index, 3 | 4) {
-            sample_max
+        let secondary = match index {
+            3 => Some(6),
+            4 => Some(7),
+            _ => None,
+        };
+        let ceiling = if let Some(second) = secondary {
+            self.history
+                .iter()
+                .flat_map(|sample| [sample[index], sample[second]])
+                .flatten()
+                .fold(1.0, f32::max)
         } else {
             100.0
         };
-        painter.hline(rect.x_range(), baseline, Stroke::new(1.0, theme::TRACK_BG));
-
-        for (slot, sample) in (HISTORY_LENGTH - self.history.len()..).zip(&self.history) {
-            if let Some(value) = sample[index] {
-                let height = ((value / ceiling).clamp(0.0, 1.0) * (rect.height() - 2.0)).max(1.0);
-                let x = rect.left() + (slot as f32 + 0.5) * step;
-                painter.vline(
-                    x,
-                    baseline - height..=baseline,
-                    Stroke::new(step.min(5.0), color),
-                );
+        let baseline = rect.bottom() - 2.0;
+        let height = rect.height() - 4.0;
+        let step = rect.width() / HISTORY_LENGTH as f32;
+        for fraction in [0.0, 0.5, 1.0] {
+            painter.hline(
+                rect.x_range(),
+                baseline - height * fraction,
+                Stroke::new(1.0, theme::TRACK_BG),
+            );
+        }
+        for (series, tint) in
+            std::iter::once((index, color)).chain(secondary.map(|second| (second, SECONDARY_RATE)))
+        {
+            let mut previous = None;
+            for (slot, sample) in (HISTORY_LENGTH - self.history.len()..).zip(&self.history) {
+                let position = sample[series].map(|value| {
+                    Pos2::new(
+                        rect.left() + (slot as f32 + 0.5) * step,
+                        baseline - (value / ceiling).clamp(0.0, 1.0) * height,
+                    )
+                });
+                if let (Some(left), Some(right)) = (previous, position) {
+                    painter.line_segment([left, right], Stroke::new(1.5, tint));
+                }
+                previous = position;
+            }
+            if let Some(point) = previous {
+                painter.circle_filled(point, 1.9, tint);
             }
         }
         response.on_hover_text(match index {
-            3 => "Disk read and write combined · Last 30 samples",
-            4 => "Network download and upload combined · Last 30 samples",
-            _ => "Last 30 samples",
+            3 => format!(
+                "Last 30 samples · Read and write · Scale 0–{}",
+                rate(Some(ceiling as u64))
+            ),
+            4 => format!(
+                "Last 30 samples · Download and upload · Scale 0–{}",
+                rate(Some(ceiling as u64))
+            ),
+            _ => "Last 30 samples · Scale 0–100%".into(),
         });
     }
 
@@ -386,8 +450,8 @@ impl StatusTab {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.process_query)
-                        .hint_text("Search name or PID")
-                        .desired_width(176.0),
+                        .hint_text("Search name, PID, or path")
+                        .desired_width(190.0),
                 );
             });
         });
@@ -439,6 +503,10 @@ impl StatusTab {
                 query.is_empty()
                     || process.name.to_lowercase().contains(&query)
                     || process.pid.to_string().contains(&query)
+                    || process
+                        .executable
+                        .as_ref()
+                        .is_some_and(|path| path.to_string_lossy().to_lowercase().contains(&query))
             })
             .collect();
         if processes.is_empty() {
@@ -522,6 +590,9 @@ impl StatusTab {
                         ui.label(parent_label(process, processes));
                         ui.label(RichText::new("Executable").strong());
                         if let Some(path) = &process.executable {
+                            if ui.small_button("Copy path").clicked() {
+                                ui.ctx().copy_text(path.display().to_string());
+                            }
                             ui.add(
                                 egui::Label::new(path.display().to_string())
                                     .wrap()
@@ -540,11 +611,28 @@ impl StatusTab {
         }
     }
 
+    fn power_button(&self, ui: &mut Ui) -> bool {
+        let label = if self.power_pending {
+            "Applying…"
+        } else if self.keep_screen_on {
+            "Keep Screen On: On"
+        } else {
+            "Keep Screen On"
+        };
+        ui.add_enabled(
+            !self.power_pending,
+            egui::Button::new(label).selected(self.keep_screen_on),
+        )
+        .clicked()
+    }
+
     fn toggle_keep_screen_on(&mut self) {
+        if self.power_pending {
+            return;
+        }
         if let Some(tray) = &self.tray {
-            self.power_error = false;
-            self.keep_screen_on = !self.keep_screen_on;
-            tray.set_keep_screen_on(self.keep_screen_on);
+            self.power_pending = tray.set_keep_screen_on(!self.keep_screen_on);
+            self.power_error = !self.power_pending;
         }
     }
 
@@ -593,9 +681,7 @@ impl StatusTab {
                         });
                     ui.separator();
                     ui.horizontal(|ui| {
-                        toggle = ui
-                            .selectable_label(self.keep_screen_on, "Keep Screen On")
-                            .clicked();
+                        toggle = self.power_button(ui);
                         expand = ui.button("Open Status").clicked();
                     });
                     if self.power_error {
@@ -661,7 +747,7 @@ impl StatusTab {
                         if start.elapsed() < hint_duration {
                             ui.centered_and_justified(|ui| {
                                 ui.label(
-                                    RichText::new("Press Esc to exit Clean Screen")
+                                    RichText::new("Press Esc or Alt+F4 to exit Clean Screen")
                                         .color(Color32::GRAY),
                                 );
                             });
@@ -695,7 +781,13 @@ fn process_row(ui: &mut Ui, process: &ProcessStats, widths: [f32; 4], selected: 
             WidgetType::SelectableLabel,
             true,
             selected,
-            format!("{}, PID {}", process.name, process.pid),
+            format!(
+                "{}, PID {}, CPU {}, memory {}",
+                process.name,
+                process.pid,
+                percent(process.cpu_percent),
+                format_bytes(process.memory_bytes)
+            ),
         )
     });
 
@@ -792,8 +884,33 @@ fn memory_percent(sample: &StatusSnapshot) -> Option<f32> {
     Some(100.0 * sample.memory_used? as f32 / total as f32)
 }
 
-fn combined_rate(first: Option<u64>, second: Option<u64>) -> Option<f32> {
-    Some(first?.saturating_add(second?) as f32)
+type RateValue = (&'static str, Option<u64>);
+
+fn rate_pair(sample: &StatusSnapshot, index: usize) -> Option<(RateValue, RateValue)> {
+    match index {
+        3 => Some((
+            ("Read", sample.disk_read_per_sec),
+            ("Write", sample.disk_write_per_sec),
+        )),
+        4 => Some((
+            ("Download", sample.network_down_per_sec),
+            ("Upload", sample.network_up_per_sec),
+        )),
+        _ => None,
+    }
+}
+
+fn rate_value(ui: &mut Ui, (label, bytes): RateValue, color: Color32) {
+    ui.label(RichText::new(label).small().color(color));
+    ui.add(
+        egui::Label::new(
+            RichText::new(rate(bytes))
+                .size(16.0)
+                .strong()
+                .color(theme::TEXT_PRIMARY),
+        )
+        .truncate(),
+    );
 }
 
 fn percent(value: Option<f32>) -> String {
@@ -835,13 +952,24 @@ fn metric_text(sample: Option<&StatusSnapshot>, index: usize) -> (String, String
         ),
         3 => (
             rate(sample.disk_read_per_sec),
-            format!("Read  ·  Write {}", rate(sample.disk_write_per_sec)),
+            "Physical disk activity".into(),
         ),
         4 => (
             rate(sample.network_down_per_sec),
-            format!("Download  ·  Upload {}", rate(sample.network_up_per_sec)),
+            "Traffic on active network interfaces".into(),
         ),
         _ => match &sample.battery {
+            Some(battery) if battery.remaining_seconds.is_some() => {
+                let minutes = battery.remaining_seconds.unwrap_or_default() / 60;
+                (
+                    format!("{}%", battery.percent),
+                    format!(
+                        "On battery · About {} h {} min remaining",
+                        minutes / 60,
+                        minutes % 60
+                    ),
+                )
+            }
             Some(battery) => (
                 format!("{}%", battery.percent),
                 match battery.plugged_in {

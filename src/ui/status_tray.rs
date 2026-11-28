@@ -4,7 +4,7 @@ pub enum TrayAction {
     OpenCompact(Option<[i32; 2]>),
     OpenStatus,
     ToggleKeepScreenOn,
-    KeepScreenOnFailed(bool),
+    KeepScreenOnChanged { enabled: bool, succeeded: bool },
     CleanScreen,
     Quit,
 }
@@ -29,7 +29,9 @@ impl StatusTray {
         std::iter::empty()
     }
 
-    pub fn set_keep_screen_on(&self, _: bool) {}
+    pub fn set_keep_screen_on(&self, _: bool) -> bool {
+        false
+    }
 }
 
 #[cfg(windows)]
@@ -87,17 +89,20 @@ mod native {
     struct CommandTarget(Mutex<isize>);
 
     impl CommandTarget {
-        fn post(&self, message: u32, value: usize) {
+        fn post(&self, message: u32, value: usize) -> bool {
             let target = self.0.lock().unwrap();
             if *target != 0 {
                 unsafe {
-                    let _ = PostMessageW(
+                    PostMessageW(
                         HWND(*target as *mut c_void),
                         message,
                         WPARAM(value),
                         LPARAM(0),
-                    );
+                    )
+                    .is_ok()
                 }
+            } else {
+                false
             }
         }
 
@@ -154,8 +159,8 @@ mod native {
             self.events.try_iter()
         }
 
-        pub fn set_keep_screen_on(&self, enabled: bool) {
-            self.commands.post(WM_TRAY_KEEP_AWAKE, usize::from(enabled));
+        pub fn set_keep_screen_on(&self, enabled: bool) -> bool {
+            self.commands.post(WM_TRAY_KEEP_AWAKE, usize::from(enabled))
         }
     }
 
@@ -259,11 +264,14 @@ mod native {
             if enabled {
                 flags |= ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED;
             }
-            if unsafe { SetThreadExecutionState(flags) }.0 == 0 {
-                self.emit(TrayAction::KeepScreenOnFailed(self.keep_screen_on.get()));
-            } else {
+            let succeeded = unsafe { SetThreadExecutionState(flags) }.0 != 0;
+            if succeeded {
                 self.keep_screen_on.set(enabled);
             }
+            self.emit(TrayAction::KeepScreenOnChanged {
+                enabled: self.keep_screen_on.get(),
+                succeeded,
+            });
         }
 
         fn handle_callback(&self, hwnd: HWND, wparam: WPARAM, lparam: LPARAM) {

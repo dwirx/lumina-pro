@@ -13,8 +13,8 @@ use egui::{
 use crate::backend::{AudioManager, BrightnessManager};
 use crate::types::{AudioError, AudioInfo, ControlMethod, MonitorInfo};
 use crate::ui::cleaner_tab::{CleanerFeedback, CleanerSubView, CleanerTab};
-use crate::ui::status_tab::StatusTab;
 use crate::ui::theme::{self, SliderTone};
+use crate::ui::{apps_tab::AppsTab, optimize_tab::OptimizeTab, status_tab::StatusTab};
 
 // ---------------------------------------------------------------------------
 // Constants & Presets
@@ -24,7 +24,52 @@ use crate::ui::theme::{self, SliderTone};
 enum ActiveTab {
     Controls,
     DiskCleaner,
+    Apps,
+    Optimize,
+    Analyze,
     Status,
+}
+
+impl ActiveTab {
+    const NAVIGATION: [(Self, &str, f32); 6] = [
+        (Self::Controls, "Controls", 85.0),
+        (Self::DiskCleaner, "Clean", 67.0),
+        (Self::Apps, "Apps", 63.0),
+        (Self::Optimize, "Optimize", 88.0),
+        (Self::Analyze, "Analyze", 79.0),
+        (Self::Status, "Status", 71.0),
+    ];
+
+    fn palette(self) -> (Color32, Color32, Color32) {
+        match self {
+            Self::Controls | Self::Optimize => (
+                theme::ACCENT_SOFT_BG,
+                theme::ACCENT_BORDER,
+                theme::ACCENT_LIGHT,
+            ),
+            Self::DiskCleaner | Self::Analyze => (
+                theme::CLEANER_SOFT_BG,
+                theme::CLEANER_BORDER,
+                theme::CLEANER_ACCENT_LIGHT,
+            ),
+            Self::Apps | Self::Status => (
+                theme::AUDIO_SOFT_BG,
+                theme::AUDIO_BORDER,
+                theme::AUDIO_ACCENT_LIGHT,
+            ),
+        }
+    }
+
+    fn draw_icon(self, painter: &egui::Painter, center: Pos2, color: Color32) {
+        match self {
+            Self::Controls => theme::draw_sliders_icon(painter, center, 14.0, color),
+            Self::DiskCleaner => theme::draw_drive_icon(painter, center, 14.0, color),
+            Self::Apps => theme::draw_folder_icon(painter, center, 14.0, color),
+            Self::Optimize => theme::draw_refresh_icon(painter, center, 5.5, color, 0.0),
+            Self::Analyze => theme::draw_file_icon(painter, center, 13.0, color),
+            Self::Status => draw_status_icon(painter, center, color),
+        }
+    }
 }
 
 struct Preset {
@@ -208,105 +253,103 @@ impl ControlWorker {
 
         let handle = thread::Builder::new()
             .name("control-worker".to_owned())
-            .spawn(move || {
-                loop {
-                    let batch = {
-                        let (lock, cvar) = &*worker_pending;
-                        let mut guard = match lock.lock() {
+            .spawn(move || loop {
+                let batch = {
+                    let (lock, cvar) = &*worker_pending;
+                    let mut guard = match lock.lock() {
+                        Ok(g) => g,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+
+                    while !guard.has_work() {
+                        guard = match cvar.wait(guard) {
                             Ok(g) => g,
                             Err(poisoned) => poisoned.into_inner(),
                         };
+                    }
 
-                        while !guard.has_work() {
-                            guard = match cvar.wait(guard) {
-                                Ok(g) => g,
-                                Err(poisoned) => poisoned.into_inner(),
-                            };
-                        }
+                    if guard.shutdown {
+                        break;
+                    }
 
-                        if guard.shutdown {
-                            break;
-                        }
+                    guard.take_batch()
+                };
 
-                        guard.take_batch()
+                if batch.refresh_all {
+                    let monitors = brightness.refresh().map_err(|e| e.to_string());
+                    let audio_res = audio.refresh();
+                    let _ = events_tx.send(WorkerEvent::RefreshedAll {
+                        monitors,
+                        audio: audio_res,
+                        silent_sync_rev: None,
+                    });
+                    ctx.request_repaint();
+                    continue;
+                }
+
+                let mut handled_user_action = false;
+
+                if batch.reset_gamma {
+                    handled_user_action = true;
+                    let res = brightness
+                        .reset_software_gamma()
+                        .map(|()| brightness.monitors().to_vec())
+                        .map_err(|e| e.to_string());
+                    let _ = events_tx.send(WorkerEvent::GammaReset(res));
+                    ctx.request_repaint();
+                }
+
+                if let Some((percent, revision)) = batch.set_all {
+                    handled_user_action = true;
+                    let results = brightness
+                        .set_all_brightness(percent)
+                        .into_iter()
+                        .map(|(id, r)| (id, r.map_err(|e| e.to_string())))
+                        .collect();
+                    let _ = events_tx.send(WorkerEvent::AllSet { revision, results });
+                    ctx.request_repaint();
+                }
+
+                for (monitor_id, percent, revision) in batch.per_monitor {
+                    handled_user_action = true;
+                    let result = brightness
+                        .set_brightness(&monitor_id, percent)
+                        .map_err(|e| e.to_string());
+                    let _ = events_tx.send(WorkerEvent::MonitorSet {
+                        monitor_id,
+                        revision,
+                        result,
+                    });
+                    ctx.request_repaint();
+                }
+
+                if let Some((percent, auto_unmute, revision)) = batch.set_volume {
+                    handled_user_action = true;
+                    let result = match audio.set_volume(percent) {
+                        Ok(info) if auto_unmute && info.muted => audio.set_muted(false),
+                        other => other,
                     };
+                    let _ = events_tx.send(WorkerEvent::AudioUpdated { revision, result });
+                    ctx.request_repaint();
+                }
 
-                    if batch.refresh_all {
+                if let Some((muted, revision)) = batch.set_muted {
+                    handled_user_action = true;
+                    let result = audio.set_muted(muted);
+                    let _ = events_tx.send(WorkerEvent::AudioUpdated { revision, result });
+                    ctx.request_repaint();
+                }
+
+                if !handled_user_action {
+                    if let Some(sync_rev) = batch.silent_sync {
                         let monitors = brightness.refresh().map_err(|e| e.to_string());
                         let audio_res = audio.refresh();
                         let _ = events_tx.send(WorkerEvent::RefreshedAll {
                             monitors,
                             audio: audio_res,
-                            silent_sync_rev: None,
+                            silent_sync_rev: Some(sync_rev),
                         });
                         ctx.request_repaint();
-                        continue;
-                    }
-
-                    let mut handled_user_action = false;
-
-                    if batch.reset_gamma {
-                        handled_user_action = true;
-                        let res = brightness
-                            .reset_software_gamma()
-                            .map(|()| brightness.monitors().to_vec())
-                            .map_err(|e| e.to_string());
-                        let _ = events_tx.send(WorkerEvent::GammaReset(res));
-                        ctx.request_repaint();
-                    }
-
-                    if let Some((percent, revision)) = batch.set_all {
-                        handled_user_action = true;
-                        let results = brightness
-                            .set_all_brightness(percent)
-                            .into_iter()
-                            .map(|(id, r)| (id, r.map_err(|e| e.to_string())))
-                            .collect();
-                        let _ = events_tx.send(WorkerEvent::AllSet { revision, results });
-                        ctx.request_repaint();
-                    }
-
-                    for (monitor_id, percent, revision) in batch.per_monitor {
-                        handled_user_action = true;
-                        let result = brightness
-                            .set_brightness(&monitor_id, percent)
-                            .map_err(|e| e.to_string());
-                        let _ = events_tx.send(WorkerEvent::MonitorSet {
-                            monitor_id,
-                            revision,
-                            result,
-                        });
-                        ctx.request_repaint();
-                    }
-
-                    if let Some((percent, auto_unmute, revision)) = batch.set_volume {
-                        handled_user_action = true;
-                        let result = match audio.set_volume(percent) {
-                            Ok(info) if auto_unmute && info.muted => audio.set_muted(false),
-                            other => other,
-                        };
-                        let _ = events_tx.send(WorkerEvent::AudioUpdated { revision, result });
-                        ctx.request_repaint();
-                    }
-
-                    if let Some((muted, revision)) = batch.set_muted {
-                        handled_user_action = true;
-                        let result = audio.set_muted(muted);
-                        let _ = events_tx.send(WorkerEvent::AudioUpdated { revision, result });
-                        ctx.request_repaint();
-                    }
-
-                    if !handled_user_action {
-                        if let Some(sync_rev) = batch.silent_sync {
-                            let monitors = brightness.refresh().map_err(|e| e.to_string());
-                            let audio_res = audio.refresh();
-                            let _ = events_tx.send(WorkerEvent::RefreshedAll {
-                                monitors,
-                                audio: audio_res,
-                                silent_sync_rev: Some(sync_rev),
-                            });
-                            ctx.request_repaint();
-                        }
                     }
                 }
             })
@@ -392,6 +435,8 @@ pub struct BrightnessApp {
     active_tab: ActiveTab,
     worker: ControlWorker,
     cleaner_tab: CleanerTab,
+    apps_tab: AppsTab,
+    optimize_tab: OptimizeTab,
     status_tab: StatusTab,
     monitors: Vec<MonitorInfo>,
     audio: Option<AudioInfo>,
@@ -439,6 +484,8 @@ impl BrightnessApp {
             active_tab,
             worker,
             cleaner_tab,
+            apps_tab: AppsTab::default(),
+            optimize_tab: OptimizeTab::default(),
             status_tab: StatusTab::new(ctx),
             monitors,
             audio,
@@ -778,6 +825,15 @@ impl BrightnessApp {
         self.worker.set_muted(next_muted, rev);
     }
 
+    fn activate_tab(&mut self, tab: ActiveTab) {
+        match tab {
+            ActiveTab::DiskCleaner => self.cleaner_tab.set_view(CleanerSubView::JunkCleaner),
+            ActiveTab::Analyze => self.cleaner_tab.set_view(CleanerSubView::DiskExplorer),
+            _ => {}
+        }
+        self.active_tab = tab;
+    }
+
     fn trigger_refresh(&mut self, ctx: &Context) {
         match self.active_tab {
             ActiveTab::Controls => {
@@ -789,10 +845,12 @@ impl BrightnessApp {
                 self.show_toast("Scanning displays & audio...", ToastKind::Info);
                 self.worker.request_refresh_all();
             }
-            ActiveTab::DiskCleaner => {
+            ActiveTab::DiskCleaner | ActiveTab::Analyze => {
                 self.cleaner_tab.refresh_active(ctx);
                 self.show_toast("Refreshing drives & disk data...", ToastKind::Info);
             }
+            ActiveTab::Apps => self.apps_tab.refresh(ctx),
+            ActiveTab::Optimize => self.optimize_tab.refresh(ctx),
             ActiveTab::Status => {}
         }
     }
@@ -816,6 +874,7 @@ impl BrightnessApp {
         let mut do_up_folder = false;
 
         let active_tab = self.active_tab;
+        let typing = ctx.wants_keyboard_input();
 
         ctx.input(|i| {
             // On Windows/Linux egui sets `command == ctrl`.
@@ -826,11 +885,17 @@ impl BrightnessApp {
                     switch_tab = Some(ActiveTab::DiskCleaner);
                 } else if i.key_pressed(Key::Num3) {
                     switch_tab = Some(ActiveTab::Status);
+                } else if i.key_pressed(Key::Num4) {
+                    switch_tab = Some(ActiveTab::Apps);
+                } else if i.key_pressed(Key::Num5) {
+                    switch_tab = Some(ActiveTab::Optimize);
+                } else if i.key_pressed(Key::Num6) {
+                    switch_tab = Some(ActiveTab::Analyze);
                 }
                 return;
             }
 
-            if i.modifiers.ctrl || i.modifiers.alt || i.modifiers.command {
+            if typing || i.modifiers.ctrl || i.modifiers.alt || i.modifiers.command {
                 return;
             }
 
@@ -876,17 +941,17 @@ impl BrightnessApp {
                         preset = Some(PRESETS[3].percent);
                     }
                 }
-                ActiveTab::DiskCleaner => {
+                ActiveTab::DiskCleaner | ActiveTab::Analyze => {
                     if i.key_pressed(Key::Backspace) {
                         do_up_folder = true;
                     }
                 }
-                ActiveTab::Status => {}
+                ActiveTab::Apps | ActiveTab::Optimize | ActiveTab::Status => {}
             }
         });
 
         if let Some(tab) = switch_tab {
-            self.active_tab = tab;
+            self.activate_tab(tab);
         } else if do_refresh {
             self.trigger_refresh(ctx);
         } else if do_up_folder {
@@ -913,238 +978,92 @@ impl BrightnessApp {
     // -----------------------------------------------------------------------
 
     fn render_header(&mut self, ctx: &Context) {
-        let active_busy = match self.active_tab {
-            ActiveTab::Controls => self.is_refreshing,
-            ActiveTab::DiskCleaner => self.cleaner_tab.is_busy(),
-            ActiveTab::Status => false,
+        let refresh_busy = match self.active_tab {
+            ActiveTab::Controls => Some(self.is_refreshing),
+            ActiveTab::DiskCleaner | ActiveTab::Analyze => Some(self.cleaner_tab.is_busy()),
+            ActiveTab::Apps | ActiveTab::Optimize | ActiveTab::Status => None,
         };
-
         TopBottomPanel::top("header_panel")
-            .frame(Frame::none().fill(theme::BG_DARK).inner_margin(Margin {
-                left: 16.0,
-                right: 16.0,
-                top: 12.0,
-                bottom: 8.0,
-            }))
+            .frame(
+                Frame::none()
+                    .fill(theme::BG_DARK)
+                    .inner_margin(Margin::symmetric(16.0, 10.0)),
+            )
             .show_separator_line(false)
             .show(ctx, |ui| {
-                // Brand + Refresh Row
                 ui.horizontal(|ui| {
-                    let icon_size = Vec2::new(34.0, 34.0);
-                    let (icon_rect, _) = ui.allocate_exact_size(icon_size, Sense::hover());
-                    let (badge_bg, badge_border) = match self.active_tab {
-                        ActiveTab::Controls => (theme::ACCENT_SOFT_BG, theme::ACCENT_BORDER),
-                        ActiveTab::DiskCleaner => (theme::CLEANER_SOFT_BG, theme::CLEANER_BORDER),
-                        ActiveTab::Status => (theme::AUDIO_SOFT_BG, theme::AUDIO_BORDER),
-                    };
+                    let (brand, _) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::hover());
                     ui.painter()
-                        .rect_filled(icon_rect, Rounding::same(10.0), badge_bg);
-                    ui.painter().rect_stroke(
-                        icon_rect,
-                        Rounding::same(10.0),
-                        Stroke::new(1.0_f32, badge_border),
+                        .rect_filled(brand, Rounding::same(9.0), theme::ACCENT_SOFT_BG);
+                    theme::draw_sun_icon(
+                        ui.painter(),
+                        brand.center(),
+                        11.0,
+                        f32::from(self.master_brightness) / 100.0,
                     );
-                    match self.active_tab {
-                        ActiveTab::Controls => {
-                            let avg_norm = self.master_brightness as f32 / 100.0;
-                            theme::draw_sun_icon(ui.painter(), icon_rect.center(), 11.5, avg_norm);
-                        }
-                        ActiveTab::DiskCleaner => {
-                            theme::draw_drive_icon(
-                                ui.painter(),
-                                icon_rect.center(),
-                                20.0,
-                                theme::CLEANER_ACCENT_LIGHT,
-                            );
-                        }
-                        ActiveTab::Status => {
-                            draw_status_icon(
-                                ui.painter(),
-                                icon_rect.center(),
-                                theme::AUDIO_ACCENT_LIGHT,
-                            );
-                        }
-                    }
-
+                    ui.label(
+                        RichText::new("Lumina Pro")
+                            .size(15.0)
+                            .strong()
+                            .color(theme::TEXT_PRIMARY),
+                    );
                     ui.add_space(4.0);
-
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 1.0;
-                        ui.label(
-                            RichText::new("Lumina Pro")
-                                .size(16.0)
-                                .strong()
-                                .color(theme::TEXT_PRIMARY),
-                        );
-                    });
-
-                    // Inline centered segmented tab switcher in the spacious Pro header
-                    ui.add_space(16.0);
                     Frame::none()
                         .fill(theme::SURFACE_ALT)
-                        .stroke(Stroke::new(1.0_f32, theme::BORDER))
-                        .rounding(Rounding::same(10.0))
+                        .stroke(Stroke::new(1.0, theme::BORDER))
+                        .rounding(Rounding::same(9.0))
                         .inner_margin(Margin::same(3.0))
                         .show(ui, |ui| {
-                            let tab_h = 28.0;
                             ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 4.0;
-                                self.render_main_tab_button(
-                                    ui,
-                                    ActiveTab::Controls,
-                                    "Controls",
-                                    Vec2::new(100.0, tab_h),
-                                    theme::ACCENT_SOFT_BG,
-                                    theme::ACCENT_BORDER,
-                                    theme::ACCENT_LIGHT,
-                                );
-                                self.render_main_tab_button(
-                                    ui,
-                                    ActiveTab::DiskCleaner,
-                                    "Disk & Cleaner",
-                                    Vec2::new(130.0, tab_h),
-                                    theme::CLEANER_SOFT_BG,
-                                    theme::CLEANER_BORDER,
-                                    theme::CLEANER_ACCENT_LIGHT,
-                                );
-                                self.render_main_tab_button(
-                                    ui,
-                                    ActiveTab::Status,
-                                    "Status",
-                                    Vec2::new(86.0, tab_h),
-                                    theme::AUDIO_SOFT_BG,
-                                    theme::AUDIO_BORDER,
-                                    theme::AUDIO_ACCENT_LIGHT,
-                                );
+                                ui.spacing_mut().item_spacing.x = 2.0;
+                                for (tab, label, width) in ActiveTab::NAVIGATION {
+                                    self.render_tab_button(ui, tab, label, width);
+                                }
                             });
                         });
-
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if self.active_tab == ActiveTab::Status {
-                            return;
-                        }
-                        let btn_size = Vec2::new(88.0, 29.0);
-                        let (btn_rect, response) = ui.allocate_exact_size(btn_size, Sense::click());
-                        let response = response
-                            .on_hover_cursor(CursorIcon::PointingHand)
-                            .on_hover_text(match self.active_tab {
-                                ActiveTab::Controls => "Rescan displays & audio output (R)",
-                                ActiveTab::DiskCleaner => "Refresh drives & active disk view (R)",
-                                ActiveTab::Status => unreachable!(),
-                            });
-
-                        let (active_bg, active_bdr, active_fg) = match self.active_tab {
-                            ActiveTab::Controls => (
-                                theme::ACCENT_SOFT_BG,
-                                theme::ACCENT_BORDER,
-                                theme::ACCENT_LIGHT,
-                            ),
-                            ActiveTab::DiskCleaner => (
-                                theme::CLEANER_SOFT_BG,
-                                theme::CLEANER_BORDER,
-                                theme::CLEANER_ACCENT_LIGHT,
-                            ),
-                            ActiveTab::Status => unreachable!(),
-                        };
-
-                        let (bg, border, fg) = if active_busy {
-                            (active_bg, active_bdr, active_fg)
-                        } else if response.is_pointer_button_down_on() {
-                            (active_bg, active_fg, active_fg)
-                        } else if response.hovered() {
-                            (theme::CONTROL_BG_HOVER, active_bdr, theme::TEXT_PRIMARY)
-                        } else {
-                            (theme::CARD_BG, theme::BORDER, theme::TEXT_SECONDARY)
-                        };
-
-                        let painter = ui.painter();
-                        painter.rect_filled(btn_rect, Rounding::same(8.0), bg);
-                        painter.rect_stroke(
-                            btn_rect,
-                            Rounding::same(8.0),
-                            Stroke::new(1.0_f32, border),
-                        );
-
-                        let spin_angle = if active_busy {
-                            ctx.input(|i| (i.time * 6.0) as f32)
-                        } else {
-                            0.0
-                        };
-                        let icon_center = Pos2::new(btn_rect.left() + 17.0, btn_rect.center().y);
-                        theme::draw_refresh_icon(painter, icon_center, 5.6, fg, spin_angle);
-
-                        painter.text(
-                            Pos2::new(btn_rect.left() + 30.0, btn_rect.center().y),
-                            Align2::LEFT_CENTER,
-                            if active_busy { "Scanning" } else { "Refresh" },
-                            FontId::proportional(12.0),
-                            fg,
-                        );
-
-                        if response.clicked() {
-                            self.trigger_refresh(ctx);
-                        }
-                    });
+                    if let Some(busy) = refresh_busy {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if busy {
+                                ui.spinner();
+                            } else if ui
+                                .button("Refresh")
+                                .on_hover_text("Refresh active view (R)")
+                                .clicked()
+                            {
+                                self.trigger_refresh(ctx);
+                            }
+                        });
+                    }
                 });
             });
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn render_main_tab_button(
-        &mut self,
-        ui: &mut Ui,
-        tab: ActiveTab,
-        label: &str,
-        size: Vec2,
-        active_bg: Color32,
-        active_border: Color32,
-        active_fg: Color32,
-    ) {
-        let is_active = self.active_tab == tab;
-        let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-        let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-
-        let (bg, border, fg) = if is_active {
-            (active_bg, active_border, active_fg)
-        } else if resp.hovered() {
-            (theme::CARD_BG_HOVER, theme::BORDER, theme::TEXT_PRIMARY)
-        } else {
-            (
-                Color32::TRANSPARENT,
-                Color32::TRANSPARENT,
-                theme::TEXT_SECONDARY,
-            )
-        };
-
+    fn render_tab_button(&mut self, ui: &mut Ui, tab: ActiveTab, label: &str, width: f32) {
+        let selected = self.active_tab == tab;
+        let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 28.0), Sense::click());
+        response.widget_info(|| {
+            egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, label)
+        });
         let painter = ui.painter();
-        painter.rect_filled(rect, Rounding::same(8.0), bg);
-        if border != Color32::TRANSPARENT {
-            painter.rect_stroke(rect, Rounding::same(8.0), Stroke::new(1.0_f32, border));
-        }
-
-        // Icon + label centered together inside tab pill
-        let font = FontId::proportional(12.5);
-        let galley = painter.layout_no_wrap(label.to_owned(), font, fg);
-        let icon_w = 16.0;
-        let gap = 7.0;
-        let total_w = icon_w + gap + galley.size().x;
-        let start_x = rect.center().x - total_w * 0.5;
-        let icon_center = Pos2::new(start_x + icon_w * 0.5, rect.center().y);
-
-        match tab {
-            ActiveTab::Controls => theme::draw_sliders_icon(painter, icon_center, 15.0, fg),
-            ActiveTab::DiskCleaner => theme::draw_drive_icon(painter, icon_center, 15.0, fg),
-            ActiveTab::Status => draw_status_icon(painter, icon_center, fg),
-        }
-
-        let text_pos = Pos2::new(
-            start_x + icon_w + gap,
-            rect.center().y - galley.size().y * 0.5,
-        );
-        painter.galley(text_pos, galley, fg);
-
-        if resp.clicked() {
-            self.active_tab = tab;
+        let foreground = if selected {
+            let (fill, border, text) = tab.palette();
+            painter.rect_filled(rect, Rounding::same(7.0), fill);
+            painter.rect_stroke(rect, Rounding::same(7.0), Stroke::new(1.0, border));
+            text
+        } else if response.hovered() || response.has_focus() {
+            painter.rect_filled(rect, Rounding::same(7.0), theme::CARD_BG_HOVER);
+            theme::TEXT_PRIMARY
+        } else {
+            theme::TEXT_SECONDARY
+        };
+        let galley =
+            painter.layout_no_wrap(label.to_owned(), FontId::proportional(12.5), foreground);
+        let start = rect.center().x - (20.0 + galley.size().x) / 2.0;
+        tab.draw_icon(painter, Pos2::new(start + 7.0, rect.center().y), foreground);
+        let text_top = rect.center().y - galley.size().y / 2.0;
+        painter.galley(Pos2::new(start + 20.0, text_top), galley, foreground);
+        if response.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+            self.activate_tab(tab);
         }
     }
 
@@ -1329,8 +1248,7 @@ impl BrightnessApp {
                                 (theme::CONTROL_BG, theme::BORDER, theme::TEXT_SECONDARY)
                             };
 
-                            ui.painter()
-                                .rect_filled(m_rect, Rounding::same(6.0), m_bg);
+                            ui.painter().rect_filled(m_rect, Rounding::same(6.0), m_bg);
                             ui.painter().rect_stroke(
                                 m_rect,
                                 Rounding::same(6.0),
@@ -1515,11 +1433,7 @@ impl BrightnessApp {
                                     self.master_brightness
                                 )
                             };
-                            ui.label(
-                                RichText::new(sub)
-                                    .size(11.0)
-                                    .color(theme::TEXT_SECONDARY),
-                            );
+                            ui.label(RichText::new(sub).size(11.0).color(theme::TEXT_SECONDARY));
                         },
                     );
 
@@ -1771,8 +1685,7 @@ impl BrightnessApp {
     }
 
     fn render_footer(&mut self, ctx: &Context) {
-        let show_reset_gamma =
-            self.active_tab == ActiveTab::Controls && self.has_software_gamma();
+        let show_reset_gamma = self.active_tab == ActiveTab::Controls && self.has_software_gamma();
 
         TopBottomPanel::bottom("footer_panel")
             .frame(
@@ -1818,9 +1731,15 @@ impl BrightnessApp {
                                         "Shortcuts:\n- Arrows: Brightness +/-5%\n- Shift+Up/Down or PageUp/PageDown: Volume +/-5%\n- M: Mute/Unmute\n- 1-4: Brightness Presets\n- Ctrl+1 / Ctrl+2 / Ctrl+3: Switch Tabs\n- R: Refresh",
                                     ),
                                     ActiveTab::DiskCleaner => (
-                                        "Click drive to analyze | Click folders to drill down | Backspace Up | R Refresh",
-                                        "Disk & Cleaner Shortcuts:\n- Click a drive card: Scan & explore disk usage\n- Click any folder row: Instant drill-down\n- Backspace: Parent folder\n- Ctrl+1 / Ctrl+2 / Ctrl+3: Switch Tabs\n- R: Refresh active view",
+                                        "Review selected caches before running cleanup",
+                                        "Ctrl+2 opens Clean. R refreshes cache discovery.",
                                     ),
+                                    ActiveTab::Analyze => (
+                                        "Select items with checkboxes · Backspace opens the parent folder",
+                                        "Ctrl+6 opens Analyze. R rescans the current drive.",
+                                    ),
+                                    ActiveTab::Apps => ("Review the app and its leftovers before removal", "Ctrl+4 opens Apps."),
+                                    ActiveTab::Optimize => ("Review maintenance actions before running them", "Ctrl+5 opens Optimize."),
                                     ActiveTab::Status => (
                                         "Live sampling every second · Select a process for details",
                                         "Click a column to sort. Use Ctrl+1, Ctrl+2 or Ctrl+3 to switch tabs.",
@@ -2012,11 +1931,17 @@ impl eframe::App for BrightnessApp {
                             });
                     }
                 }
-                ActiveTab::DiskCleaner => {
+                ActiveTab::DiskCleaner | ActiveTab::Analyze => {
                     if let Some(feedback) = self.cleaner_tab.ui(ui, ctx) {
                         self.apply_cleaner_feedback(feedback);
                     }
+                    self.active_tab = match self.cleaner_tab.view() {
+                        CleanerSubView::JunkCleaner => ActiveTab::DiskCleaner,
+                        CleanerSubView::DiskExplorer => ActiveTab::Analyze,
+                    };
                 }
+                ActiveTab::Apps => self.apps_tab.show(ui),
+                ActiveTab::Optimize => self.optimize_tab.show(ui),
                 ActiveTab::Status => self.status_tab.show(ui),
             });
 
@@ -2066,16 +1991,25 @@ fn parse_initial_tab(raw: Option<&str>) -> (ActiveTab, CleanerSubView, Option<Pa
 
     if val.eq_ignore_ascii_case("status") {
         (ActiveTab::Status, CleanerSubView::JunkCleaner, None)
-    } else if val.eq_ignore_ascii_case("cleaner") {
+    } else if val.eq_ignore_ascii_case("apps") {
+        (ActiveTab::Apps, CleanerSubView::JunkCleaner, None)
+    } else if val.eq_ignore_ascii_case("optimize") {
+        (ActiveTab::Optimize, CleanerSubView::JunkCleaner, None)
+    } else if val.eq_ignore_ascii_case("cleaner") || val.eq_ignore_ascii_case("clean") {
         (ActiveTab::DiskCleaner, CleanerSubView::JunkCleaner, None)
-    } else if val.eq_ignore_ascii_case("explorer") || val.eq_ignore_ascii_case("wiztree") {
-        (ActiveTab::DiskCleaner, CleanerSubView::DiskExplorer, None)
+    } else if val.eq_ignore_ascii_case("explorer")
+        || val.eq_ignore_ascii_case("wiztree")
+        || val.eq_ignore_ascii_case("analyze")
+    {
+        (ActiveTab::Analyze, CleanerSubView::DiskExplorer, None)
     } else if let Some((prefix, path_str)) = val.split_once(':') {
-        if (prefix.eq_ignore_ascii_case("explorer") || prefix.eq_ignore_ascii_case("wiztree"))
+        if (prefix.eq_ignore_ascii_case("explorer")
+            || prefix.eq_ignore_ascii_case("wiztree")
+            || prefix.eq_ignore_ascii_case("analyze"))
             && !path_str.trim().is_empty()
         {
             (
-                ActiveTab::DiskCleaner,
+                ActiveTab::Analyze,
                 CleanerSubView::DiskExplorer,
                 Some(PathBuf::from(path_str.trim())),
             )
@@ -2260,7 +2194,10 @@ mod tests {
     }
 
     #[test]
-    fn parse_initial_tab_supports_controls_cleaner_explorer_and_status() {
+    fn parse_initial_tab_supports_workspaces_and_legacy_aliases() {
+        for (name, tab) in [("Clean", ActiveTab::DiskCleaner), ("Apps", ActiveTab::Apps), ("Optimize", ActiveTab::Optimize), ("Analyze", ActiveTab::Analyze)] {
+            assert_eq!(parse_initial_tab(Some(name)).0, tab);
+        }
         assert_eq!(
             parse_initial_tab(None),
             (ActiveTab::Controls, CleanerSubView::JunkCleaner, None)
@@ -2275,12 +2212,12 @@ mod tests {
         );
         assert_eq!(
             parse_initial_tab(Some("EXPLORER")),
-            (ActiveTab::DiskCleaner, CleanerSubView::DiskExplorer, None)
+            (ActiveTab::Analyze, CleanerSubView::DiskExplorer, None)
         );
         assert_eq!(
             parse_initial_tab(Some(r"explorer:C:\Windows\Logs")),
             (
-                ActiveTab::DiskCleaner,
+                ActiveTab::Analyze,
                 CleanerSubView::DiskExplorer,
                 Some(PathBuf::from(r"C:\Windows\Logs"))
             )

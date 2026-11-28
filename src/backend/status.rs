@@ -18,6 +18,7 @@ pub struct StatusSnapshot {
 pub struct BatteryStatus {
     pub percent: u8,
     pub plugged_in: Option<bool>,
+    pub remaining_seconds: Option<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -448,6 +449,8 @@ mod windows_status {
         Some(BatteryStatus {
             percent: power.BatteryLifePercent,
             plugged_in,
+            remaining_seconds: (plugged_in == Some(false) && power.BatteryLifeTime != u32::MAX)
+                .then_some(power.BatteryLifeTime),
         })
     }
 }

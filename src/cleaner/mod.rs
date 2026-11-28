@@ -9,14 +9,19 @@
 //! - [`targets`]: Dynamic CCleaner+ category discovery with inline largest-item previews,
 //!   Recycle Bin integration, and safe parallel deletion engine.
 
+mod analyze;
+mod cache_catalog;
 mod drives;
 mod mft;
 mod scanner;
 mod targets;
 
+pub use analyze::{file_context, find_file_users, is_analyze_recyclable, recycle_analyze_items};
 pub use drives::{
     is_elevated, list_drives, move_to_recycle_bin, open_in_explorer, open_recycle_bin,
     relaunch_as_admin_for_tab,
 };
 pub use scanner::{scan_disk_tree, DiskTree};
-pub use targets::{clean_categories, scan_clean_categories};
+pub use targets::{
+    clean_categories, open_delivery_cleanup, scan_clean_categories, supported_cache_locations,
+};

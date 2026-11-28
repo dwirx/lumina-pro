@@ -84,26 +84,25 @@ pub fn list_drives() -> Vec<DriveInfo> {
         }
 
         let mut vol_name = [0u16; 261];
-        let label = if unsafe {
-            GetVolumeInformationW(pcw, Some(&mut vol_name), None, None, None, None)
-        }
-        .is_ok()
-        {
-            let nul_pos = vol_name
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(vol_name.len());
-            let s = String::from_utf16_lossy(&vol_name[..nul_pos])
-                .trim()
-                .to_string();
-            if s.is_empty() {
-                default_label.to_string()
+        let label =
+            if unsafe { GetVolumeInformationW(pcw, Some(&mut vol_name), None, None, None, None) }
+                .is_ok()
+            {
+                let nul_pos = vol_name
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(vol_name.len());
+                let s = String::from_utf16_lossy(&vol_name[..nul_pos])
+                    .trim()
+                    .to_string();
+                if s.is_empty() {
+                    default_label.to_string()
+                } else {
+                    s
+                }
             } else {
-                s
-            }
-        } else {
-            default_label.to_string()
-        };
+                default_label.to_string()
+            };
 
         let free_bytes = free_avail.min(total_bytes);
         let used_bytes = total_bytes.saturating_sub(free_bytes);
@@ -331,78 +330,109 @@ pub fn relaunch_as_admin_for_tab(_target_tab: Option<&str>) -> Result<(), Cleane
     ))
 }
 
-/// Safely moves a file or folder to the Windows Recycle Bin (`SHFileOperationW` with
-/// `FO_DELETE` + `FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT`).
-///
-/// Refuses to recycle protected system roots (drive roots, `C:\Windows`, `C:\Program Files`,
-/// `C:\Users`, etc.) or reparse points/symlinks.
+/// Requests a Recycle Bin move for a local path using Windows Shell file operations.
 #[cfg(windows)]
 pub fn move_to_recycle_bin(path: &Path) -> Result<(), CleanerError> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::fs::MetadataExt;
+    use std::path::{Component, Prefix};
+
     use windows::core::PCWSTR;
-    use windows::Win32::Foundation::{FALSE, HWND};
-    use windows::Win32::Storage::FileSystem::{
-        GetFileAttributesW, FILE_ATTRIBUTE_REPARSE_POINT, INVALID_FILE_ATTRIBUTES,
+    use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
+    use windows::Win32::Storage::FileSystem::{GetDriveTypeW, FILE_ATTRIBUTE_REPARSE_POINT};
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+        COINIT_APARTMENTTHREADED,
     };
     use windows::Win32::UI::Shell::{
-        SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FO_DELETE,
-        SHFILEOPSTRUCTW,
+        FileOperation, IFileOperation, IShellItem, SHCreateItemFromParsingName, FOFX_ADDUNDORECORD,
+        FOFX_EARLYFAILURE, FOFX_RECYCLEONDELETE, FOF_NOERRORUI, FOF_NO_CONNECTED_ELEMENTS,
+        FOF_SILENT,
     };
 
-    let raw = path.to_string_lossy();
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(CleanerError::InvalidPath("path is empty".into()));
-    }
-
-    let normalized = normalize_display_path(Path::new(trimmed));
-    if is_protected_root(&normalized) {
+    let normalized = normalize_display_path(path);
+    let mut parts = normalized.components();
+    let drive = match (parts.next(), parts.next()) {
+        (Some(Component::Prefix(prefix)), Some(Component::RootDir)) => match prefix.kind() {
+            Prefix::Disk(drive) => drive,
+            _ => {
+                return Err(CleanerError::InvalidPath(
+                    "Recycle requires a local drive path".into(),
+                ))
+            }
+        },
+        _ => {
+            return Err(CleanerError::InvalidPath(
+                "Recycle requires an absolute drive path".into(),
+            ))
+        }
+    };
+    if is_protected_root(&normalized) || parts.any(|part| !matches!(part, Component::Normal(_))) {
         return Err(CleanerError::InvalidPath(format!(
             "refusing to delete protected system path: {}",
             normalized.display()
         )));
     }
 
-    let wide_check = crate::cleaner::scanner::to_extended_wide(&normalized, None);
-    let attrs = unsafe { GetFileAttributesW(PCWSTR(wide_check.as_ptr())) };
-    if attrs == INVALID_FILE_ATTRIBUTES {
-        return Err(CleanerError::InvalidPath(format!(
-            "path does not exist: {}",
-            normalized.display()
-        )));
+    const DRIVE_FIXED: u32 = 3;
+    let root = [u16::from(drive), u16::from(b':'), u16::from(b'\\'), 0];
+    if unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) } != DRIVE_FIXED {
+        return Err(CleanerError::InvalidPath(
+            "Recycle requires a fixed local drive".into(),
+        ));
     }
-    if (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
-        return Err(CleanerError::InvalidPath(format!(
-            "refusing to delete reparse point/symlink: {}",
-            normalized.display()
-        )));
+    for ancestor in normalized.ancestors() {
+        let metadata = std::fs::symlink_metadata(ancestor)
+            .map_err(|err| CleanerError::InvalidPath(format!("{}: {err}", ancestor.display())))?;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+            return Err(CleanerError::InvalidPath(format!(
+                "refusing to recycle through a reparse point: {}",
+                ancestor.display()
+            )));
+        }
     }
 
-    // SHFileOperationW requires a double-null-terminated UTF-16 path string (without \\?\ prefix).
-    let mut from_w: Vec<u16> = normalized.to_string_lossy().encode_utf16().collect();
-    from_w.push(0);
-    from_w.push(0);
+    struct Apartment(bool);
+    impl Drop for Apartment {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
 
-    let mut op = SHFILEOPSTRUCTW {
-        hwnd: HWND::default(),
-        wFunc: FO_DELETE,
-        pFrom: PCWSTR(from_w.as_ptr()),
-        pTo: PCWSTR::null(),
-        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT).0 as u16,
-        fAnyOperationsAborted: FALSE,
-        hNameMappings: std::ptr::null_mut(),
-        lpszProgressTitle: PCWSTR::null(),
+    let fail = |err: windows::core::Error| {
+        CleanerError::Io(format!("Could not recycle {}: {err}", normalized.display()))
     };
-
-    let code = unsafe { SHFileOperationW(&mut op) };
-    if code == 0 && !op.fAnyOperationsAborted.as_bool() {
-        Ok(())
-    } else if op.fAnyOperationsAborted.as_bool() {
+    let init = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    if init != RPC_E_CHANGED_MODE {
+        init.ok().map_err(fail)?;
+    }
+    let _apartment = Apartment(init.is_ok());
+    let name: Vec<u16> = normalized.as_os_str().encode_wide().chain([0]).collect();
+    let operation: IFileOperation =
+        unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER) }.map_err(fail)?;
+    let item: IShellItem =
+        unsafe { SHCreateItemFromParsingName(PCWSTR(name.as_ptr()), None) }.map_err(fail)?;
+    let aborted = unsafe {
+        operation
+            .SetOperationFlags(
+                FOFX_RECYCLEONDELETE
+                    | FOFX_ADDUNDORECORD
+                    | FOF_NO_CONNECTED_ELEMENTS
+                    | FOF_NOERRORUI
+                    | FOFX_EARLYFAILURE
+                    | FOF_SILENT,
+            )
+            .map_err(fail)?;
+        operation.DeleteItem(&item, None).map_err(fail)?;
+        operation.PerformOperations().map_err(fail)?;
+        operation.GetAnyOperationsAborted().map_err(fail)?.as_bool()
+    };
+    if aborted {
         Err(CleanerError::Cancelled)
     } else {
-        Err(CleanerError::Io(format!(
-            "failed to move {} to Recycle Bin (SHFileOperationW error 0x{code:X})",
-            normalized.display()
-        )))
+        Ok(())
     }
 }
 
@@ -556,10 +586,7 @@ mod tests {
             .expect("expected C:\\ drive to be present");
         assert!(c_drive.total_bytes > 0);
         assert!(c_drive.free_bytes <= c_drive.total_bytes);
-        assert_eq!(
-            c_drive.used_bytes,
-            c_drive.total_bytes - c_drive.free_bytes
-        );
+        assert_eq!(c_drive.used_bytes, c_drive.total_bytes - c_drive.free_bytes);
         assert!(
             drives[0].root.eq_ignore_ascii_case("C:\\"),
             "C:\\ should be sorted first"
@@ -573,7 +600,9 @@ mod tests {
             Err(CleanerError::InvalidPath(_))
         ));
         assert!(matches!(
-            open_in_explorer(Path::new(r"C:\__definitely_missing_lumina_path_987654321__")),
+            open_in_explorer(Path::new(
+                r"C:\__definitely_missing_lumina_path_987654321__"
+            )),
             Err(CleanerError::InvalidPath(_))
         ));
     }

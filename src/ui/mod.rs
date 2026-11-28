@@ -1,5 +1,8 @@
+mod analyze_tools;
 pub mod app;
+mod apps_tab;
 pub mod cleaner_tab;
+mod optimize_tab;
 mod status_tab;
 mod status_tray;
 pub mod theme;
@@ -17,7 +20,7 @@ pub fn run_gui(brightness: BrightnessManager, audio: AudioManager) -> Result<()>
 }
 
 /// Launches the Windows desktop GUI, optionally opening directly onto a requested initial tab
-/// (`"controls"`, `"cleaner"`, `"wiztree"`, `"wiztree:<path>"`, or `"status"`).
+/// (`"controls"`, `"clean"`, `"apps"`, `"optimize"`, `"analyze"`, or `"status"`).
 pub fn run_gui_with_tab(
     brightness: BrightnessManager,
     audio: AudioManager,

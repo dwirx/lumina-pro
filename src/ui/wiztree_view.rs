@@ -23,15 +23,14 @@ use egui::{
     ScrollArea, Sense, Stroke, TextEdit, Ui, Vec2,
 };
 
-use crate::cleaner::{self, DiskTree};
+use super::analyze_tools::AnalyzeTools;
+use crate::cleaner::{self, is_analyze_recyclable as is_safe_to_recycle, DiskTree};
 use crate::types::{
     format_bytes, CleanerError, DiskEntry, ExtensionStat, FileCategory, FileSearchItem,
     ScanEngineKind, ScanProgress,
 };
 use crate::ui::theme::{self, ActionStyle};
-use crate::ui::treemap::{
-    self, file_category_color, is_safe_to_recycle, TreemapAction, TreemapFilter, TreemapItem,
-};
+use crate::ui::treemap::{self, file_category_color, TreemapAction, TreemapFilter, TreemapItem};
 
 // ---------------------------------------------------------------------------
 // Public Feedback & Outcome Contracts (Embedded by `cleaner_tab.rs`)
@@ -97,6 +96,7 @@ pub struct WizTreeViewState {
     // Selection, safe 2-step recycle confirmation, and locally recycled paths
     selected_path: Option<PathBuf>,
     confirm_recycle_path: Option<PathBuf>,
+    analyze_tools: AnalyzeTools,
     recycled_paths: HashSet<PathBuf>,
 }
 
@@ -108,7 +108,9 @@ impl Default for WizTreeViewState {
 
 impl WizTreeViewState {
     pub fn new() -> Self {
-        let default_root = PathBuf::from(r"C:\");
+        let default_root = std::env::var_os("SystemDrive")
+            .map(|drive| PathBuf::from(format!("{}\\", drive.to_string_lossy())))
+            .unwrap_or_else(|| PathBuf::from(r"C:\"));
         Self {
             is_elevated: cleaner::is_elevated(),
             target_root: default_root.clone(),
@@ -129,6 +131,7 @@ impl WizTreeViewState {
             cached_file_results: Vec::new(),
             selected_path: None,
             confirm_recycle_path: None,
+            analyze_tools: AnalyzeTools::default(),
             recycled_paths: HashSet::new(),
         }
     }
@@ -145,10 +148,6 @@ impl WizTreeViewState {
         &self.target_root
     }
 
-    pub fn scanned_root(&self) -> Option<&Path> {
-        self.disk_tree.as_ref().map(|t| t.root())
-    }
-
     pub fn set_default_target(&mut self, root: PathBuf) {
         if self.disk_tree.is_none() && self.scan_job.is_none() {
             self.target_root = root.clone();
@@ -158,6 +157,10 @@ impl WizTreeViewState {
     }
 
     pub fn start_scan(&mut self, root: PathBuf, ctx: &Context) {
+        if self.analyze_tools.busy() {
+            return;
+        }
+        self.analyze_tools.reset();
         self.cancel_scan();
         self.target_root = root.clone();
         self.current_dir = root.clone();
@@ -307,7 +310,8 @@ impl WizTreeViewState {
     }
 
     fn is_recycled(&self, path: &Path) -> bool {
-        self.recycled_paths.contains(path)
+        path.ancestors()
+            .any(|ancestor| self.recycled_paths.contains(ancestor))
     }
 }
 
@@ -333,11 +337,7 @@ pub fn render_wiztree_view(
 
             // Live scanning path banner
             if let Some(job) = &state.scan_job {
-                let snap = job
-                    .progress
-                    .lock()
-                    .map(|g| g.clone())
-                    .unwrap_or_default();
+                let snap = job.progress.lock().map(|g| g.clone()).unwrap_or_default();
                 ui.add_space(6.0);
                 render_live_scan_banner(ui, &job.root, &snap);
             }
@@ -355,10 +355,30 @@ pub fn render_wiztree_view(
             // 2. WizTree 3-View Sub-Bar (Tree View | File View | File Types) + Treemap Toggle
             render_sub_tab_bar(ui, state);
 
-            // Inline 2-step confirmation bar (for Recycle triggered from any row or treemap context menu)
-            if let Some(target) = state.confirm_recycle_path.clone() {
-                ui.add_space(6.0);
-                render_recycle_confirm_bar(ui, &target, state, &mut outcome);
+            if let Some(path) = state.confirm_recycle_path.take() {
+                state.analyze_tools.review_one(path);
+            }
+            let scanning = state.is_scanning();
+            let moved = state.analyze_tools.show(
+                ui,
+                state.selected_path.as_deref(),
+                &state.current_dir,
+                scanning,
+            );
+            if !moved.is_empty() {
+                outcome.drives_changed = true;
+                outcome.feedback = Some(WizTreeFeedback::Success(format!(
+                    "{} moved to Recycle Bin",
+                    moved.len()
+                )));
+                state.recycled_paths.extend(moved);
+                if state
+                    .selected_path
+                    .as_ref()
+                    .is_some_and(|path| state.is_recycled(path))
+                {
+                    state.selected_path = None;
+                }
             }
 
             ui.add_space(6.0);
@@ -485,11 +505,7 @@ fn render_top_toolbar(
         // Right-aligned live / completed telemetry
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let telemetry_text = if let Some(job) = &state.scan_job {
-                let snap = job
-                    .progress
-                    .lock()
-                    .map(|g| g.clone())
-                    .unwrap_or_default();
+                let snap = job.progress.lock().map(|g| g.clone()).unwrap_or_default();
                 let fps = files_per_sec(snap.files_scanned, snap.elapsed_ms);
                 format!(
                     "{} files | {} dirs | {} | {}/s | {}",
@@ -650,7 +666,11 @@ fn render_sub_tab_bar(ui: &mut Ui, state: &mut WizTreeViewState) {
                         } else if resp.hovered() {
                             (theme::CARD_BG_HOVER, theme::BORDER, theme::TEXT_PRIMARY)
                         } else {
-                            (Color32::TRANSPARENT, Color32::TRANSPARENT, theme::TEXT_SECONDARY)
+                            (
+                                Color32::TRANSPARENT,
+                                Color32::TRANSPARENT,
+                                theme::TEXT_SECONDARY,
+                            )
                         };
 
                         let p = ui.painter();
@@ -693,82 +713,6 @@ fn render_sub_tab_bar(ui: &mut Ui, state: &mut WizTreeViewState) {
             }
         });
     });
-}
-
-fn render_recycle_confirm_bar(
-    ui: &mut Ui,
-    target: &Path,
-    state: &mut WizTreeViewState,
-    outcome: &mut WizTreeOutcome,
-) {
-    Frame::none()
-        .fill(theme::MUTED_BG)
-        .stroke(Stroke::new(1.0_f32, theme::MUTED_BORDER))
-        .rounding(Rounding::same(8.0))
-        .inner_margin(Margin::symmetric(10.0, 6.0))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let name = target
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| target.display().to_string());
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(format!("Move to Recycle Bin: \"{name}\"?"))
-                            .size(11.5)
-                            .strong()
-                            .color(theme::MUTED_FG),
-                    )
-                    .truncate(),
-                )
-                .on_hover_text(target.display().to_string());
-
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if theme::action_button(
-                        ui,
-                        "Cancel",
-                        Vec2::new(58.0, 22.0),
-                        ActionStyle::Neutral,
-                        true,
-                    )
-                    .clicked()
-                    {
-                        state.confirm_recycle_path = None;
-                    }
-
-                    ui.add_space(4.0);
-
-                    if theme::action_button(
-                        ui,
-                        "Confirm?",
-                        Vec2::new(72.0, 22.0),
-                        ActionStyle::DangerSolid,
-                        true,
-                    )
-                    .clicked()
-                    {
-                        match cleaner::move_to_recycle_bin(target) {
-                            Ok(()) => {
-                                state.recycled_paths.insert(target.to_path_buf());
-                                if state.selected_path.as_deref() == Some(target) {
-                                    state.selected_path = None;
-                                }
-                                outcome.drives_changed = true;
-                                outcome.feedback = Some(WizTreeFeedback::Success(format!(
-                                    "Moved \"{name}\" to Recycle Bin"
-                                )));
-                            }
-                            Err(err) => {
-                                outcome.feedback = Some(WizTreeFeedback::Error(format!(
-                                    "Recycle failed: {err}"
-                                )));
-                            }
-                        }
-                        state.confirm_recycle_path = None;
-                    }
-                });
-            });
-        });
 }
 
 // ---------------------------------------------------------------------------
@@ -829,9 +773,7 @@ fn render_tree_view(
                                 for (idx, (label, path)) in crumbs.into_iter().enumerate() {
                                     if idx > 0 {
                                         ui.label(
-                                            RichText::new(">")
-                                                .size(11.0)
-                                                .color(theme::TEXT_MUTED),
+                                            RichText::new(">").size(11.0).color(theme::TEXT_MUTED),
                                         );
                                     }
                                     let is_last = idx == last_idx;
@@ -900,9 +842,7 @@ fn render_tree_view(
         .cached_children
         .iter()
         .enumerate()
-        .filter(|(_, e)| {
-            !state.is_recycled(&e.path) && entry_matches_filter(e, &filter_lower)
-        })
+        .filter(|(_, e)| !state.is_recycled(&e.path) && entry_matches_filter(e, &filter_lower))
         .map(|(i, _)| i)
         .collect();
 
@@ -916,6 +856,7 @@ fn render_tree_view(
 
     let list_h = (area_height - 54.0).max(80.0);
     let mut select_target: Option<PathBuf> = None;
+    let recycle_ready = !state.analyze_tools.busy() && !state.is_scanning();
     let mut recycle_request: Option<PathBuf> = None;
 
     ScrollArea::vertical()
@@ -971,6 +912,8 @@ fn render_tree_view(
                             Layout::left_to_right(Align::Center),
                             |ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
+
+                                row_action_clicked |= state.analyze_tools.checkbox(ui, &entry.path, safe_recycle, recycle_ready);
 
                                 // Icon (folder vs file with category tint)
                                 let (icon_rect, _) =
@@ -1053,7 +996,7 @@ fn render_tree_view(
                                         "Recycle",
                                         Vec2::new(54.0, 20.0),
                                         ActionStyle::Neutral,
-                                        safe_recycle,
+                                        safe_recycle && recycle_ready,
                                     )
                                     .on_hover_text(if safe_recycle {
                                         "Move to Recycle Bin (asks confirmation)"
@@ -1342,9 +1285,7 @@ fn render_file_view(
                         .iter()
                         .filter(|f| {
                             !state.is_recycled(&f.path)
-                                && state
-                                    .active_category_filter
-                                    .is_none_or(|c| f.category == c)
+                                && state.active_category_filter.is_none_or(|c| f.category == c)
                         })
                         .count();
                     ui.label(
@@ -1375,6 +1316,7 @@ fn render_file_view(
     let list_h = (area_height - 42.0).max(80.0);
     let mut open_path: Option<PathBuf> = None;
     let mut copy_path: Option<PathBuf> = None;
+    let recycle_ready = !state.analyze_tools.busy() && !state.is_scanning();
     let mut recycle_request: Option<PathBuf> = None;
     let mut select_target: Option<PathBuf> = None;
 
@@ -1428,6 +1370,8 @@ fn render_file_view(
                             Layout::left_to_right(Align::Center),
                             |ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
+
+                                action_clicked |= state.analyze_tools.checkbox(ui, &item.path, safe_recycle, recycle_ready);
 
                                 // Category color dot
                                 let (dot_rect, _) =
@@ -1489,7 +1433,7 @@ fn render_file_view(
                                         "Recycle",
                                         Vec2::new(54.0, 20.0),
                                         ActionStyle::Neutral,
-                                        safe_recycle,
+                                        safe_recycle && recycle_ready,
                                     )
                                     .on_hover_text(if safe_recycle {
                                         "Move to Recycle Bin (asks confirmation)"
@@ -1840,7 +1784,10 @@ fn render_bottom_treemap(
                 .filter(|e| !state.is_recycled(&e.path))
                 .map(TreemapItem::from_disk_entry)
                 .collect();
-            (format!("Treemap: {}", state.current_dir.display()), tm_items)
+            (
+                format!("Treemap: {}", state.current_dir.display()),
+                tm_items,
+            )
         }
         WizTreeSubTab::FileView => {
             state.ensure_file_search_cache();
@@ -1854,7 +1801,11 @@ fn render_bottom_treemap(
             let label = match (&state.active_ext_filter, state.file_query.trim().is_empty()) {
                 (Some(ext), true) => format!("Treemap: Top {} Files", display_ext(ext)),
                 (Some(ext), false) => {
-                    format!("Treemap: {} matching \"{}\"", display_ext(ext), state.file_query.trim())
+                    format!(
+                        "Treemap: {} matching \"{}\"",
+                        display_ext(ext),
+                        state.file_query.trim()
+                    )
                 }
                 (None, false) => format!("Treemap: Search \"{}\"", state.file_query.trim()),
                 (None, true) => "Treemap: Largest Files on Drive".to_owned(),
@@ -1880,7 +1831,10 @@ fn render_bottom_treemap(
                     is_extension_bucket: true,
                 })
                 .collect();
-            ("Treemap: Space by File Extension (click to inspect)".to_owned(), tm_items)
+            (
+                "Treemap: Space by File Extension (click to inspect)".to_owned(),
+                tm_items,
+            )
         }
     };
 
@@ -1909,7 +1863,8 @@ fn render_bottom_treemap(
             None
         },
         category: state.active_category_filter,
-        query: if state.active_tab == WizTreeSubTab::TreeView && !state.tree_filter.trim().is_empty()
+        query: if state.active_tab == WizTreeSubTab::TreeView
+            && !state.tree_filter.trim().is_empty()
         {
             Some(state.tree_filter.as_str())
         } else {
@@ -1947,7 +1902,9 @@ fn render_bottom_treemap(
             outcome.feedback = Some(WizTreeFeedback::Info(format!("Copied path: {s}")));
         }
         TreemapAction::RequestRecycle(path) => {
-            state.confirm_recycle_path = Some(path);
+            if !state.analyze_tools.busy() && !state.is_scanning() {
+                state.confirm_recycle_path = Some(path);
+            }
         }
     }
 }
@@ -2054,8 +2011,7 @@ pub(crate) fn build_breadcrumbs(current: &Path, root: &Path) -> Vec<(String, Pat
     let cur_str = current.to_string_lossy();
     let root_str = root.to_string_lossy();
     let root_norm = root_str.trim_end_matches(['\\', '/']);
-    if cur_str.len() > root_norm.len()
-        && cur_str[..root_norm.len()].eq_ignore_ascii_case(root_norm)
+    if cur_str.len() > root_norm.len() && cur_str[..root_norm.len()].eq_ignore_ascii_case(root_norm)
     {
         let tail = cur_str[root_norm.len()..].trim_start_matches(['\\', '/']);
         let mut acc = root.to_path_buf();
