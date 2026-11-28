@@ -1,6 +1,12 @@
 //! Smart Windows display brightness manager aggregating WMI, DDC/CI, and
 //! Software Gamma Ramp fallback so every connected display is controllable.
 
+pub mod activity {
+    use std::sync::atomic::AtomicU64;
+    pub static CLEANED_BYTES: AtomicU64 = AtomicU64::new(0);
+    pub static REMOVED_APPS: AtomicU64 = AtomicU64::new(0);
+    pub static OPTIMIZATIONS: AtomicU64 = AtomicU64::new(0);
+}
 mod app_size;
 pub mod apps;
 pub mod audio;

@@ -164,6 +164,26 @@ mod native {
         }
     }
 
+    #[test]
+    #[ignore = "requires an interactive Windows notification area"]
+    fn tray_selection_requests_the_monitor_panel() {
+        let tray = StatusTray::new(egui::Context::default()).expect("Windows tray");
+        let hwnd = HWND(*tray.commands.0.lock().unwrap() as *mut c_void);
+        unsafe {
+            PostMessageW(
+                hwnd,
+                WM_TRAY_CALLBACK,
+                WPARAM(0),
+                LPARAM(((ICON_ID << 16) | NIN_SELECT) as isize),
+            )
+            .unwrap();
+        }
+        assert!(matches!(
+            tray.events.recv_timeout(std::time::Duration::from_secs(4)),
+            Ok(TrayAction::OpenCompact(_))
+        ));
+    }
+
     impl Drop for StatusTray {
         fn drop(&mut self) {
             self.commands.close();

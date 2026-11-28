@@ -70,6 +70,10 @@ impl OptimizeTab {
             .name("optimize-work".into())
             .spawn(move || {
                 optimize::execute(plan, |result| {
+                    if result.outcome == Outcome::Completed {
+                        crate::backend::activity::OPTIMIZATIONS
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
                     let _ = tx.send(WorkerEvent::Report(result));
                     ctx.request_repaint();
                 });

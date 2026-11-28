@@ -2,6 +2,15 @@ use std::path::PathBuf;
 
 #[derive(Clone, Debug, Default)]
 pub struct StatusSnapshot {
+    pub cpu_name: String,
+    pub cpu_mhz: u64,
+    pub display_adapter: String,
+    pub network_label: String,
+    pub os_name: String,
+    pub cpu_count: usize,
+    pub uptime_secs: u64,
+    pub system_drive: Option<(u64, u64)>,
+    pub disk_busy: Option<f32>,
     pub cpu_percent: Option<f32>,
     pub gpu_percent: Option<f32>,
     pub memory_used: Option<u64>,
@@ -125,6 +134,8 @@ mod windows_status {
 
     struct DashboardSampler {
         system: System,
+        os_name: String,
+        display_adapter: String,
         counters: Option<PerformanceCounters>,
         last_network: Option<NetworkSample>,
         process_identities: HashSet<(u32, u64)>,
@@ -133,7 +144,13 @@ mod windows_status {
     impl DashboardSampler {
         fn new() -> Self {
             Self {
-                system: System::new(),
+                system: {
+                    let mut system = System::new();
+                    system.refresh_cpu_list(sysinfo::CpuRefreshKind::nothing().with_frequency());
+                    system
+                },
+                display_adapter: primary_adapter(),
+                os_name: System::long_os_version().unwrap_or_default(),
                 counters: PerformanceCounters::new(),
                 last_network: None,
                 process_identities: HashSet::new(),
@@ -141,7 +158,21 @@ mod windows_status {
         }
 
         fn sample(&mut self, include_processes: bool) -> StatusSnapshot {
-            let mut snapshot = StatusSnapshot::default();
+            let mut snapshot = StatusSnapshot {
+                cpu_name: self
+                    .system
+                    .cpus()
+                    .first()
+                    .map(|cpu| cpu.brand().to_owned())
+                    .unwrap_or_default(),
+                cpu_count: self.system.cpus().len(),
+                cpu_mhz: self.system.cpus().first().map_or(0, |cpu| cpu.frequency()),
+                display_adapter: self.display_adapter.clone(),
+                os_name: self.os_name.clone(),
+                uptime_secs: System::uptime(),
+                system_drive: system_drive_space(),
+                ..Default::default()
+            };
             if let Some(counters) = &mut self.counters {
                 counters.update(&mut snapshot);
             }
@@ -160,6 +191,10 @@ mod windows_status {
                 snapshot.network_down_per_sec = Some(down);
                 snapshot.network_up_per_sec = Some(up);
             }
+            snapshot.network_label = network
+                .as_ref()
+                .map(|network| network.label.clone())
+                .unwrap_or_default();
             self.last_network = network;
             snapshot.battery = battery_status();
 
@@ -214,9 +249,52 @@ mod windows_status {
         }
     }
 
+    fn primary_adapter() -> String {
+        use windows::Win32::Graphics::Gdi::{
+            EnumDisplayDevicesW, DISPLAY_DEVICEW, DISPLAY_DEVICE_PRIMARY_DEVICE,
+        };
+        for index in 0..64 {
+            let mut device = DISPLAY_DEVICEW {
+                cb: size_of::<DISPLAY_DEVICEW>() as u32,
+                ..Default::default()
+            };
+            if !unsafe { EnumDisplayDevicesW(PCWSTR::null(), index, &mut device, 0) }.as_bool() {
+                break;
+            }
+            if device.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE != 0 {
+                let end = device
+                    .DeviceString
+                    .iter()
+                    .position(|v| *v == 0)
+                    .unwrap_or(device.DeviceString.len());
+                return String::from_utf16_lossy(&device.DeviceString[..end]);
+            }
+        }
+        String::new()
+    }
+
+    fn system_drive_space() -> Option<(u64, u64)> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+        let windows = std::env::var_os("SystemRoot")?;
+        let path: Vec<_> = windows.encode_wide().chain([0]).collect();
+        let (mut free, mut total) = (0, 0);
+        unsafe {
+            GetDiskFreeSpaceExW(
+                PCWSTR(path.as_ptr()),
+                Some(&mut free),
+                Some(&mut total),
+                None,
+            )
+        }
+        .ok()?;
+        (total > 0).then_some((free.min(total), total))
+    }
+
     struct PerformanceCounters {
         query: PdhQuery,
         gpu: Option<isize>,
+        disk_idle: Option<isize>,
         disk_read: Option<isize>,
         disk_write: Option<isize>,
         gpu_buffer: Vec<PDH_FMT_COUNTERVALUE_ITEM_W>,
@@ -227,6 +305,7 @@ mod windows_status {
             let query = PdhQuery::new()?;
             Some(Self {
                 gpu: query.add_counter(w!(r"\GPU Engine(*)\Utilization Percentage")),
+                disk_idle: query.add_counter(w!(r"\PhysicalDisk(_Total)\% Idle Time")),
                 disk_read: query.add_counter(w!(r"\PhysicalDisk(_Total)\Disk Read Bytes/sec")),
                 disk_write: query.add_counter(w!(r"\PhysicalDisk(_Total)\Disk Write Bytes/sec")),
                 query,
@@ -240,6 +319,10 @@ mod windows_status {
             }
 
             snapshot.gpu_percent = self.gpu.and_then(|counter| self.gpu_usage(counter));
+            snapshot.disk_busy = self
+                .disk_idle
+                .and_then(counter_value)
+                .map(|idle| percent(100.0 - idle));
             snapshot.disk_read_per_sec = self.disk_read.and_then(counter_value).map(bytes);
             snapshot.disk_write_per_sec = self.disk_write.and_then(counter_value).map(bytes);
         }
@@ -366,6 +449,7 @@ mod windows_status {
     }
 
     struct NetworkSample {
+        label: String,
         time: Instant,
         octets: HashMap<GUID, (u64, u64)>,
     }
@@ -388,6 +472,7 @@ mod windows_status {
                     (*table).NumEntries as usize,
                 )
             };
+            let mut names = HashMap::new();
             let mut hardware = HashMap::new();
             let mut virtual_adapters = HashMap::new();
             for row in rows {
@@ -398,6 +483,15 @@ mod windows_status {
                 {
                     continue;
                 }
+                let end = row
+                    .Alias
+                    .iter()
+                    .position(|v| *v == 0)
+                    .unwrap_or(row.Alias.len());
+                names.insert(
+                    row.InterfaceGuid,
+                    String::from_utf16_lossy(&row.Alias[..end]),
+                );
                 let octets = (row.InOctets, row.OutOctets);
                 if flags & HARDWARE_INTERFACE != 0 {
                     hardware.insert(row.InterfaceGuid, octets);
@@ -412,7 +506,13 @@ mod windows_status {
             } else {
                 hardware
             };
-            Some(Self { time, octets })
+            let mut names: Vec<_> = octets.keys().filter_map(|id| names.remove(id)).collect();
+            names.sort();
+            Some(Self {
+                time,
+                octets,
+                label: names.join(" + "),
+            })
         }
 
         fn rates_since(&self, previous: &Self) -> (u64, u64) {

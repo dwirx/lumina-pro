@@ -302,6 +302,10 @@ mod platform {
         let code = apply_uninstall(command)?;
         let inventory = enumerate(&roots);
         let absent = owner_absent(app, &inventory);
+        if absent {
+            crate::backend::activity::REMOVED_APPS
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         let after = reconcile(inventory, &roots, Some(app));
         let message = if matches!(code, 1641 | 3010) {
             "Windows Installer reported that a restart is required. Refresh Apps after restarting."

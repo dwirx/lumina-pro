@@ -271,6 +271,10 @@ impl CleanerTab {
                     dry_run,
                     Some(worker_cancel.as_ref()),
                 );
+                if !dry_run {
+                    crate::backend::activity::CLEANED_BYTES
+                        .fetch_add(result.freed_bytes, std::sync::atomic::Ordering::Relaxed);
+                }
                 let _ = tx.send(result);
                 repaint_ctx.request_repaint();
             });

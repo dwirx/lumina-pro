@@ -15,9 +15,12 @@ use crate::types::format_bytes;
 use super::status_tray::{StatusTray, TrayAction};
 use super::theme;
 
+#[path = "tray_panel.rs"]
+mod tray_panel;
+
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 const HISTORY_LENGTH: usize = 30;
-const COMPACT_SIZE: [f32; 2] = [328.0, 220.0];
+const COMPACT_SIZE: [f32; 2] = [365.0, 714.0];
 const STATUS_ACCENT: Color32 = theme::AUDIO_ACCENT_LIGHT;
 const SECONDARY_RATE: Color32 = Color32::from_rgb(0xeb, 0xb0, 0x78);
 const METRICS: [(&str, Color32); 6] = [
@@ -90,7 +93,7 @@ impl StatusWorker {
                                 update(sampler.sample_cpu());
                             }
                         } else {
-                            let snapshot = sampler.sample(mode == SamplingMode::Dashboard);
+                            let snapshot = sampler.sample(true);
                             if let Some(update) = &update_tray {
                                 update(snapshot.cpu_percent);
                             }
@@ -146,7 +149,7 @@ pub struct StatusTab {
     tray: Option<StatusTray>,
     snapshot: Option<StatusSnapshot>,
     processes_ready: bool,
-    history: VecDeque<[Option<f32>; 8]>,
+    history: VecDeque<[Option<f32>; 9]>,
     last_reading: Option<Instant>,
     process_query: String,
     sort_column: ProcessColumn,
@@ -192,21 +195,7 @@ impl StatusTab {
         for action in actions {
             match action {
                 TrayAction::OpenCompact(location) => {
-                    let mut builder = ViewportBuilder::default()
-                        .with_title("Lumina Status")
-                        .with_inner_size(COMPACT_SIZE)
-                        .with_resizable(false)
-                        .with_minimize_button(false)
-                        .with_maximize_button(false)
-                        .with_window_level(WindowLevel::AlwaysOnTop)
-                        .with_taskbar(false);
-                    if let Some(position) = location.and_then(|point| compact_position(ctx, point))
-                    {
-                        builder = builder.with_position(position);
-                    }
-                    self.compact = Some(builder);
-                    ctx.send_viewport_cmd_to(compact_id(), ViewportCommand::Minimized(false));
-                    ctx.send_viewport_cmd_to(compact_id(), ViewportCommand::Focus);
+                    self.open_panel(ctx, location);
                 }
                 TrayAction::OpenStatus => {
                     self.compact = None;
@@ -225,6 +214,22 @@ impl StatusTab {
         }
 
         open_status
+    }
+
+    fn open_panel(&mut self, ctx: &Context, anchor: Option<[i32; 2]>) {
+        let mut builder = ViewportBuilder::default()
+            .with_title("Lumina Status")
+            .with_inner_size(COMPACT_SIZE)
+            .with_decorations(false)
+            .with_resizable(false)
+            .with_window_level(WindowLevel::AlwaysOnTop)
+            .with_taskbar(false);
+        if let Some((position, size)) = compact_position(ctx, anchor) {
+            builder = builder.with_position(position).with_inner_size(size);
+        }
+        self.compact = Some(builder);
+        ctx.send_viewport_cmd_to(compact_id(), ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd_to(compact_id(), ViewportCommand::Focus);
     }
 
     pub fn update(&mut self, dashboard: bool) {
@@ -260,7 +265,10 @@ impl StatusTab {
             .filter(|reading| reading.mode == mode)
         {
             self.last_reading = Some(Instant::now());
-            self.processes_ready = sampled_mode == SamplingMode::Dashboard;
+            self.processes_ready = matches!(
+                sampled_mode,
+                SamplingMode::Dashboard | SamplingMode::Compact
+            );
             if self.history.len() == HISTORY_LENGTH {
                 self.history.pop_front();
             }
@@ -276,6 +284,7 @@ impl StatusTab {
                     .map(|battery| f32::from(battery.percent)),
                 snapshot.disk_write_per_sec.map(|value| value as f32),
                 snapshot.network_up_per_sec.map(|value| value as f32),
+                snapshot.disk_busy,
             ]);
             self.snapshot = Some(snapshot);
         }
@@ -286,6 +295,9 @@ impl StatusTab {
             ui.heading("System status");
             self.show_freshness(ui);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("Tray panel").clicked() {
+                    self.open_panel(ui.ctx(), None);
+                }
                 if ui.button("Clean Screen").clicked() {
                     self.start_clean_screen();
                 }
@@ -652,49 +664,24 @@ impl StatusTab {
         let Some(builder) = self.compact.clone() else {
             return false;
         };
-        let (close, expand, toggle) =
+        let (close, expand, toggle, screen) =
             ctx.show_viewport_immediate(compact_id(), builder, |ctx, class| {
                 let mut close = ctx.input(|input| input.key_pressed(Key::Escape));
                 let mut expand = false;
                 let mut toggle = false;
+                let mut screen = false;
                 let content = |ui: &mut Ui| {
-                    egui::Grid::new("compact_metrics")
-                        .num_columns(2)
-                        .spacing([16.0, 5.0])
+                    ScrollArea::vertical()
+                        .auto_shrink([false, false])
                         .show(ui, |ui| {
-                            for (index, (label, color)) in METRICS.into_iter().enumerate() {
-                                let (mut value, detail) =
-                                    metric_text(self.snapshot.as_ref(), index);
-                                if let Some(sample) = &self.snapshot {
-                                    value = match index {
-                                        3 => format!(
-                                            "Read {}   Write {}",
-                                            rate(sample.disk_read_per_sec),
-                                            rate(sample.disk_write_per_sec)
-                                        ),
-                                        4 => format!(
-                                            "Down {}   Up {}",
-                                            rate(sample.network_down_per_sec),
-                                            rate(sample.network_up_per_sec)
-                                        ),
-                                        _ => value,
-                                    };
-                                }
-                                ui.label(RichText::new(label).color(color));
-                                ui.label(value).on_hover_text(detail);
-                                ui.end_row();
-                            }
+                            self.tray_contents(
+                                ui,
+                                &mut close,
+                                &mut expand,
+                                &mut toggle,
+                                &mut screen,
+                            );
                         });
-                    ui.separator();
-                    ui.horizontal(|ui| {
-                        toggle = self.power_button(ui);
-                        expand = ui.button("Open Status").clicked();
-                    });
-                    if self.power_error {
-                        ui.label(
-                            RichText::new("Display power request failed").color(theme::STATUS_ERR),
-                        );
-                    }
                 };
                 if class == ViewportClass::Embedded {
                     let mut open = true;
@@ -703,7 +690,6 @@ impl StatusTab {
                         .show(ctx, content);
                     close |= !open;
                 } else {
-                    close |= ctx.input(|input| input.viewport().close_requested());
                     CentralPanel::default()
                         .frame(
                             Frame::none()
@@ -711,10 +697,14 @@ impl StatusTab {
                                 .inner_margin(Margin::same(12.0)),
                         )
                         .show(ctx, content);
+                    close |= ctx.input(|input| input.viewport().close_requested());
                 }
-                (close, expand, toggle)
+                (close, expand, toggle, screen)
             });
 
+        if screen {
+            self.start_clean_screen();
+        }
         if close || expand {
             self.compact = None;
             ctx.request_repaint();
@@ -849,12 +839,17 @@ fn process_row(ui: &mut Ui, process: &ProcessStats, widths: [f32; 4], selected: 
 }
 
 #[cfg(windows)]
-fn compact_position(ctx: &Context, [x, y]: [i32; 2]) -> Option<Pos2> {
+fn compact_position(ctx: &Context, anchor: Option<[i32; 2]>) -> Option<(Pos2, Vec2)> {
     use windows::Win32::Foundation::POINT;
     use windows::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     };
 
+    let [x, y] = anchor.unwrap_or_else(|| {
+        let mut pt = POINT::default();
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt) };
+        [pt.x, pt.y]
+    });
     let monitor = unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) };
     let mut info = MONITORINFO {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
@@ -870,23 +865,29 @@ fn compact_position(ctx: &Context, [x, y]: [i32; 2]) -> Option<Pos2> {
     let right = work.right as f32 / scale;
     let top = work.top as f32 / scale;
     let bottom = work.bottom as f32 / scale;
-    let width = COMPACT_SIZE[0] + 16.0;
-    let height = COMPACT_SIZE[1] + 40.0;
-    let centered_x = x as f32 / scale - width / 2.0;
-    let above = y as f32 / scale - height - 8.0;
-    let preferred_y = if above >= top {
-        above
-    } else {
-        y as f32 / scale + 8.0
-    };
-    Some(Pos2::new(
-        centered_x.clamp(left, (right - width).max(left)),
-        preferred_y.clamp(top, (bottom - height).max(top)),
+    let size = Vec2::new(
+        COMPACT_SIZE[0].min((right - left - 12.0).max(1.0)),
+        COMPACT_SIZE[1].min((bottom - top - 12.0).max(1.0)),
+    );
+    let (px, py) = anchor.map_or((right - size.x - 6.0, bottom - size.y - 6.0), |_| {
+        let py = if y as f32 / scale < (top + bottom) * 0.5 {
+            y as f32 / scale + 7.0
+        } else {
+            y as f32 / scale - size.y - 7.0
+        };
+        (x as f32 / scale - size.x * 0.5, py)
+    });
+    Some((
+        Pos2::new(
+            px.clamp(left, (right - size.x).max(left)),
+            py.clamp(top, (bottom - size.y).max(top)),
+        ),
+        size,
     ))
 }
 
 #[cfg(not(windows))]
-fn compact_position(_: &Context, _: [i32; 2]) -> Option<Pos2> {
+fn compact_position(_: &Context, _: Option<[i32; 2]>) -> Option<(Pos2, Vec2)> {
     None
 }
 

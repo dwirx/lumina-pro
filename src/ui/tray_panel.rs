@@ -1,0 +1,304 @@
+use super::*;
+use crate::backend::activity;
+use std::sync::atomic::Ordering;
+
+fn tile() -> Frame {
+    Frame::none()
+        .fill(Color32::from_rgb(34, 41, 52))
+        .rounding(8.0)
+        .inner_margin(Margin::symmetric(9.0, 6.0))
+}
+
+fn caption(ui: &mut Ui, text: impl Into<String>) {
+    ui.add(
+        egui::Label::new(
+            RichText::new(text.into())
+                .size(11.0)
+                .color(theme::TEXT_SECONDARY),
+        )
+        .truncate(),
+    );
+}
+
+fn headroom(s: &StatusSnapshot) -> Option<u8> {
+    let cpu = s.cpu_percent?;
+    let memory = memory_percent(s)?;
+    Some((100.0 - (cpu + memory) * 0.5).clamp(0.0, 100.0).round() as u8)
+}
+
+impl StatusTab {
+    pub(super) fn tray_contents(
+        &mut self,
+        ui: &mut Ui,
+        close: &mut bool,
+        expand: &mut bool,
+        toggle: &mut bool,
+        screen: &mut bool,
+    ) {
+        ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+        let snapshot = self.snapshot.as_ref();
+        ui.horizontal(|ui| {
+            ui.heading(
+                RichText::new(
+                    snapshot
+                        .and_then(headroom)
+                        .map_or_else(|| "—".into(), |n| format!("{n}%")),
+                )
+                .size(25.0)
+                .strong()
+                .color(theme::CLEANER_ACCENT_LIGHT),
+            );
+            ui.label("Headroom").on_hover_text(
+                "Average of available CPU and memory percentages in the latest sample.",
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                *close |= ui.small_button("Close").clicked();
+                self.show_freshness(ui);
+            });
+        });
+        if let Some(s) = snapshot {
+            caption(
+                ui,
+                format!("{}  ·  {} logical CPUs", s.cpu_name, s.cpu_count),
+            );
+            caption(
+                ui,
+                format!(
+                    "{}  ·  Up {}h {:02}m",
+                    s.os_name,
+                    s.uptime_secs / 3600,
+                    (s.uptime_secs / 60) % 60
+                ),
+            );
+        }
+        ui.add_space(2.0);
+        for row in [[0, 1], [2, 6], [4, 3]] {
+            ui.columns(2, |columns| {
+                for (col, index) in columns.iter_mut().zip(row) {
+                    tile().show(col, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.set_min_height(77.0);
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        let (label, color) = if index == 6 {
+                            ("Free space", STATUS_ACCENT)
+                        } else {
+                            METRICS[index]
+                        };
+                        ui.label(RichText::new(label).size(12.0).color(color).strong());
+                        if index == 6 {
+                            let space = snapshot.and_then(|s| s.system_drive);
+                            ui.label(
+                                RichText::new(
+                                    space
+                                        .map_or_else(|| "—".into(), |(free, _)| format_bytes(free)),
+                                )
+                                .size(20.0)
+                                .strong()
+                                .color(theme::TEXT_PRIMARY),
+                            );
+                            let used = space.map(|(free, total)| 1.0 - free as f32 / total as f32);
+                            ui.add_space(7.0);
+                            ui.add(
+                                egui::ProgressBar::new(used.unwrap_or_default())
+                                    .desired_height(5.0)
+                                    .fill(STATUS_ACCENT),
+                            );
+                            ui.add_space(6.0);
+                            caption(
+                                ui,
+                                space.map_or_else(
+                                    || "System drive unavailable".into(),
+                                    |(_, total)| {
+                                        format!(
+                                            "{} total · {:.0}% used",
+                                            format_bytes(total),
+                                            used.unwrap_or_default() * 100.0
+                                        )
+                                    },
+                                ),
+                            );
+                        } else {
+                            let (value, detail) = metric_text(snapshot, index);
+                            let (value, detail) = match (snapshot, index) {
+                                (Some(s), 0) if s.cpu_mhz > 0 => (
+                                    value,
+                                    format!(
+                                        "{} threads · {:.2} GHz",
+                                        s.cpu_count,
+                                        s.cpu_mhz as f64 / 1000.0
+                                    ),
+                                ),
+                                (Some(s), 1) if !s.display_adapter.is_empty() => {
+                                    (value, format!("Display: {}", s.display_adapter))
+                                }
+                                (Some(s), 3) => (
+                                    percent(s.disk_busy),
+                                    format!(
+                                        "R {} · W {}",
+                                        rate(s.disk_read_per_sec),
+                                        rate(s.disk_write_per_sec)
+                                    ),
+                                ),
+                                (Some(s), 4) => (
+                                    value,
+                                    format!(
+                                        "↑ {} · {}",
+                                        rate(s.network_up_per_sec),
+                                        s.network_label
+                                    ),
+                                ),
+                                _ => (value, detail),
+                            };
+                            ui.label(
+                                RichText::new(value)
+                                    .size(20.0)
+                                    .strong()
+                                    .color(theme::TEXT_PRIMARY),
+                            );
+                            self.draw_history(ui, if index == 3 { 8 } else { index }, color);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&detail)
+                                        .size(10.0)
+                                        .color(theme::TEXT_SECONDARY),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(detail);
+                        }
+                    });
+                }
+            });
+        }
+        tile().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            let (battery, detail) = metric_text(snapshot, 5);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Battery").color(theme::CLEANER_ACCENT_LIGHT));
+                ui.label(
+                    RichText::new(battery)
+                        .size(20.0)
+                        .strong()
+                        .color(theme::TEXT_PRIMARY),
+                );
+            });
+            caption(ui, detail);
+        });
+        let mut picked = None;
+        tile().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            let mut processes: Vec<_> = snapshot
+                .into_iter()
+                .flat_map(|s| s.processes.iter())
+                .collect();
+            processes.sort_unstable_by(|a, b| {
+                b.cpu_percent
+                    .partial_cmp(&a.cpu_percent)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then(b.memory_bytes.cmp(&a.memory_bytes))
+                    .then(a.pid.cmp(&b.pid))
+            });
+            let numeric_width = 63.0;
+            let name_width = (ui.available_width()
+                - 2.0 * (numeric_width + ui.spacing().item_spacing.x))
+                .max(50.0);
+            ui.horizontal(|ui| {
+                ui.add_sized(
+                    [name_width, 18.0],
+                    egui::Label::new(RichText::new("Top processes").strong()).halign(Align::Min),
+                );
+                for label in ["Memory", "CPU"] {
+                    ui.add_sized(
+                        [numeric_width, 18.0],
+                        egui::Label::new(RichText::new(label).small()).halign(Align::Max),
+                    );
+                }
+            });
+            for proc in processes.into_iter().take(5) {
+                ui.horizontal(|ui| {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(name_width, 20.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            let source = proc
+                                .executable
+                                .as_ref()
+                                .map(|p| crate::backend::apps::IconSource::File(p.clone(), 0));
+                            super::super::app_icons::show(ui, 16.0, &proc.name, source.as_ref());
+                            let name = ui.add_sized(
+                                [ui.available_width(), 20.0],
+                                egui::Button::new(&proc.name).frame(false).truncate(),
+                            );
+                            if name
+                                .on_hover_text(format!("{} · PID {}", proc.name, proc.pid))
+                                .clicked()
+                            {
+                                picked = Some((proc.pid, proc.started_at));
+                            }
+                        },
+                    );
+                    for value in [format_bytes(proc.memory_bytes), percent(proc.cpu_percent)] {
+                        ui.add_sized(
+                            [numeric_width, 20.0],
+                            egui::Label::new(value).halign(Align::Max),
+                        );
+                    }
+                });
+            }
+            if snapshot.map(|s| s.processes.is_empty()).unwrap_or(true) {
+                caption(ui, "Waiting for process data…");
+            }
+        });
+        if let Some(identity) = picked {
+            self.selected_process = Some(identity);
+            *expand = true;
+        }
+        ui.horizontal_wrapped(|ui| {
+            *toggle = self.power_button(ui);
+            *screen = ui.button("Clean Screen").clicked();
+            *expand |= ui.button("Open Status").clicked();
+        });
+        if self.power_error {
+            caption(ui, "Windows could not change the display power request.");
+        }
+        tile().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            caption(ui, "This session");
+            ui.columns(3, |cols| {
+                for (col, (value, label)) in cols.iter_mut().zip([
+                    (
+                        format_bytes(activity::CLEANED_BYTES.load(Ordering::Relaxed)),
+                        "Cleaned",
+                    ),
+                    (
+                        activity::REMOVED_APPS.load(Ordering::Relaxed).to_string(),
+                        "Uninstalled",
+                    ),
+                    (
+                        activity::OPTIMIZATIONS.load(Ordering::Relaxed).to_string(),
+                        "Optimized",
+                    ),
+                ]) {
+                    col.strong(value);
+                    caption(col, label);
+                }
+            });
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn headroom_requires_cpu_and_memory_samples() {
+        let mut sample = StatusSnapshot::default();
+        assert_eq!(headroom(&sample), None);
+        sample.cpu_percent = Some(20.0);
+        sample.memory_used = Some(60);
+        sample.memory_total = Some(100);
+        assert_eq!(headroom(&sample), Some(60));
+        sample.memory_total = Some(0);
+        assert_eq!(headroom(&sample), None);
+    }
+}
