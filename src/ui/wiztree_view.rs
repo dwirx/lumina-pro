@@ -1149,7 +1149,7 @@ fn render_tree_view(
 
 fn render_tree_column_header(ui: &mut Ui) {
     ui.horizontal(|ui| {
-        ui.add_space(8.0);
+        ui.add_space(ui.spacing().icon_width + 36.0);
         ui.label(
             RichText::new("Name")
                 .size(10.0)
@@ -1157,7 +1157,8 @@ fn render_tree_column_header(ui: &mut Ui) {
                 .color(theme::TEXT_MUTED),
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.add_space(8.0);
+            ui.spacing_mut().item_spacing.x = 5.0;
+            ui.add_space(4.0);
             ui.allocate_ui_with_layout(
                 Vec2::new(99.0, 14.0),
                 Layout::right_to_left(Align::Center),
@@ -1171,7 +1172,7 @@ fn render_tree_column_header(ui: &mut Ui) {
                 },
             );
             ui.allocate_ui_with_layout(
-                Vec2::new(58.0, 14.0),
+                Vec2::new(56.0, 14.0),
                 Layout::right_to_left(Align::Center),
                 |ui| {
                     ui.label(
@@ -1183,7 +1184,7 @@ fn render_tree_column_header(ui: &mut Ui) {
                 },
             );
             ui.allocate_ui_with_layout(
-                Vec2::new(46.0, 14.0),
+                Vec2::new(44.0, 14.0),
                 Layout::right_to_left(Align::Center),
                 |ui| {
                     ui.label(
@@ -1195,7 +1196,7 @@ fn render_tree_column_header(ui: &mut Ui) {
                 },
             );
             ui.allocate_ui_with_layout(
-                Vec2::new(68.0, 14.0),
+                Vec2::new(66.0, 14.0),
                 Layout::right_to_left(Align::Center),
                 |ui| {
                     ui.label(
@@ -1854,20 +1855,76 @@ fn render_map_workspace(
                 );
                 let mut pick = None;
                 egui::ScrollArea::vertical()
-                    .id_salt("map_sidebar")
-                    .max_height(h - 30.0)
+                    .id_salt(("map_sidebar", &state.current_dir, state.active_tab as u8))
+                    .max_height(ui.available_height().min(h - 30.0))
                     .show(ui, |ui| {
                         let mut row = |name: &str, path: &Path, bytes: u64, dir: bool| {
-                            let resp = ui.add_sized(
-                                [side, 35.0],
-                                egui::Button::new(format!(
-                                    "{}{} · {}",
+                            let (rect, resp) = ui.allocate_exact_size(
+                                egui::vec2(ui.available_width(), 42.0),
+                                Sense::click(),
+                            );
+                            let selected = state.selected_path.as_deref() == Some(path);
+                            if selected || resp.hovered() || resp.has_focus() {
+                                ui.painter().rect_filled(
+                                    rect,
+                                    5.0,
+                                    if selected {
+                                        theme::CLEANER_SOFT_BG
+                                    } else {
+                                        theme::SURFACE_ALT
+                                    },
+                                );
+                            }
+                            resp.widget_info(|| {
+                                egui::WidgetInfo::selected(
+                                    egui::WidgetType::SelectableLabel,
+                                    true,
+                                    selected,
                                     name,
-                                    if dir { " /" } else { "" },
-                                    format_bytes(bytes)
-                                ))
-                                .selected(state.selected_path.as_deref() == Some(path))
-                                .truncate(),
+                                )
+                            });
+                            let center = egui::pos2(rect.left() + 14.0, rect.center().y);
+                            if dir {
+                                theme::draw_folder_icon(
+                                    ui.painter(),
+                                    center,
+                                    15.0,
+                                    theme::CLEANER_ACCENT_LIGHT,
+                                );
+                                ui.painter().text(
+                                    egui::pos2(rect.right() - 8.0, center.y),
+                                    Align2::RIGHT_CENTER,
+                                    ">",
+                                    FontId::proportional(17.0),
+                                    theme::TEXT_MUTED,
+                                );
+                            } else {
+                                theme::draw_file_icon(
+                                    ui.painter(),
+                                    center,
+                                    14.0,
+                                    theme::TEXT_SECONDARY,
+                                );
+                            }
+                            let text_rect = egui::Rect::from_min_max(
+                                egui::pos2(rect.left() + 28.0, rect.top()),
+                                egui::pos2(rect.right() - 20.0, rect.bottom()),
+                            );
+                            let mut labels =
+                                ui.new_child(egui::UiBuilder::new().max_rect(text_rect).layout(
+                                    Layout::top_down(Align::Min).with_main_align(Align::Center),
+                                ));
+                            labels.spacing_mut().item_spacing.y = 0.0;
+                            labels.add(
+                                egui::Label::new(RichText::new(name).strong())
+                                    .truncate()
+                                    .selectable(false)
+                                    .sense(Sense::hover()),
+                            );
+                            labels.label(
+                                RichText::new(format_bytes(bytes))
+                                    .small()
+                                    .color(theme::TEXT_SECONDARY),
                             );
                             if resp.on_hover_text(path.display().to_string()).clicked() {
                                 pick = Some((path.to_owned(), dir));

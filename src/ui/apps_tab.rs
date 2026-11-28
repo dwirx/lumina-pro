@@ -52,6 +52,7 @@ pub struct AppsTab {
     largest_first: bool,
     sizes: Option<SizeWorker>,
     search: String,
+    startup_search: String,
     current: Option<AppIdentity>,
     selected: HashSet<LeftoverTarget>,
     confirmation: Option<Action>,
@@ -168,7 +169,7 @@ impl AppsTab {
         ui.add_enabled_ui(self.confirmation.is_none(), |ui| {
             self.toolbar(ui);
             if self.startup_open {
-                self.startup.show(ui, &self.search);
+                self.startup.show(ui, &self.startup_search);
                 return;
             }
             self.feedback(ui);
@@ -219,9 +220,17 @@ impl AppsTab {
                     self.refresh(ui.ctx());
                 }
                 ui.add(
-                    egui::TextEdit::singleline(&mut self.search)
-                        .desired_width(170.0)
-                        .hint_text("Find an app"),
+                    egui::TextEdit::singleline(if self.startup_open {
+                        &mut self.startup_search
+                    } else {
+                        &mut self.search
+                    })
+                    .desired_width(ui.available_width().clamp(60.0, 170.0))
+                    .hint_text(if self.startup_open {
+                        "Find a startup entry"
+                    } else {
+                        "Find an app"
+                    }),
                 );
             });
         });

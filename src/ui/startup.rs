@@ -116,8 +116,12 @@ impl Startup {
                 ui.spinner();
             }
         });
-        for note in &self.data.notes {
-            ui.label(note);
+        if !self.data.notes.is_empty() {
+            ui.collapsing("Startup inventory details", |ui| {
+                for note in &self.data.notes {
+                    ui.label(note);
+                }
+            });
         }
         if let Some(err) = &self.error {
             ui.colored_label(super::theme::STATUS_ERR, err);
@@ -153,95 +157,113 @@ impl Startup {
         if rows.is_empty() && self.job.is_none() {
             ui.label("No matching startup entries.");
         }
-        egui::ScrollArea::vertical().show_rows(ui, 46.0, rows.len(), |ui, range| {
+        egui::ScrollArea::vertical().show_rows(ui, 50.0, rows.len(), |ui, range| {
             for row in &rows[range] {
                 ui.push_id((&row.kind, &row.id), |ui| {
-                    ui.horizontal(|ui| {
-                        let width = ui.available_width();
-                        let (icon, _) =
-                            ui.allocate_exact_size(egui::Vec2::splat(30.0), egui::Sense::hover());
-                        ui.painter().rect_filled(icon, 6.0, super::theme::CARD_BG);
-                        if row.kind == "Service" {
-                            super::theme::draw_sliders_icon(
-                                ui.painter(),
-                                icon.center(),
-                                17.0,
-                                super::theme::TEXT_SECONDARY,
-                            );
-                        } else {
-                            super::theme::draw_monitor_icon(
-                                ui.painter(),
-                                icon.center(),
-                                17.0,
-                                super::theme::TEXT_SECONDARY,
-                            );
-                        }
-                        ui.allocate_ui_with_layout(
-                            egui::vec2((width - 95.0).max(80.0), 44.0),
-                            egui::Layout::top_down(egui::Align::Min),
+                    let (rect, _) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), 50.0),
+                        egui::Sense::hover(),
+                    );
+                    let body = rect.shrink2(egui::vec2(8.0, 0.0));
+                    let center = body.center().y;
+                    let icon = egui::Rect::from_center_size(
+                        egui::pos2(body.left() + 16.0, center),
+                        egui::Vec2::splat(32.0),
+                    );
+                    let toggle = egui::Rect::from_center_size(
+                        egui::pos2(body.right() - 20.5, center),
+                        egui::vec2(41.0, 22.0),
+                    );
+                    ui.painter().hline(
+                        rect.x_range(),
+                        rect.bottom(),
+                        (1.0, super::theme::BORDER_SUBTLE),
+                    );
+                    ui.painter().rect_filled(icon, 7.0, super::theme::CARD_BG);
+                    let draw = if row.kind == "Service" {
+                        super::theme::draw_sliders_icon
+                    } else {
+                        super::theme::draw_monitor_icon
+                    };
+                    draw(
+                        ui.painter(),
+                        icon.center(),
+                        17.0,
+                        super::theme::TEXT_SECONDARY,
+                    );
+                    let label_rect = egui::Rect::from_min_max(
+                        egui::pos2(icon.right() + 10.0, body.top()),
+                        egui::pos2(toggle.left() - 10.0, body.bottom()),
+                    );
+                    let mut labels = ui.new_child(
+                        egui::UiBuilder::new().max_rect(label_rect).layout(
+                            egui::Layout::top_down(egui::Align::Min)
+                                .with_main_align(egui::Align::Center),
+                        ),
+                    );
+                    labels.spacing_mut().item_spacing.y = 1.0;
+                    labels
+                        .add(egui::Label::new(egui::RichText::new(&row.name).strong()).truncate())
+                        .on_hover_text(&row.details);
+                    labels.label(
+                        egui::RichText::new(&row.kind)
+                            .small()
+                            .color(super::theme::TEXT_SECONDARY),
+                    );
+                    let mut switch_ui = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(toggle)
+                            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                    );
+                    let resp = switch_ui
+                        .add_enabled_ui(
+                            row.editable && self.job.is_none() && self.pending.is_none(),
                             |ui| {
-                                ui.add(
-                                    egui::Label::new(egui::RichText::new(&row.name).strong())
-                                        .truncate(),
-                                )
-                                .on_hover_text(&row.details);
-                                ui.label(
-                                    egui::RichText::new(&row.kind)
-                                        .small()
-                                        .color(super::theme::TEXT_SECONDARY),
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    egui::vec2(41.0, 22.0),
+                                    egui::Sense::click(),
                                 );
+                                resp.widget_info(|| {
+                                    egui::WidgetInfo::selected(
+                                        egui::WidgetType::Checkbox,
+                                        ui.is_enabled(),
+                                        row.enabled,
+                                        &row.name,
+                                    )
+                                });
+                                let bg = if row.enabled && ui.is_enabled() {
+                                    super::theme::STATUS_OK
+                                } else {
+                                    ui.visuals().widgets.inactive.bg_fill
+                                };
+                                ui.painter().rect_filled(rect, 11.0, bg);
+                                if resp.has_focus() {
+                                    ui.painter().rect_stroke(
+                                        rect.expand(2.0),
+                                        12.0,
+                                        ui.visuals().selection.stroke,
+                                    );
+                                }
+                                let x = if row.enabled {
+                                    rect.right() - 11.0
+                                } else {
+                                    rect.left() + 11.0
+                                };
+                                ui.painter().circle_filled(
+                                    egui::pos2(x, rect.center().y),
+                                    7.0,
+                                    egui::Color32::WHITE,
+                                );
+                                resp
                             },
-                        );
-                        let resp = ui
-                            .add_enabled_ui(
-                                row.editable && self.job.is_none() && self.pending.is_none(),
-                                |ui| {
-                                    let (rect, resp) = ui.allocate_exact_size(
-                                        egui::vec2(41.0, 22.0),
-                                        egui::Sense::click(),
-                                    );
-                                    resp.widget_info(|| {
-                                        egui::WidgetInfo::selected(
-                                            egui::WidgetType::Checkbox,
-                                            ui.is_enabled(),
-                                            row.enabled,
-                                            &row.name,
-                                        )
-                                    });
-                                    let bg = if row.enabled && ui.is_enabled() {
-                                        super::theme::STATUS_OK
-                                    } else {
-                                        ui.visuals().widgets.inactive.bg_fill
-                                    };
-                                    ui.painter().rect_filled(rect, 11.0, bg);
-                                    if resp.has_focus() {
-                                        ui.painter().rect_stroke(
-                                            rect.expand(2.0),
-                                            12.0,
-                                            ui.visuals().selection.stroke,
-                                        );
-                                    }
-                                    let x = if row.enabled {
-                                        rect.right() - 11.0
-                                    } else {
-                                        rect.left() + 11.0
-                                    };
-                                    ui.painter().circle_filled(
-                                        egui::pos2(x, rect.center().y),
-                                        7.0,
-                                        egui::Color32::WHITE,
-                                    );
-                                    resp
-                                },
-                            )
-                            .inner;
-                        if resp.clicked() {
-                            self.pending = Some((*row).clone());
-                        }
-                        if !row.reason.is_empty() {
-                            resp.on_hover_text(&row.reason);
-                        }
-                    });
+                        )
+                        .inner;
+                    if resp.clicked() {
+                        self.pending = Some((*row).clone());
+                    }
+                    if !row.reason.is_empty() {
+                        resp.on_hover_text(&row.reason);
+                    }
                 });
             }
         });
@@ -251,6 +273,68 @@ impl Startup {
 #[cfg(all(windows, test))]
 mod tests {
     use super::*;
+    #[test]
+    fn startup_names_and_switches_stay_in_their_columns() {
+        let mut startup = Startup {
+            loaded: true,
+            ..Default::default()
+        };
+        for (id, name) in ["Short", "A very long service name ".repeat(12).as_str()]
+            .iter()
+            .enumerate()
+        {
+            startup.data.entries.push(Entry {
+                kind: "Service".into(),
+                id: id.to_string(),
+                name: name.to_string(),
+                details: String::new(),
+                enabled: true,
+                editable: true,
+                reason: String::new(),
+            });
+        }
+        for width in [420.0, 720.0, 1200.0] {
+            let ctx = Context::default();
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 500.0),
+                )),
+                ..Default::default()
+            };
+            let output = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| startup.show(ui, ""));
+            });
+            let mut names = Vec::new();
+            let mut switches = Vec::new();
+            for shape in output.shapes {
+                match shape.shape {
+                    egui::Shape::Text(text)
+                        if startup
+                            .data
+                            .entries
+                            .iter()
+                            .any(|entry| entry.name == text.galley.text()) =>
+                    {
+                        names.push(egui::Rect::from_min_size(text.pos, text.galley.size()));
+                    }
+                    egui::Shape::Circle(circle) if circle.radius == 7.0 => {
+                        switches.push(circle.center)
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(names.len(), 2);
+            assert_eq!(switches.len(), 2);
+            assert_eq!(names[0].left(), names[1].left());
+            assert_eq!(switches[0].x, switches[1].x);
+            for (name, switch) in names.iter().zip(switches) {
+                assert!(name.right() < switch.x - 30.0);
+                assert!((name.center().y - switch.y).abs() < 20.0);
+            }
+        }
+    }
+
     const FIXTURE: &str = r#"
 $script:fixture=[pscustomobject]@{TaskPath='\Fixture\';TaskName='Example';Triggers=@([pscustomobject]@{CimClass=[pscustomobject]@{CimClassName='MSFT_TaskLogonTrigger'}});Actions=@([pscustomobject]@{Execute='fixture.exe'});Settings=[pscustomobject]@{Enabled=$request.initial}}
 function Get-ScheduledTask {param($TaskPath,$TaskName) $script:fixture}

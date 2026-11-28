@@ -605,26 +605,40 @@ pub fn render_treemap(
                 Color32::from_rgb(0xD6, 0xDE, 0xEB)
             };
 
-            let display_name = if block.item.is_dir {
-                format!("[{}]", block.item.name)
-            } else {
-                block.item.name.clone()
-            };
+            let show_meta = text_rect.height() >= 29.0 && text_rect.width() >= 42.0;
+            let show_icon = text_rect.height() >= 64.0 && text_rect.width() >= 84.0;
+            let title_y = text_rect.center().y
+                + if show_icon {
+                    3.0
+                } else if show_meta {
+                    -8.0
+                } else {
+                    0.0
+                };
+            let center_x = text_rect.center().x;
+            if show_icon {
+                let center = Pos2::new(center_x, title_y - 17.0);
+                if block.item.is_dir {
+                    theme::draw_folder_icon(&clipped, center, 16.0, title_col);
+                } else {
+                    theme::draw_file_icon(&clipped, center, 15.0, title_col);
+                }
+            }
+            let title_font = FontId::proportional(if show_icon { 13.0 } else { 11.0 });
             let title = fit_ascii_label(
                 &clipped,
-                &display_name,
-                FontId::proportional(11.0),
+                &block.item.name,
+                title_font.clone(),
                 text_rect.width(),
             );
             clipped.text(
-                Pos2::new(text_rect.left(), text_rect.top()),
-                Align2::LEFT_TOP,
+                Pos2::new(center_x, title_y),
+                Align2::CENTER_CENTER,
                 title,
-                FontId::proportional(11.0),
+                title_font,
                 title_col,
             );
-
-            if text_rect.height() >= 27.0 && text_rect.width() >= 42.0 {
+            if show_meta {
                 let meta = format!(
                     "{} ({:.1}%)",
                     format_bytes(block.item.size_bytes),
@@ -637,8 +651,8 @@ pub fn render_treemap(
                     text_rect.width(),
                 );
                 clipped.text(
-                    Pos2::new(text_rect.left(), text_rect.top() + 14.0),
-                    Align2::LEFT_TOP,
+                    Pos2::new(center_x, title_y + 15.0),
+                    Align2::CENTER_CENTER,
                     meta_fit,
                     FontId::proportional(10.0),
                     sub_col,
