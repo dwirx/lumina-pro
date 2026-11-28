@@ -128,6 +128,7 @@ Built for maximum Windows scanning speed and visual clarity:
 
 ### 6. Apps
 
+- The installed list shows each app's version and size. Select an app to see whether the size comes from its installer or a background measurement of its installation folder. Measurements skip linked folders. Missing or incomplete measurements appear as unavailable.
 - Review classic Windows installers, current-user Store apps, and Scoop packages. Lumina launches the registered uninstaller after confirmation and checks whether the app still appears in the inventory.
 - Review app-specific folders, AI model directories, and supported registry keys separately. Leftover items start unchecked. Files go to the Recycle Bin and supported registry keys are exported before removal.
 - Previously inventoried apps that later disappear and recognized Scoop persistence folders can be reviewed under **Leftovers**. Coverage depends on app identity and available install records.

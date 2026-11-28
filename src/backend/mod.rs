@@ -1,6 +1,7 @@
 //! Smart Windows display brightness manager aggregating WMI, DDC/CI, and
 //! Software Gamma Ramp fallback so every connected display is controllable.
 
+mod app_size;
 pub mod apps;
 pub mod audio;
 pub mod ddcci;

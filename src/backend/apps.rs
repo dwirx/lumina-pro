@@ -1,3 +1,4 @@
+pub(crate) use super::app_size::folder_bytes;
 use std::path::PathBuf;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -38,10 +39,20 @@ pub enum IconSource {
     Store(String),
 }
 
+#[derive(Clone, Copy, Debug)]
+pub enum AppSize {
+    Reported(u64),
+    Folder(u64),
+    Pending,
+    Unknown,
+}
+
 #[derive(Clone, Debug)]
 pub struct InstalledApp {
     pub identity: AppIdentity,
     pub version: String,
+    pub size: AppSize,
+    pub size_folder: Option<PathBuf>,
     pub uninstall_available: bool,
     pub icon: Option<IconSource>,
 }
@@ -171,17 +182,26 @@ mod platform {
                 if (!$displayNames.ContainsKey($family)) { $displayNames[$family] = $_.Name; $appIds[$family] = $_.AppID }
             }
         }
-        $packages = @(Get-AppxPackage -PackageTypeFilter Main,Bundle,Optional | Where-Object {
+        $installed = @(Get-AppxPackage -PackageTypeFilter Main,Bundle,Optional | Where-Object {
             !$_.IsFramework -and !$_.IsResourcePackage
-        } | Sort-Object -Property IsBundle,Version -Descending | ForEach-Object {
+        })
+        $payloads = @{}
+        $installed | Where-Object { !$_.IsBundle } | Sort-Object Version | ForEach-Object {
+            $payloads[$_.PackageFamilyName] = $_
+        }
+        $packages = @($installed | Sort-Object -Property IsBundle,Version -Descending | ForEach-Object {
             $display = $displayNames[$_.PackageFamilyName]
             if (!$display) { $display = $_.Name }
+            $payload = $payloads[$_.PackageFamilyName]
+            $version = if ($payload) { $payload.Version.ToString() } else { $_.Version.ToString() }
             [pscustomobject]@{
                 app_id = $appIds[$_.PackageFamilyName]
                 name = $display
                 family = $_.PackageFamilyName
                 full_name = $_.PackageFullName
-                version = $_.Version.ToString()
+                location = $payload.InstallLocation
+                payload_name = $payload.PackageFullName
+                version = $version
                 protected = ($_.NonRemovable -or $_.SignatureKind -eq 'System')
                 internal_name = $_.Name
             }
@@ -215,11 +235,22 @@ mod platform {
             version: String,
             uninstaller: Option<Uninstall>,
             icon: Option<IconSource>,
+            reported_kib: Option<u64>,
+            size_folder: Option<PathBuf>,
         ) -> Self {
             Self {
                 app: InstalledApp {
                     identity,
                     version,
+                    size: match reported_kib
+                        .filter(|&kib| kib > 0)
+                        .and_then(|kib| kib.checked_mul(1024))
+                    {
+                        Some(bytes) => AppSize::Reported(bytes),
+                        None if size_folder.is_some() => AppSize::Pending,
+                        None => AppSize::Unknown,
+                    },
+                    size_folder,
                     uninstall_available: uninstaller.is_some(),
                     icon,
                 },
@@ -369,20 +400,58 @@ mod platform {
             } else {
                 desktop_uninstaller(&key, &command, is_msi)
             };
+            let publisher = registry_string(&entry, "Publisher");
+            let size_folder = install_dir
+                .as_ref()
+                .filter(|path| {
+                    valid_product_component(&name) && allowed_install_dir(path, &name, &publisher)
+                })
+                .cloned();
+            let reported_kib = entry
+                .get_value::<u32, _>("EstimatedSize")
+                .ok()
+                .map(u64::from)
+                .or_else(|| entry.get_value::<u64, _>("EstimatedSize").ok());
             entries.push(Entry::new(
                 AppIdentity {
                     source,
                     key,
                     name,
-                    publisher: registry_string(&entry, "Publisher"),
+                    publisher,
                     install_dir,
                 },
-                registry_string(&entry, "DisplayVersion"),
+                desktop_version(&entry, is_msi),
                 uninstaller,
                 icon,
+                reported_kib,
+                size_folder,
             ));
         }
         Ok(entries)
+    }
+
+    fn desktop_version(entry: &RegKey, is_msi: bool) -> String {
+        let display = registry_string(entry, "DisplayVersion");
+        if !display.is_empty() {
+            return display;
+        }
+        if is_msi {
+            if let Some(version) = entry.get_value::<u32, _>("Version").ok().filter(|v| *v > 0) {
+                return format!(
+                    "{}.{}.{}",
+                    version >> 24,
+                    (version >> 16) & 255,
+                    version & 65535
+                );
+            }
+        }
+        match (
+            entry.get_value::<u32, _>("VersionMajor"),
+            entry.get_value::<u32, _>("VersionMinor"),
+        ) {
+            (Ok(major), Ok(minor)) if major != 0 || minor != 0 => format!("{major}.{minor}"),
+            _ => String::new(),
+        }
     }
 
     fn registered_icon(raw: &str) -> Option<IconSource> {
@@ -396,6 +465,8 @@ mod platform {
 
     #[derive(Deserialize)]
     struct StorePackage {
+        payload_name: Option<String>,
+        location: Option<String>,
         app_id: Option<String>,
         name: String,
         family: String,
@@ -428,6 +499,18 @@ mod platform {
                     || package
                         .internal_name
                         .eq_ignore_ascii_case("Microsoft.WindowsStore");
+                let size_folder = package
+                    .location
+                    .as_deref()
+                    .and_then(path_from_registry)
+                    .filter(|path| {
+                        path.file_name().is_some_and(|leaf| {
+                            package
+                                .payload_name
+                                .as_ref()
+                                .is_some_and(|name| leaf.eq_ignore_ascii_case(name))
+                        })
+                    });
                 let uninstaller = (!protected && valid_package_name(&package.full_name))
                     .then_some(Uninstall::Store(package.full_name));
                 Some(Entry::new(
@@ -441,6 +524,8 @@ mod platform {
                     package.version,
                     uninstaller,
                     package.app_id.map(IconSource::Store),
+                    None,
+                    size_folder,
                 ))
             })
             .collect())
@@ -528,6 +613,12 @@ mod platform {
                 package: package.clone(),
                 global,
             });
+            // Scoop's current junction normally points to a sibling version directory.
+            let size_folder = fs::canonicalize(&active).ok().filter(|path| {
+                fs::canonicalize(app.path())
+                    .ok()
+                    .is_some_and(|root| path.parent() == Some(&root))
+            });
             entries.push(Entry::new(
                 AppIdentity {
                     source,
@@ -539,6 +630,8 @@ mod platform {
                 version,
                 uninstaller,
                 icon,
+                None,
+                size_folder,
             ));
         }
         Ok(entries)
@@ -1598,6 +1691,17 @@ mod platform {
         fn enumerate_installed_apps_on_windows() {
             let inventory = enumerate(&scoop_roots());
             assert!(!inventory.entries.is_empty(), "{:?}", inventory.notices);
+            let apps: Vec<_> = inventory.entries.iter().map(|entry| &entry.app).collect();
+            eprintln!(
+                "{} versions, {} installer sizes, {} folder candidates",
+                apps.iter().filter(|app| !app.version.is_empty()).count(),
+                apps.iter()
+                    .filter(|app| matches!(app.size, AppSize::Reported(_)))
+                    .count(),
+                apps.iter()
+                    .filter(|app| matches!(app.size, AppSize::Pending))
+                    .count()
+            );
             eprintln!(
                 "Read {} installed app entries from {} complete sources",
                 inventory.entries.len(),

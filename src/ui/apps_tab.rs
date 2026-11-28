@@ -1,10 +1,15 @@
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::{
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+    Arc,
+};
 
 use egui::{Align, Align2, Button, Context, Frame, Layout, Margin, RichText, ScrollArea, Ui};
 
 use crate::backend::apps::{
-    self, AppIdentity, AppInventory, CleanupReport, IconSource, LeftoverTarget, RemovedApp,
+    self, AppIdentity, AppInventory, AppSize, CleanupReport, InstalledApp, LeftoverTarget,
+    RemovedApp,
 };
 use crate::ui::theme;
 
@@ -26,10 +31,24 @@ enum Completed {
     Cleanup(Result<(AppInventory, CleanupReport), String>),
 }
 
+struct SizeWorker {
+    results: Receiver<(usize, Option<u64>)>,
+    cancelled: Arc<AtomicBool>,
+    priority: Arc<AtomicUsize>,
+}
+
+impl Drop for SizeWorker {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+}
+
 #[derive(Default)]
 pub struct AppsTab {
     inventory: AppInventory,
     view: View,
+    largest_first: bool,
+    sizes: Option<SizeWorker>,
     search: String,
     current: Option<AppIdentity>,
     selected: HashSet<LeftoverTarget>,
@@ -42,6 +61,83 @@ pub struct AppsTab {
 }
 
 impl AppsTab {
+    fn set_inventory(&mut self, inventory: AppInventory, ctx: &Context) {
+        self.sizes = None;
+        self.inventory = inventory;
+        let mut jobs: VecDeque<_> = self
+            .inventory
+            .installed
+            .iter()
+            .enumerate()
+            .filter_map(|(i, app)| {
+                matches!(app.size, AppSize::Pending)
+                    .then(|| app.size_folder.clone().map(|path| (i, path)))
+                    .flatten()
+            })
+            .collect();
+        if jobs.is_empty() {
+            return;
+        }
+        let (tx, results) = mpsc::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let priority = Arc::new(AtomicUsize::new(usize::MAX));
+        let worker = SizeWorker {
+            results,
+            cancelled: cancelled.clone(),
+            priority: priority.clone(),
+        };
+        let ctx = ctx.clone();
+        if std::thread::Builder::new()
+            .name("app-sizes".into())
+            .spawn(move || {
+                while !cancelled.load(Ordering::Relaxed) && !jobs.is_empty() {
+                    let selected = priority.load(Ordering::Relaxed);
+                    let next = jobs.iter().position(|(i, _)| *i == selected).unwrap_or(0);
+                    let Some((i, path)) = jobs.remove(next) else {
+                        break;
+                    };
+                    let bytes = apps::folder_bytes(&path, &cancelled);
+                    if tx.send((i, bytes)).is_err() {
+                        break;
+                    }
+                    ctx.request_repaint_of(egui::ViewportId::ROOT);
+                }
+            })
+            .is_ok()
+        {
+            self.sizes = Some(worker);
+        } else {
+            for app in &mut self.inventory.installed {
+                if matches!(app.size, AppSize::Pending) {
+                    app.size = AppSize::Unknown;
+                }
+            }
+        }
+    }
+
+    fn poll_sizes(&mut self) {
+        if let Some(worker) = &self.sizes {
+            loop {
+                match worker.results.try_recv() {
+                    Ok((i, bytes)) => {
+                        self.inventory.installed[i].size =
+                            bytes.map_or(AppSize::Unknown, AppSize::Folder)
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        self.sizes = None;
+                        for app in &mut self.inventory.installed {
+                            if matches!(app.size, AppSize::Pending) {
+                                app.size = AppSize::Unknown;
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
     pub fn refresh(&mut self, ctx: &Context) {
         if self.worker.is_some() {
             return;
@@ -58,7 +154,8 @@ impl AppsTab {
         if !self.loaded {
             self.refresh(ui.ctx());
         }
-        self.poll();
+        self.poll(ui.ctx());
+        self.poll_sizes();
         ui.add_enabled_ui(self.confirmation.is_none(), |ui| {
             self.toolbar(ui);
             self.feedback(ui);
@@ -152,19 +249,23 @@ impl AppsTab {
     }
 
     fn app_list(&mut self, ui: &mut Ui) {
+        if self.view == View::Installed {
+            ui.checkbox(&mut self.largest_first, "Largest first");
+        }
         let query = self.search.trim().to_lowercase();
-        let matches = |(app, _): &(&AppIdentity, Option<&IconSource>)| {
+        let matches = |(app, entry): &(&AppIdentity, Option<&InstalledApp>)| {
             query.is_empty()
                 || app.name.to_lowercase().contains(&query)
                 || app.publisher.to_lowercase().contains(&query)
                 || app.source.label().to_lowercase().contains(&query)
+                || entry.is_some_and(|entry| entry.version.to_lowercase().contains(&query))
         };
-        let apps: Vec<_> = match self.view {
+        let mut apps: Vec<_> = match self.view {
             View::Installed => self
                 .inventory
                 .installed
                 .iter()
-                .map(|app| (&app.identity, app.icon.as_ref()))
+                .map(|app| (&app.identity, Some(app)))
                 .filter(matches)
                 .collect(),
             View::Leftovers => self
@@ -175,6 +276,14 @@ impl AppsTab {
                 .filter(matches)
                 .collect(),
         };
+        if self.view == View::Installed && self.largest_first {
+            apps.sort_by_cached_key(|(_, entry)| {
+                std::cmp::Reverse(entry.and_then(|app| match app.size {
+                    AppSize::Reported(bytes) | AppSize::Folder(bytes) => Some(bytes),
+                    _ => None,
+                }))
+            });
+        }
         if apps.is_empty() && self.worker.is_none() {
             ui.label(if !query.is_empty() {
                 "No matching apps."
@@ -189,9 +298,9 @@ impl AppsTab {
             .id_salt(("apps_list", self.view == View::Leftovers))
             .auto_shrink([false, false])
             .show_rows(ui, 44.0, apps.len(), |ui, range| {
-                for &(app, icon) in &apps[range] {
+                for &(app, entry) in &apps[range] {
                     let selected = self.current.as_ref() == Some(app);
-                    if app_row(ui, app, icon, selected) {
+                    if app_row(ui, app, entry, selected) {
                         self.current = Some(app.clone());
                         self.selected.clear();
                     }
@@ -209,15 +318,19 @@ impl AppsTab {
         };
         match self.view {
             View::Installed => {
-                let Some(entry) = self
+                let Some((index, entry)) = self
                     .inventory
                     .installed
                     .iter()
-                    .find(|entry| entry.identity == *app)
+                    .enumerate()
+                    .find(|(_, entry)| entry.identity == *app)
                 else {
                     return;
                 };
-                info_card(ui, &entry.identity, &entry.version, entry.icon.as_ref());
+                if let Some(worker) = &self.sizes {
+                    worker.priority.store(index, Ordering::Relaxed);
+                }
+                info_card(ui, &entry.identity, Some(entry));
                 if entry.uninstall_available {
                     if ui
                         .add_enabled(self.worker.is_none(), Button::new("Uninstall…"))
@@ -339,7 +452,7 @@ impl AppsTab {
         }
     }
 
-    fn poll(&mut self) {
+    fn poll(&mut self, ctx: &Context) {
         let Some(worker) = &self.worker else { return };
         let result = match worker.try_recv() {
             Ok(result) => result,
@@ -356,7 +469,7 @@ impl AppsTab {
         self.worker = None;
         self.selected.clear();
         match result {
-            Completed::Refresh(inventory) => self.inventory = inventory,
+            Completed::Refresh(inventory) => self.set_inventory(inventory, ctx),
             Completed::Uninstall(Ok((inventory, message))) => {
                 if let Some(current) = &self.current {
                     if inventory
@@ -367,7 +480,7 @@ impl AppsTab {
                         self.view = View::Leftovers;
                     }
                 }
-                self.inventory = inventory;
+                self.set_inventory(inventory, ctx);
                 self.message = Some((message, false));
             }
             Completed::Cleanup(Ok((inventory, report))) => {
@@ -378,7 +491,7 @@ impl AppsTab {
                     ),
                     false,
                 ));
-                self.inventory = inventory;
+                self.set_inventory(inventory, ctx);
                 self.cleanup_report = Some(report);
             }
             Completed::Uninstall(Err(error)) | Completed::Cleanup(Err(error)) => {
@@ -405,7 +518,28 @@ impl AppsTab {
     }
 }
 
-fn app_row(ui: &mut Ui, app: &AppIdentity, icon: Option<&IconSource>, selected: bool) -> bool {
+fn size_label(size: AppSize) -> String {
+    match size {
+        AppSize::Reported(bytes) | AppSize::Folder(bytes) => crate::types::format_bytes(bytes),
+        AppSize::Pending => "Measuring…".into(),
+        AppSize::Unknown => "Unavailable".into(),
+    }
+}
+
+fn version_label(entry: &InstalledApp) -> &str {
+    if entry.version.trim().is_empty() {
+        "Unavailable"
+    } else {
+        &entry.version
+    }
+}
+
+fn app_row(ui: &mut Ui, app: &AppIdentity, entry: Option<&InstalledApp>, selected: bool) -> bool {
+    let subtitle = entry.map_or_else(
+        || app.source.label().to_owned(),
+        |e| format!("{} · Version {}", app.source.label(), version_label(e)),
+    );
+    let size = entry.map(|e| size_label(e.size));
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 44.0), egui::Sense::click());
     response.widget_info(|| {
@@ -413,7 +547,12 @@ fn app_row(ui: &mut Ui, app: &AppIdentity, icon: Option<&IconSource>, selected: 
             egui::WidgetType::SelectableLabel,
             true,
             selected,
-            format!("{} · {}", app.name, app.source.label()),
+            format!(
+                "{} · {} · {}",
+                app.name,
+                subtitle,
+                size.as_deref().unwrap_or_default()
+            ),
         )
     });
     let painter = ui.painter_at(rect);
@@ -429,24 +568,37 @@ fn app_row(ui: &mut Ui, app: &AppIdentity, icon: Option<&IconSource>, selected: 
         egui::pos2(rect.left() + 23.0, rect.center().y),
         egui::Vec2::splat(28.0),
     );
-    super::app_icons::paint(ui, tile, &app.name, icon);
+    super::app_icons::paint(ui, tile, &app.name, entry.and_then(|e| e.icon.as_ref()));
     let label_x = tile.right() + 9.0;
+    let mut right = rect.right() - 8.0;
+    if let Some(size) = &size {
+        let drawn = painter.text(
+            egui::pos2(right, rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            size,
+            egui::FontId::proportional(12.0),
+            theme::TEXT_PRIMARY,
+        );
+        right = drawn.left() - 8.0;
+    }
     for (label, offset, size, color) in [
         (&*app.name, 5.0, 14.0, theme::TEXT_PRIMARY),
-        (app.source.label(), 24.0, 11.0, theme::TEXT_SECONDARY),
+        (subtitle.as_str(), 24.0, 11.0, theme::TEXT_SECONDARY),
     ] {
         let text = egui::WidgetText::from(RichText::new(label).size(size)).into_galley(
             ui,
             Some(egui::TextWrapMode::Truncate),
-            (rect.right() - label_x - 8.0).max(1.0),
+            (right - label_x).max(1.0),
             egui::TextStyle::Body,
         );
         painter.galley(egui::pos2(label_x, rect.top() + offset), text, color);
     }
-    response.on_hover_text(&app.name).clicked()
+    response
+        .on_hover_text(format!("{}\n{}", app.name, subtitle))
+        .clicked()
 }
 
-fn info_card(ui: &mut Ui, app: &AppIdentity, version: &str, icon: Option<&IconSource>) {
+fn info_card(ui: &mut Ui, app: &AppIdentity, entry: Option<&InstalledApp>) {
     Frame::none()
         .fill(theme::CARD_BG)
         .rounding(theme::CARD_ROUNDING)
@@ -454,17 +606,28 @@ fn info_card(ui: &mut Ui, app: &AppIdentity, version: &str, icon: Option<&IconSo
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                super::app_icons::show(ui, 34.0, &app.name, icon);
+                super::app_icons::show(ui, 34.0, &app.name, entry.and_then(|e| e.icon.as_ref()));
                 ui.heading(&app.name);
             });
             let mut details = app.source.label().to_owned();
-            for field in [&app.publisher, version] {
-                if !field.is_empty() {
-                    details.push_str(" · ");
-                    details.push_str(field);
-                }
-            }
+            if !app.publisher.is_empty() {details.push_str(" · ");details.push_str(&app.publisher);}
             ui.label(RichText::new(details).color(theme::TEXT_SECONDARY));
+            if let Some(entry) = entry {
+                ui.separator();
+                egui::Grid::new("installed_app_metadata").spacing([18.0, 5.0]).show(ui, |ui| {
+                    ui.label("Version");
+                    ui.add(egui::Label::new(version_label(entry)).selectable(true).wrap());
+                    ui.end_row();
+                    let label = match entry.size {
+                        AppSize::Reported(_) => "Installer estimate",
+                        AppSize::Folder(_) | AppSize::Pending => "Install folder size",
+                        AppSize::Unknown => "Install size",
+                    };
+                    ui.label(label);
+                    ui.label(size_label(entry.size)).on_hover_text("Folder sizes count regular files in the installation folder and skip linked folders. Unavailable sizes could not be determined.");
+                    ui.end_row();
+                });
+            }
             if let Some(path) = &app.install_dir {
                 ui.add(
                     egui::Label::new(path.display().to_string())
@@ -482,7 +645,7 @@ fn leftover_details(
     selected: &mut HashSet<LeftoverTarget>,
     ready: bool,
 ) -> bool {
-    info_card(ui, &app.identity, "", None);
+    info_card(ui, &app.identity, None);
     ui.label("Select items to remove. Review folders for settings, downloads, and AI models you want to keep.");
     ui.add_space(4.0);
     let height = (ui.available_height() - 38.0).max(66.0);
