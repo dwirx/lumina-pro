@@ -18,6 +18,9 @@ use super::theme;
 #[path = "tray_panel.rs"]
 mod tray_panel;
 
+#[path = "clean_screen.rs"]
+mod clean_screen;
+
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 const HISTORY_LENGTH: usize = 30;
 const COMPACT_SIZE: [f32; 2] = [365.0, 714.0];
@@ -156,7 +159,7 @@ pub struct StatusTab {
     descending: bool,
     selected_process: Option<(u32, Option<u64>)>,
     compact: Option<ViewportBuilder>,
-    clean_screen: Option<Instant>,
+    clean_screen: Option<clean_screen::Session>,
     keep_screen_on: bool,
     power_error: bool,
     power_pending: bool,
@@ -164,6 +167,7 @@ pub struct StatusTab {
 
 impl StatusTab {
     pub fn new(ctx: Context) -> Self {
+        clean_screen::install_font(&ctx);
         let tray = StatusTray::new(ctx.clone());
         Self::with_tray(ctx, tray)
     }
@@ -793,7 +797,7 @@ impl StatusTab {
 
     fn start_clean_screen(&mut self) {
         self.compact = None;
-        self.clean_screen = Some(Instant::now());
+        self.clean_screen = Some(clean_screen::Session::new());
     }
 
     pub fn render_auxiliary(&mut self, ctx: &Context) -> bool {
@@ -856,7 +860,7 @@ impl StatusTab {
     }
 
     fn render_clean_screen(&mut self, ctx: &Context) {
-        let Some(start) = self.clean_screen else {
+        let Some(session) = self.clean_screen.as_mut() else {
             return;
         };
         let builder = ViewportBuilder::default()
@@ -872,26 +876,14 @@ impl StatusTab {
                 if class == ViewportClass::Embedded {
                     return true;
                 }
-                ctx.set_cursor_icon(egui::CursorIcon::None);
-                CentralPanel::default()
-                    .frame(Frame::none().fill(Color32::BLACK))
-                    .show(ctx, |ui| {
-                        let hint_duration = Duration::from_secs(3);
-                        if start.elapsed() < hint_duration {
-                            ui.centered_and_justified(|ui| {
-                                ui.label(
-                                    RichText::new("Press Esc or Alt+F4 to exit Clean Screen")
-                                        .color(Color32::GRAY),
-                                );
-                            });
-                            ctx.request_repaint_after(
-                                hint_duration.saturating_sub(start.elapsed()),
-                            );
-                        }
-                    });
-                ctx.input(|input| {
-                    input.key_pressed(Key::Escape) || input.viewport().close_requested()
-                })
+                let finished = CentralPanel::default()
+                    .frame(Frame::none().fill(Color32::from_rgb(12, 13, 12)))
+                    .show(ctx, |ui| session.show(ui, Instant::now()))
+                    .inner;
+                finished
+                    || ctx.input(|input| {
+                        input.key_pressed(Key::Escape) || input.viewport().close_requested()
+                    })
             },
         );
         if close {

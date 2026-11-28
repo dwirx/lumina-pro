@@ -129,7 +129,7 @@ Built for maximum Windows scanning speed and visual clarity:
 - Open **Status** with `Ctrl+3` or `--tab status`. The charts update about once per second and show up to 30 samples. Disk shows read and write rates, and Network shows download and upload rates. Readings depend on the available Windows counters and hardware.
 - Search processes by name, PID, or executable path, click a column to sort, and select a process to see its executable, parent process, and uptime when Windows makes those details available.
 - Left-click the Lumina notification-area icon or choose **Tray panel** in Status to open the live monitor. It shows CPU and GPU activity, memory, free space on the Windows drive, network traffic, disk activity, battery, and the five busiest processes. Select a process for details. Session counters track completed maintenance until Lumina exits. Right-click for **Open Status**, **Keep Screen On**, **Clean Screen**, and **Quit**. The runner animates faster as CPU load rises. Minimizing the main window keeps the tray active.
-- **Keep Screen On** keeps the display awake while Lumina is running. **Clean Screen** opens a black fullscreen window. Press `Esc` or `Alt+F4` to exit.
+- **Keep Screen On** keeps the display awake while Lumina is running. **Clean Screen** opens a dark fullscreen overlay with a quote and a 90-second countdown. Hold **Hold to Exit** for 1.5 seconds, press `Esc`, or use `Alt+F4` to leave early.
 
 ### 6. Apps
 
