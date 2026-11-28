@@ -20,6 +20,8 @@ enum WorkerEvent {
 
 #[derive(Default)]
 pub struct OptimizeTab {
+    mercury: Option<egui::TextureHandle>,
+    reviewing: bool,
     preview: Option<OptimizePreview>,
     worker: Option<Receiver<WorkerEvent>>,
     preview_requested: bool,
@@ -40,6 +42,7 @@ impl OptimizeTab {
         if self.worker.is_some() || self.pending_plan.is_some() {
             return;
         }
+        self.reviewing = true;
         self.preview_requested = true;
         self.preview = None;
         self.selected_startup.clear();
@@ -118,14 +121,125 @@ impl OptimizeTab {
         }
     }
 
+    pub fn on_landing(&self) -> bool {
+        !self.reviewing
+    }
+
+    fn landing(&mut self, ui: &mut Ui) -> bool {
+        let area = ui.max_rect();
+        let mut background = egui::Mesh::default();
+        for (point, color) in [
+            (area.left_top(), egui::Color32::from_rgb(56, 52, 49)),
+            (area.right_top(), egui::Color32::from_rgb(56, 52, 49)),
+            (area.right_center(), egui::Color32::from_rgb(39, 37, 37)),
+            (area.left_center(), egui::Color32::from_rgb(39, 37, 37)),
+        ] {
+            background.colored_vertex(point, color);
+        }
+        background.add_triangle(0, 1, 2);
+        background.add_triangle(0, 2, 3);
+        ui.painter().add(background);
+        let scale = (area.height() / 670.0)
+            .min(area.width() / 340.0)
+            .clamp(0.35, 1.0);
+        let diameter = 244.0 * scale;
+        let gap = 65.0 * scale;
+        let button_height = 48.0 * scale;
+        let caption_height = 46.0 * scale;
+        let button_gap = 32.0 * scale;
+        let block_height = diameter + gap + caption_height + button_gap + button_height;
+        let x = area.center().x;
+        let y = area.top() + (area.height() - block_height).max(0.0) * 0.55;
+        let texture = self.mercury.get_or_insert_with(|| {
+            let bitmap = image::load_from_memory(include_bytes!("assets/mercury.png"))
+                .expect("bundled Mercury image")
+                .to_rgba8();
+            ui.ctx().load_texture(
+                "Mercury",
+                egui::ColorImage::from_rgba_unmultiplied(
+                    [bitmap.width() as usize, bitmap.height() as usize],
+                    bitmap.as_raw(),
+                ),
+                egui::TextureOptions::LINEAR,
+            )
+        });
+        let planet = egui::Rect::from_center_size(
+            egui::pos2(x, y + diameter * 0.5),
+            egui::Vec2::splat(diameter),
+        );
+        ui.painter().image(
+            texture.id(),
+            planet,
+            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+            egui::Color32::WHITE,
+        );
+        let serif = egui::FontFamily::Name("clean-serif".into());
+        let family = if ui.fonts(|fonts| fonts.families().contains(&serif)) {
+            serif
+        } else {
+            egui::FontFamily::Proportional
+        };
+        let caption_y = planet.bottom() + gap;
+        for (line, offset) in [
+            ("Closest to the sun, swiftest in flight.", 0.0),
+            (
+                "The lightest touch, and nothing stalls.",
+                caption_height * 0.5,
+            ),
+        ] {
+            ui.painter().text(
+                egui::pos2(x, caption_y + offset),
+                egui::Align2::CENTER_TOP,
+                line,
+                egui::FontId::new((15.0 * scale).max(10.0), family.clone()),
+                egui::Color32::from_rgb(218, 214, 210),
+            );
+        }
+        let button = egui::Rect::from_center_size(
+            egui::pos2(
+                x,
+                caption_y + caption_height + button_gap + button_height * 0.5,
+            ),
+            egui::vec2((236.0 * scale).min(area.width()), button_height),
+        );
+        ui.put(
+            button,
+            egui::Button::new(
+                RichText::new("Optimize")
+                    .strong()
+                    .color(egui::Color32::from_gray(25)),
+            )
+            .fill(egui::Color32::WHITE)
+            .rounding(button_height / 2.0),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("Preview maintenance actions")
+        .clicked()
+    }
+
     pub fn show(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         self.poll(&ctx);
+        if self.on_landing() {
+            if self.landing(ui) {
+                self.refresh(&ctx);
+            }
+            return;
+        }
         if !self.preview_requested {
             self.refresh(&ctx);
         }
 
         ui.horizontal(|ui| {
+            if ui
+                .add_enabled(
+                    self.worker.is_none() && self.pending_plan.is_none(),
+                    egui::Button::new("Back"),
+                )
+                .clicked()
+            {
+                self.reviewing = false;
+            }
             ui.heading("Mercury Optimize");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let action_available = self.worker.is_none() && self.pending_plan.is_none();
@@ -429,8 +543,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mercury_landing_centers_the_caption_and_action_without_starting_maintenance() {
+        let mut tab = OptimizeTab::default();
+        let ctx = Context::default();
+        for (width, height) in [(420.0, 350.0), (720.0, 500.0), (1202.0, 700.0)] {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, height),
+                )),
+                ..Default::default()
+            };
+            let output = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| tab.show(ui));
+            });
+            let labels: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) => {
+                        Some((text.galley.text(), text.pos, text.galley.size()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(labels.len(), 3);
+            assert_eq!(labels[2].0, "Optimize");
+            for (_, pos, size) in &labels {
+                assert!((pos.x + size.x * 0.5 - width * 0.5).abs() < 2.0);
+                assert!(pos.y + size.y <= height);
+            }
+            assert!(labels
+                .windows(2)
+                .all(|pair| pair[0].1.y + pair[0].2.y < pair[1].1.y));
+            assert!(tab.on_landing() && !tab.preview_requested);
+        }
+    }
+
+    #[test]
     fn optimize_sections_fit_narrow_and_wide_windows() {
         let mut tab = OptimizeTab {
+            reviewing: true,
             preview_requested: true,
             preview: Some(OptimizePreview {
                 elevated: false,

@@ -3481,6 +3481,7 @@ dependencies = [
  "clap",
  "eframe",
  "egui",
+ "image",
  "rayon",
  "serde",
  "serde_json",
