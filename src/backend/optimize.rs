@@ -355,14 +355,15 @@ if ($json) { $request = $json | ConvertFrom-Json }
                             ));
                             continue;
                         }
-                        let input =
-                            serde_json::to_value(requested).map_err(|error| error.to_string());
-                        let result = input.and_then(|input| {
-                            powershell::<OperationResult>(
-                                &[STORAGE_FUNCTIONS, RETRIM],
-                                Some(&input),
-                            )
+                        let input = serde_json::json!({
+                            "identity": requested.identity,
+                            "letter": requested.letter,
+                            "interval_seconds": RETRIM_INTERVAL_DAYS * SECONDS_PER_DAY,
                         });
+                        let result = powershell::<OperationResult>(
+                            &[STORAGE_FUNCTIONS, RETRIM],
+                            Some(&input),
+                        );
                         match result {
                             Ok(result) => {
                                 if result.outcome == Outcome::Completed {
@@ -863,6 +864,12 @@ $label = 'SSD retrim ' + $request.letter
 $result = @{ label = $label; outcome = 'Skipped'; detail = 'The selected volume could no longer be verified as a fixed SSD.' }
 $volumes = @(Get-FixedSsdVolumes | Where-Object { $_.identity -ceq $request.identity -and $_.letter -ceq $request.letter })
 if ($volumes.Count -eq 1) {
+    $last = Get-RecentWindowsOptimization
+    if ($null -ne $last -and ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - $last) -lt $request.interval_seconds) {
+        $result.detail = 'Windows maintenance started or completed recently. Retrim is no longer due.'
+        ConvertTo-Json -InputObject $result -Compress
+        return
+    }
     Optimize-Volume -InputObject $volumes[0].volume -ReTrim -ErrorAction Stop | Out-Null
     $result.outcome = 'Completed'
     $result.detail = 'Windows completed the retrim.'
@@ -892,6 +899,19 @@ ConvertTo-Json -InputObject ('Windows image health: ' + $result.ImageHealthState
                 IMAGE_CHECK_INTERVAL_DAYS
             ));
             assert!(due(Some(last), last + interval, IMAGE_CHECK_INTERVAL_DAYS));
+        }
+
+        #[test]
+        fn a_recent_windows_run_skips_retrim_at_execution() {
+            let fixture = r#"
+function Get-FixedSsdVolumes { [pscustomobject]@{identity='fixture';letter='T:';volume='fixture'} }
+function Get-RecentWindowsOptimization { [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() }
+function Optimize-Volume { throw 'Unexpected retrim' }
+"#;
+            let input = serde_json::json!({"identity":"fixture", "letter":"T:", "interval_seconds":RETRIM_INTERVAL_DAYS * SECONDS_PER_DAY});
+            let result: OperationResult = powershell(&[fixture, RETRIM], Some(&input)).unwrap();
+            assert!(result.outcome == Outcome::Skipped);
+            assert!(result.detail.contains("no longer due"));
         }
 
         #[test]

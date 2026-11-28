@@ -126,7 +126,7 @@ impl OptimizeTab {
         }
 
         ui.horizontal(|ui| {
-            ui.heading("Optimize");
+            ui.heading("Mercury Optimize");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let action_available = self.worker.is_none() && self.pending_plan.is_none();
                 if ui
@@ -159,48 +159,58 @@ impl OptimizeTab {
         }
 
         if let Some(preview) = &self.preview {
-            let selected = self.selection(preview);
-            if ui
-                .add_enabled(
-                    !busy && self.pending_plan.is_none() && !selected.is_empty(),
-                    egui::Button::new("Review selected actions"),
-                )
-                .clicked()
-            {
-                self.pending_plan = Some(selected);
-            }
+            let plan = self.selection(preview);
+            let count = usize::from(plan.restart_shell)
+                + usize::from(plan.refresh_icons)
+                + usize::from(plan.flush_dns)
+                + plan.startup.len()
+                + plan.trim_volumes.len()
+                + usize::from(plan.check_image);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!("{count} selected"));
+                if ui
+                    .add_enabled(
+                        !busy && self.pending_plan.is_none() && !plan.is_empty(),
+                        egui::Button::new("Review selection"),
+                    )
+                    .clicked()
+                {
+                    self.pending_plan = Some(plan);
+                }
+            });
+            ui.add_space(6.0);
         }
 
         ScrollArea::vertical()
             .id_salt("optimize_options")
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                self.show_results(ui);
                 if self.preview.is_some() {
                     ui.add_enabled_ui(!busy && self.pending_plan.is_none(), |ui| {
                         self.show_options(ui)
                     });
                 }
-                self.show_results(ui);
             });
 
         self.confirm(&ctx);
     }
 
     fn show_options(&mut self, ui: &mut Ui) {
+        if ui.available_width() >= 760.0 {
+            ui.columns(2, |columns| {
+                self.refresh_options(&mut columns[0]);
+                self.maintenance_options(&mut columns[1]);
+            });
+        } else {
+            self.refresh_options(ui);
+            ui.add_space(8.0);
+            self.maintenance_options(ui);
+        }
+        ui.add_space(8.0);
         let Some(preview) = &self.preview else { return };
         panel(ui).show(ui, |ui| {
-            ui.strong("Windows refresh");
-            ui.checkbox(&mut self.restart_shell, "Restart Start and Search")
-                .on_hover_text(
-                    "Windows relaunches these hosts as needed in the current user's session.",
-                );
-            ui.checkbox(&mut self.refresh_icons, "Refresh icon cache");
-            ui.checkbox(&mut self.flush_dns, "Refresh DNS cache");
-        });
-        ui.add_space(8.0);
-
-        panel(ui).show(ui, |ui| {
-            ui.strong("Broken startup entries");
+            section_heading(ui, "Broken startup entries", theme::draw_folder_icon);
             if let Some(error) = &preview.startup_error {
                 ui.colored_label(theme::STATUS_ERR, error);
             } else if preview.startup.is_empty() {
@@ -226,31 +236,62 @@ impl OptimizeTab {
                 }
             }
         });
-        ui.add_space(8.0);
+    }
 
+    fn refresh_options(&mut self, ui: &mut Ui) {
         panel(ui).show(ui, |ui| {
-            ui.strong("Scheduled maintenance");
-            ui.label(if preview.elevated {
-                "Administrator access active"
-            } else {
-                "Standard user access"
-            });
-            ui.add_enabled(
+            section_heading(ui, "Windows refresh", theme::draw_monitor_icon);
+            action_row(
+                ui,
+                &mut self.restart_shell,
+                "Restart Start menu and Search",
+                "Windows reopens the hosts as needed in your session.",
+                true,
+            );
+            ui.separator();
+            action_row(
+                ui,
+                &mut self.refresh_icons,
+                "Refresh icon cache",
+                "Ask Explorer to reload file and application icons.",
+                true,
+            );
+            ui.separator();
+            action_row(
+                ui,
+                &mut self.flush_dns,
+                "Refresh DNS cache",
+                "Clear locally cached network address lookups.",
+                true,
+            );
+        });
+    }
+
+    fn maintenance_options(&mut self, ui: &mut Ui) {
+        let Some(preview) = &self.preview else { return };
+        panel(ui).show(ui, |ui| {
+            section_heading(ui, "Scheduled maintenance", theme::draw_drive_icon);
+            action_row(
+                ui,
+                &mut self.retrim,
+                "Retrim SSDs",
+                &format!(
+                    "{} · Every {RETRIM_INTERVAL_DAYS} days",
+                    preview.trim_status
+                ),
                 !preview.trim_volumes.is_empty(),
-                egui::Checkbox::new(&mut self.retrim, "Retrim due SSDs"),
             );
-            ui.small(format!(
-                "{} · every {RETRIM_INTERVAL_DAYS} days",
-                preview.trim_status
-            ));
-            ui.add_enabled(
+            ui.separator();
+            action_row(
+                ui,
+                &mut self.check_image,
+                "Check Windows image",
+                &format!(
+                    "{} · Every {IMAGE_CHECK_INTERVAL_DAYS} days",
+                    preview.image_status
+                ),
                 preview.image_due,
-                egui::Checkbox::new(&mut self.check_image, "Check Windows image"),
             );
-            ui.small(format!(
-                "{} · every {IMAGE_CHECK_INTERVAL_DAYS} days",
-                preview.image_status
-            ));
             if !preview.elevated
                 && cfg!(windows)
                 && ui.button("Open Optimize as administrator").clicked()
@@ -292,7 +333,10 @@ impl OptimizeTab {
         egui::Window::new("Confirm Optimize")
             .open(&mut open)
             .collapsible(false)
-            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .vscroll(true)
+            .max_height(ctx.screen_rect().height() * 0.75)
+            .resizable(true)
             .show(ctx, |ui| {
                 if plan.restart_shell {
                     ui.label("Restart Start and Search for this Windows user");
@@ -348,10 +392,95 @@ impl OptimizeTab {
     }
 }
 
+type SectionIcon = fn(&egui::Painter, egui::Pos2, f32, egui::Color32);
+
+fn section_heading(ui: &mut Ui, title: &str, icon: SectionIcon) {
+    ui.set_min_width(ui.available_width());
+    ui.horizontal(|ui| {
+        let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(22.0), egui::Sense::hover());
+        icon(ui.painter(), rect.center(), 18.0, theme::ACCENT_LIGHT);
+        ui.strong(title);
+    });
+    ui.add_space(5.0);
+}
+
+fn action_row(ui: &mut Ui, selected: &mut bool, name: &str, detail: &str, available: bool) {
+    ui.add_enabled(
+        available,
+        egui::Checkbox::new(selected, RichText::new(name).strong()),
+    );
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.add_space(ui.spacing().icon_width + ui.spacing().icon_spacing);
+        ui.add(egui::Label::new(RichText::new(detail).small().color(theme::TEXT_SECONDARY)).wrap());
+    });
+}
+
 fn panel(ui: &Ui) -> Frame {
     Frame::none()
         .fill(theme::CARD_BG)
         .rounding(Rounding::same(10.0))
         .inner_margin(Margin::same(12.0))
         .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn optimize_sections_fit_narrow_and_wide_windows() {
+        let mut tab = OptimizeTab {
+            preview_requested: true,
+            preview: Some(OptimizePreview {
+                elevated: false,
+                backup_directory: None,
+                startup: Vec::new(),
+                startup_error: None,
+                trim_volumes: Vec::new(),
+                trim_status: "Administrator access required for eligibility checks".into(),
+                image_due: false,
+                image_status: "Administrator access required for eligibility checks".into(),
+            }),
+            ..Default::default()
+        };
+        let ctx = Context::default();
+        for width in [420.0, 720.0, 900.0, 1200.0] {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 850.0),
+                )),
+                ..Default::default()
+            };
+            let output = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| tab.show(ui));
+            });
+            let headings: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(t)
+                        if [
+                            "Windows refresh",
+                            "Scheduled maintenance",
+                            "Broken startup entries",
+                        ]
+                        .contains(&t.galley.text()) =>
+                    {
+                        assert!(t.pos.x + t.galley.size().x <= width);
+                        Some(t.pos)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(headings.len(), 3);
+            if width >= 900.0 {
+                assert!((headings[0].y - headings[1].y).abs() < 1.0);
+            } else {
+                assert!((headings[0].x - headings[1].x).abs() < 1.0);
+                assert!(headings[1].y > headings[0].y);
+            }
+        }
+    }
 }
