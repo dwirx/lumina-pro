@@ -25,6 +25,7 @@ pub struct Startup {
     job: Option<Receiver<Result<Inventory, String>>>,
     loaded: bool,
     filter: usize,
+    enabled_filter: Option<bool>,
     pending: Option<Entry>,
     error: Option<String>,
 }
@@ -87,9 +88,13 @@ impl Startup {
                 Err(TryRecvError::Empty) => {}
             }
         }
-        ui.horizontal_wrapped(|ui| {
+        ui.horizontal(|ui| {
             ui.heading("Startup");
-            ui.label(self.data.entries.len().to_string());
+            if self.job.is_some() {
+                ui.spinner();
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
             egui::ComboBox::from_id_salt("startup_source")
                 .selected_text(["All sources", "Scheduled tasks", "Services"][self.filter])
                 .show_ui(ui, |ui| {
@@ -98,6 +103,21 @@ impl Startup {
                         .enumerate()
                     {
                         ui.selectable_value(&mut self.filter, i, *label);
+                    }
+                });
+            egui::ComboBox::from_id_salt("startup_state")
+                .selected_text(match self.enabled_filter {
+                    Some(true) => "Enabled",
+                    Some(false) => "Disabled",
+                    None => "All states",
+                })
+                .show_ui(ui, |ui| {
+                    for (value, label) in [
+                        (None, "All states"),
+                        (Some(true), "Enabled"),
+                        (Some(false), "Disabled"),
+                    ] {
+                        ui.selectable_value(&mut self.enabled_filter, value, label);
                     }
                 });
             if self
@@ -111,9 +131,6 @@ impl Startup {
                     Ok(()) => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
                     Err(e) => self.error = Some(e.to_string()),
                 }
-            }
-            if self.job.is_some() {
-                ui.spinner();
             }
         });
         if !self.data.notes.is_empty() {
@@ -149,11 +166,21 @@ impl Startup {
             .iter()
             .filter(|e| {
                 (self.filter == 0 || (e.kind == "Service") == (self.filter == 2))
+                    && self
+                        .enabled_filter
+                        .is_none_or(|enabled| enabled == e.enabled)
                     && (query.is_empty()
                         || e.name.to_lowercase().contains(&query)
                         || e.details.to_lowercase().contains(&query))
             })
             .collect();
+        if !self.data.entries.is_empty() {
+            ui.weak(format!(
+                "Showing {} of {} entries",
+                rows.len(),
+                self.data.entries.len()
+            ));
+        }
         if rows.is_empty() && self.job.is_none() {
             ui.label("No matching startup entries.");
         }
@@ -231,11 +258,16 @@ impl Startup {
                                         &row.name,
                                     )
                                 });
-                                let bg = if row.enabled && ui.is_enabled() {
-                                    super::theme::STATUS_OK
-                                } else {
-                                    ui.visuals().widgets.inactive.bg_fill
-                                };
+                                let progress = ui.ctx().animate_bool(
+                                    ui.make_persistent_id(("startup_enabled", &row.kind, &row.id)),
+                                    row.enabled,
+                                );
+                                let bg = ui
+                                    .visuals()
+                                    .widgets
+                                    .inactive
+                                    .bg_fill
+                                    .lerp_to_gamma(super::theme::STATUS_OK, progress);
                                 ui.painter().rect_filled(rect, 11.0, bg);
                                 if resp.has_focus() {
                                     ui.painter().rect_stroke(
@@ -244,11 +276,10 @@ impl Startup {
                                         ui.visuals().selection.stroke,
                                     );
                                 }
-                                let x = if row.enabled {
-                                    rect.right() - 11.0
-                                } else {
-                                    rect.left() + 11.0
-                                };
+                                let x = egui::lerp(
+                                    (rect.left() + 11.0)..=(rect.right() - 11.0),
+                                    progress,
+                                );
                                 ui.painter().circle_filled(
                                     egui::pos2(x, rect.center().y),
                                     7.0,
@@ -262,7 +293,7 @@ impl Startup {
                         self.pending = Some((*row).clone());
                     }
                     if !row.reason.is_empty() {
-                        resp.on_hover_text(&row.reason);
+                        resp.on_disabled_hover_text(&row.reason);
                     }
                 });
             }
@@ -332,6 +363,49 @@ mod tests {
                 assert!(name.right() < switch.x - 30.0);
                 assert!((name.center().y - switch.y).abs() < 20.0);
             }
+        }
+    }
+
+    #[test]
+    fn startup_filters_combine_with_search_and_report_the_visible_count() {
+        let mut startup = Startup {
+            loaded: true,
+            filter: 2,
+            enabled_filter: Some(false),
+            ..Default::default()
+        };
+        for (name, kind, enabled) in [
+            ("Sample disabled", "Service", false),
+            ("Sample running", "Service", true),
+            ("Sample task", "Scheduled task", false),
+            ("Other service", "Service", false),
+        ] {
+            startup.data.entries.push(Entry {
+                kind: kind.into(),
+                id: name.into(),
+                name: name.into(),
+                details: String::new(),
+                enabled,
+                editable: true,
+                reason: String::new(),
+            });
+        }
+        let ctx = Context::default();
+        let output = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| startup.show(ui, "sample"));
+        });
+        let labels: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.text()),
+                _ => None,
+            })
+            .collect();
+        assert!(labels.contains(&"Showing 1 of 4 entries"));
+        assert!(labels.contains(&"Sample disabled"));
+        for hidden in ["Sample running", "Sample task", "Other service"] {
+            assert!(!labels.contains(&hidden));
         }
     }
 

@@ -1796,10 +1796,43 @@ fn render_map_workspace(
 ) {
     let h = (ui.available_height() - 48.0).clamp(195.0, 640.0);
     ui.horizontal(|ui| {
-        if ui.button("Up").clicked() {
-            state.navigate_up();
+        if let Some(tree) = &state.disk_tree {
+            if state.active_tab == WizTreeSubTab::FileView {
+                ui.strong("Largest files");
+                ui.add(egui::Label::new(tree.root().display().to_string()).truncate());
+            } else {
+                let crumbs = build_breadcrumbs(&state.current_dir, tree.root());
+                let mut destination = None;
+                let ancestors = &crumbs[..crumbs.len() - 1];
+                if ui
+                    .add_enabled(!ancestors.is_empty(), egui::Button::new("Up"))
+                    .clicked()
+                {
+                    destination = ancestors.last().map(|(_, path)| path.clone());
+                }
+                if !ancestors.is_empty() {
+                    ui.menu_button("Ancestors", |ui| {
+                        for (label, path) in ancestors {
+                            if ui
+                                .button(label)
+                                .on_hover_text(path.display().to_string())
+                                .clicked()
+                            {
+                                destination = Some(path.clone());
+                                ui.close_menu();
+                            }
+                        }
+                    });
+                }
+                ui.add(
+                    egui::Label::new(RichText::new(&crumbs.last().unwrap().0).strong()).truncate(),
+                )
+                .on_hover_text(state.current_dir.display().to_string());
+                if let Some(path) = destination {
+                    state.set_current_dir(path);
+                }
+            }
         }
-        ui.add(egui::Label::new(state.current_dir.display().to_string()).truncate());
     });
     ui.horizontal_top(|ui| {
         let side = (ui.available_width() * 0.27).clamp(155.0, 260.0);
@@ -1864,7 +1897,15 @@ fn render_map_workspace(
                                 Sense::click(),
                             );
                             let selected = state.selected_path.as_deref() == Some(path);
-                            if selected || resp.hovered() || resp.has_focus() {
+                            let highlight = if ui.is_rect_visible(rect) {
+                                ui.ctx().animate_bool(
+                                    ui.make_persistent_id(("map_highlight", path)),
+                                    selected || resp.hovered() || resp.has_focus(),
+                                )
+                            } else {
+                                0.0
+                            };
+                            if highlight > 0.0 {
                                 ui.painter().rect_filled(
                                     rect,
                                     5.0,
@@ -1872,7 +1913,8 @@ fn render_map_workspace(
                                         theme::CLEANER_SOFT_BG
                                     } else {
                                         theme::SURFACE_ALT
-                                    },
+                                    }
+                                    .gamma_multiply(highlight),
                                 );
                             }
                             resp.widget_info(|| {
@@ -2195,34 +2237,15 @@ pub(crate) fn build_breadcrumbs(current: &Path, root: &Path) -> Vec<(String, Pat
     let root_label = root.to_string_lossy().into_owned();
     let mut crumbs = vec![(root_label, root.to_path_buf())];
 
-    if paths_match_case_insensitive(current, root) {
-        return crumbs;
-    }
-
-    if let Ok(rel) = current.strip_prefix(root) {
-        let mut acc = root.to_path_buf();
-        for comp in rel.components() {
-            if let Component::Normal(seg) = comp {
-                acc.push(seg);
-                crumbs.push((seg.to_string_lossy().into_owned(), acc.clone()));
+    if is_path_within_root(current, root) {
+        let mut path = root.to_path_buf();
+        for component in current.components().skip(root.components().count()) {
+            if let Component::Normal(name) = component {
+                path.push(name);
+                crumbs.push((name.to_string_lossy().into_owned(), path.clone()));
             }
         }
-        return crumbs;
     }
-
-    let cur_str = current.to_string_lossy();
-    let root_str = root.to_string_lossy();
-    let root_norm = root_str.trim_end_matches(['\\', '/']);
-    if cur_str.len() > root_norm.len() && cur_str[..root_norm.len()].eq_ignore_ascii_case(root_norm)
-    {
-        let tail = cur_str[root_norm.len()..].trim_start_matches(['\\', '/']);
-        let mut acc = root.to_path_buf();
-        for seg in tail.split(['\\', '/']).filter(|s| !s.is_empty()) {
-            acc.push(seg);
-            crumbs.push((seg.to_owned(), acc.clone()));
-        }
-    }
-
     crumbs
 }
 
@@ -2342,6 +2365,15 @@ mod tests {
             Some(PathBuf::from(r"C:\Users\hendr"))
         );
         assert_eq!(parent_within_root(root, root), None);
+        let library = Path::new(r"C:\Music");
+        assert_eq!(
+            build_breadcrumbs(Path::new(r"C:\MusicBox\Albums"), library).len(),
+            1
+        );
+        assert_eq!(
+            build_breadcrumbs(Path::new(r"c:\MUSIC\Albums"), library)[1].0,
+            "Albums"
+        );
     }
 
     #[test]
