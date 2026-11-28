@@ -198,12 +198,12 @@ mod native {
                 let color = Bitmap(info.hbmColor);
                 let mask = Bitmap(info.hbmMask);
                 let (size, mut pixels) = read_bitmap(&color)?;
-                if pixels.chunks_exact(4).all(|p| p[3] == 0) {
+                if pixels.as_chunks::<4>().0.iter().all(|p| p[3] == 0) {
                     let (mask_size, mask_pixels) = read_bitmap(&mask)?;
                     if mask_size != size {
                         return None;
                     }
-                    for (pixel, mask) in pixels.chunks_exact_mut(4).zip(mask_pixels.chunks_exact(4))
+                    for (pixel, mask) in pixels.as_chunks_mut::<4>().0.iter_mut().zip(mask_pixels.as_chunks::<4>().0)
                     {
                         pixel[3] = if mask[0] == 0 { 255 } else { 0 };
                         if pixel[3] == 0 {
@@ -274,7 +274,7 @@ mod native {
         if lines != h {
             return None;
         }
-        for pixel in pixels.chunks_exact_mut(4) {
+        for pixel in pixels.as_chunks_mut::<4>().0 {
             pixel.swap(0, 2);
         }
         Some(([w as usize, h as usize], pixels))

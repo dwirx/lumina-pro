@@ -1064,7 +1064,7 @@ impl BrightnessApp {
                     ui.add_space(4.0);
                     Frame::none()
                         .fill(theme::SURFACE_ALT)
-                        .stroke(Stroke::new(1.0, theme::BORDER))
+                        .stroke(Stroke::new(1.0_f32, theme::BORDER))
                         .rounding(Rounding::same(9.0))
                         .inner_margin(Margin::same(3.0))
                         .show(ui, |ui| {
@@ -1102,7 +1102,7 @@ impl BrightnessApp {
         let foreground = if selected {
             let (fill, border, text) = tab.palette();
             painter.rect_filled(rect, Rounding::same(7.0), fill);
-            painter.rect_stroke(rect, Rounding::same(7.0), Stroke::new(1.0, border));
+            painter.rect_stroke(rect, Rounding::same(7.0), Stroke::new(1.0_f32, border));
             text
         } else if response.hovered() || response.has_focus() {
             painter.rect_filled(rect, Rounding::same(7.0), theme::CARD_BG_HOVER);
@@ -2054,7 +2054,7 @@ fn draw_status_icon(painter: &egui::Painter, center: Pos2, color: Color32) {
             .into_iter()
             .map(|(x, y)| center + Vec2::new(x, y))
             .collect(),
-        Stroke::new(1.5, color),
+        Stroke::new(1.5_f32, color),
     ));
 }
 

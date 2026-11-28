@@ -343,7 +343,7 @@ impl StatusTab {
         let sample = self.snapshot.as_ref();
         let frame = Frame::none()
             .fill(theme::CARD_BG)
-            .stroke(Stroke::new(1.0, theme::BORDER))
+            .stroke(Stroke::new(1.0_f32, theme::BORDER))
             .rounding(theme::CARD_ROUNDING)
             .inner_margin(Margin::same(10.0));
         frame.show(ui, |ui| ui.vertical(|ui| {
@@ -440,7 +440,7 @@ impl StatusTab {
 
         Frame::none()
             .fill(theme::CARD_BG)
-            .stroke(Stroke::new(1.0, theme::BORDER))
+            .stroke(Stroke::new(1.0_f32, theme::BORDER))
             .rounding(Rounding::same(theme::CARD_ROUNDING))
             .inner_margin(Margin::same(margin))
             .show(ui, |ui| {
@@ -556,7 +556,7 @@ impl StatusTab {
             painter.hline(
                 rect.x_range(),
                 baseline - height * fraction,
-                Stroke::new(1.0, theme::TRACK_BG),
+                Stroke::new(1.0_f32, theme::TRACK_BG),
             );
         }
         for (series, tint) in
@@ -571,7 +571,7 @@ impl StatusTab {
                     )
                 });
                 if let (Some(left), Some(right)) = (previous, position) {
-                    painter.line_segment([left, right], Stroke::new(1.5, tint));
+                    painter.line_segment([left, right], Stroke::new(1.5_f32, tint));
                 }
                 previous = position;
             }
@@ -624,7 +624,7 @@ impl StatusTab {
                             tip + Vec2::new(0.0, direction),
                             tip + Vec2::new(3.0, -direction),
                         ],
-                        Stroke::new(1.2, STATUS_ACCENT),
+                        Stroke::new(1.2_f32, STATUS_ACCENT),
                     ));
                 }
                 if response.clicked() {

@@ -6,7 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-## [0.2.0-beta.1] - 2026-11-29
+## [0.2.0-beta.2] - 2026-11-29
 
 - Monitor live system activity and inspect processes from Status or the compact Windows tray panel.
 - Review installed app sizes and versions, and manage startup tasks and services.
