@@ -578,7 +578,13 @@ impl StatusTab {
                             ui.label(format!("Process {pid} is no longer in the list."));
                             return;
                         };
-                        ui.heading(&process.name);
+                        ui.horizontal(|ui| {
+                            let icon = process.executable.as_ref().map(|path| {
+                                crate::backend::apps::IconSource::File(path.clone(), 0)
+                            });
+                            super::app_icons::show(ui, 32.0, &process.name, icon.as_ref());
+                            ui.heading(&process.name);
+                        });
                         ui.label(format!(
                             "PID {}  ·  CPU {}  ·  Memory {}",
                             process.pid,
@@ -801,6 +807,16 @@ fn process_row(ui: &mut Ui, process: &ProcessStats, widths: [f32; 4], selected: 
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, Rounding::same(5.0), fill);
 
+    let icon = process
+        .executable
+        .as_ref()
+        .map(|path| crate::backend::apps::IconSource::File(path.clone(), 0));
+    let icon_rect = egui::Rect::from_center_size(
+        Pos2::new(rect.left() + 17.0, rect.center().y),
+        Vec2::splat(18.0),
+    );
+    super::app_icons::paint(ui, icon_rect, &process.name, icon.as_ref());
+
     let values = [
         process.name.clone(),
         percent(process.cpu_percent),
@@ -812,12 +828,12 @@ fn process_row(ui: &mut Ui, process: &ProcessStats, widths: [f32; 4], selected: 
         let galley = egui::WidgetText::from(value).into_galley(
             ui,
             Some(egui::TextWrapMode::Truncate),
-            width - 16.0,
+            (width - if index == 0 { 40.0 } else { 16.0 }).max(1.0),
             egui::TextStyle::Body,
         );
         let size = galley.size();
         let x = if index == 0 {
-            left + 10.0
+            left + 34.0
         } else {
             left + (width - size.x) / 2.0
         };

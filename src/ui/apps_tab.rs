@@ -4,7 +4,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use egui::{Align, Align2, Button, Context, Frame, Layout, Margin, RichText, ScrollArea, Ui};
 
 use crate::backend::apps::{
-    self, AppIdentity, AppInventory, CleanupReport, LeftoverTarget, RemovedApp,
+    self, AppIdentity, AppInventory, CleanupReport, IconSource, LeftoverTarget, RemovedApp,
 };
 use crate::ui::theme;
 
@@ -153,7 +153,7 @@ impl AppsTab {
 
     fn app_list(&mut self, ui: &mut Ui) {
         let query = self.search.trim().to_lowercase();
-        let matches = |app: &&AppIdentity| {
+        let matches = |(app, _): &(&AppIdentity, Option<&IconSource>)| {
             query.is_empty()
                 || app.name.to_lowercase().contains(&query)
                 || app.publisher.to_lowercase().contains(&query)
@@ -164,14 +164,14 @@ impl AppsTab {
                 .inventory
                 .installed
                 .iter()
-                .map(|app| &app.identity)
+                .map(|app| (&app.identity, app.icon.as_ref()))
                 .filter(matches)
                 .collect(),
             View::Leftovers => self
                 .inventory
                 .removed
                 .iter()
-                .map(|app| &app.identity)
+                .map(|app| (&app.identity, None))
                 .filter(matches)
                 .collect(),
         };
@@ -189,18 +189,10 @@ impl AppsTab {
             .id_salt(("apps_list", self.view == View::Leftovers))
             .auto_shrink([false, false])
             .show_rows(ui, 44.0, apps.len(), |ui, range| {
-                for app in &apps[range] {
-                    let label = format!("{}\n{}", app.name, app.source.label());
+                for &(app, icon) in &apps[range] {
                     let selected = self.current.as_ref() == Some(app);
-                    if ui
-                        .add_sized(
-                            [ui.available_width(), 44.0],
-                            Button::new(label).selected(selected).wrap(),
-                        )
-                        .on_hover_text(&app.name)
-                        .clicked()
-                    {
-                        self.current = Some((*app).clone());
+                    if app_row(ui, app, icon, selected) {
+                        self.current = Some(app.clone());
                         self.selected.clear();
                     }
                 }
@@ -225,7 +217,7 @@ impl AppsTab {
                 else {
                     return;
                 };
-                info_card(ui, &entry.identity, &entry.version);
+                info_card(ui, &entry.identity, &entry.version, entry.icon.as_ref());
                 if entry.uninstall_available {
                     if ui
                         .add_enabled(self.worker.is_none(), Button::new("Uninstall…"))
@@ -413,14 +405,58 @@ impl AppsTab {
     }
 }
 
-fn info_card(ui: &mut Ui, app: &AppIdentity, version: &str) {
+fn app_row(ui: &mut Ui, app: &AppIdentity, icon: Option<&IconSource>, selected: bool) -> bool {
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 44.0), egui::Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::SelectableLabel,
+            true,
+            selected,
+            format!("{} · {}", app.name, app.source.label()),
+        )
+    });
+    let painter = ui.painter_at(rect);
+    let fill = if selected {
+        theme::AUDIO_SOFT_BG
+    } else if response.hovered() || response.has_focus() {
+        theme::CARD_BG_HOVER
+    } else {
+        theme::CARD_BG
+    };
+    painter.rect_filled(rect, 6.0, fill);
+    let tile = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + 23.0, rect.center().y),
+        egui::Vec2::splat(28.0),
+    );
+    super::app_icons::paint(ui, tile, &app.name, icon);
+    let label_x = tile.right() + 9.0;
+    for (label, offset, size, color) in [
+        (&*app.name, 5.0, 14.0, theme::TEXT_PRIMARY),
+        (app.source.label(), 24.0, 11.0, theme::TEXT_SECONDARY),
+    ] {
+        let text = egui::WidgetText::from(RichText::new(label).size(size)).into_galley(
+            ui,
+            Some(egui::TextWrapMode::Truncate),
+            (rect.right() - label_x - 8.0).max(1.0),
+            egui::TextStyle::Body,
+        );
+        painter.galley(egui::pos2(label_x, rect.top() + offset), text, color);
+    }
+    response.on_hover_text(&app.name).clicked()
+}
+
+fn info_card(ui: &mut Ui, app: &AppIdentity, version: &str, icon: Option<&IconSource>) {
     Frame::none()
         .fill(theme::CARD_BG)
         .rounding(theme::CARD_ROUNDING)
         .inner_margin(Margin::same(12.0))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.heading(&app.name);
+            ui.horizontal(|ui| {
+                super::app_icons::show(ui, 34.0, &app.name, icon);
+                ui.heading(&app.name);
+            });
             let mut details = app.source.label().to_owned();
             for field in [&app.publisher, version] {
                 if !field.is_empty() {
@@ -446,7 +482,7 @@ fn leftover_details(
     selected: &mut HashSet<LeftoverTarget>,
     ready: bool,
 ) -> bool {
-    info_card(ui, &app.identity, "");
+    info_card(ui, &app.identity, "", None);
     ui.label("Select items to remove. Review folders for settings, downloads, and AI models you want to keep.");
     ui.add_space(4.0);
     let height = (ui.available_height() - 38.0).max(66.0);

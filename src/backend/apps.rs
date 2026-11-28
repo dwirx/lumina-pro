@@ -32,11 +32,18 @@ pub struct AppIdentity {
     pub install_dir: Option<PathBuf>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum IconSource {
+    File(PathBuf, i32),
+    Store(String),
+}
+
 #[derive(Clone, Debug)]
 pub struct InstalledApp {
     pub identity: AppIdentity,
     pub version: String,
     pub uninstall_available: bool,
+    pub icon: Option<IconSource>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -157,10 +164,11 @@ mod platform {
         $ErrorActionPreference = 'Stop'
         [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
         $displayNames = @{}
+        $appIds = @{}
         Get-StartApps -ErrorAction SilentlyContinue | ForEach-Object {
             if ($_.AppID -like '*!*') {
                 $family = $_.AppID.Split('!')[0]
-                if (!$displayNames.ContainsKey($family)) { $displayNames[$family] = $_.Name }
+                if (!$displayNames.ContainsKey($family)) { $displayNames[$family] = $_.Name; $appIds[$family] = $_.AppID }
             }
         }
         $packages = @(Get-AppxPackage -PackageTypeFilter Main,Bundle,Optional | Where-Object {
@@ -169,6 +177,7 @@ mod platform {
             $display = $displayNames[$_.PackageFamilyName]
             if (!$display) { $display = $_.Name }
             [pscustomobject]@{
+                app_id = $appIds[$_.PackageFamilyName]
                 name = $display
                 family = $_.PackageFamilyName
                 full_name = $_.PackageFullName
@@ -201,12 +210,18 @@ mod platform {
     }
 
     impl Entry {
-        fn new(identity: AppIdentity, version: String, uninstaller: Option<Uninstall>) -> Self {
+        fn new(
+            identity: AppIdentity,
+            version: String,
+            uninstaller: Option<Uninstall>,
+            icon: Option<IconSource>,
+        ) -> Self {
             Self {
                 app: InstalledApp {
                     identity,
                     version,
                     uninstall_available: uninstaller.is_some(),
+                    icon,
                 },
                 uninstaller,
             }
@@ -338,6 +353,15 @@ mod platform {
                 continue;
             }
             let install_dir = path_from_registry(&registry_string(&entry, "InstallLocation"));
+            let icon = registered_icon(&registry_string(&entry, "DisplayIcon")).or_else(|| {
+                if !valid_component(&name) {
+                    return None;
+                }
+                let executable = install_dir.as_ref()?.join(format!("{name}.exe"));
+                executable
+                    .is_file()
+                    .then_some(IconSource::File(executable, 0))
+            });
             let command = registry_string(&entry, "UninstallString");
             let is_msi = entry.get_value::<u32, _>("WindowsInstaller").unwrap_or(0) == 1;
             let uninstaller = if entry.get_value::<u32, _>("NoRemove").unwrap_or(0) == 1 {
@@ -355,13 +379,24 @@ mod platform {
                 },
                 registry_string(&entry, "DisplayVersion"),
                 uninstaller,
+                icon,
             ));
         }
         Ok(entries)
     }
 
+    fn registered_icon(raw: &str) -> Option<IconSource> {
+        let (file, index) = raw
+            .rsplit_once(',')
+            .and_then(|(file, index)| index.trim().parse::<i32>().ok().map(|index| (file, index)))
+            .unwrap_or((raw, 0));
+        let path = path_from_registry(file)?;
+        Some(IconSource::File(path, index))
+    }
+
     #[derive(Deserialize)]
     struct StorePackage {
+        app_id: Option<String>,
         name: String,
         family: String,
         full_name: String,
@@ -405,6 +440,7 @@ mod platform {
                     },
                     package.version,
                     uninstaller,
+                    package.app_id.map(IconSource::Store),
                 ))
             })
             .collect())
@@ -469,16 +505,24 @@ mod platform {
             let Some(active) = scoop_active_version(&app.path(), &current)? else {
                 continue;
             };
-            let version =
+            let manifest =
                 read_json::<serde_json::Value>(&active.join("manifest.json"), 1024 * 1024)
-                    .ok()
-                    .and_then(|manifest| {
-                        manifest
-                            .get("version")
-                            .and_then(|v| v.as_str())
-                            .map(str::to_string)
-                    })
                     .unwrap_or_default();
+            let version = manifest["version"].as_str().unwrap_or_default().to_owned();
+            let bin = &manifest["bin"];
+            let launcher = manifest["shortcuts"][0][0]
+                .as_str()
+                .or_else(|| bin.as_str())
+                .or_else(|| bin[0].as_str())
+                .or_else(|| bin[0][0].as_str());
+            let icon = launcher.and_then(|name| {
+                let path = Path::new(name);
+                (path.components().all(|c| matches!(c, Component::Normal(_)))
+                    && path
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe")))
+                .then(|| IconSource::File(active.join(path), 0))
+            });
             let uninstaller = script.as_ref().map(|script| Uninstall::Scoop {
                 script: script.clone(),
                 package: package.clone(),
@@ -494,6 +538,7 @@ mod platform {
                 },
                 version,
                 uninstaller,
+                icon,
             ));
         }
         Ok(entries)
@@ -1518,6 +1563,18 @@ mod platform {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn registered_icon_preserves_commas_and_signed_resource_indices() {
+            assert_eq!(
+                registered_icon(r#""C:\Program Files\Example, Inc\app.dll", -17"#),
+                Some(IconSource::File(
+                    r"C:\Program Files\Example, Inc\app.dll".into(),
+                    -17
+                ))
+            );
+            assert!(registered_icon(r"\\server\share\app.ico").is_none());
+        }
 
         #[test]
         fn rejects_shared_folders_and_ambiguous_package_names() {
