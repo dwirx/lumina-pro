@@ -97,6 +97,8 @@ Automatically detects every active Windows display and binds the optimal control
 
 ### 3. CCleaner+ Drive C: Quick Cleaner
 
+**Auto Clean now** scans again and removes rebuildable caches with detected content. Manual selections, offline storage, administrator-only targets and the Recycle Bin are excluded from this mode. For recurring runs, enable **Every 24 hours while Lumina is open**. The first scheduled run is 24 hours after enabling it. Closing Lumina ends the schedule. Use **Dry Run** to preview a manual selection.
+
 Open **Clean** to scan supported locations for the current installation. The catalog covers browser channels and profiles, application caches, and Windows, graphics, and developer caches. Only categories of rebuildable content with scan results are preselected.
 
 - Review the category list and file previews, then use **Dry Run** or confirm **Clean Selected**. The cleaner skips files it cannot open exclusively and rejects junctions and reparse points.

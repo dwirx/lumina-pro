@@ -870,7 +870,8 @@ fn handle_clean_run<C: CleanerBackend, W: Write>(
     )?;
     writeln!(
         out,
-        "  Freed: {}  |  Files: {}  |  Dirs: {}  |  Skipped/Locked: {}",
+        "  {}: {}  |  Files: {}  |  Dirs: {}  |  Skipped: {}",
+        if dry_run { "Estimated" } else { "Freed" },
         format_bytes(res.freed_bytes),
         res.deleted_files,
         res.deleted_dirs,

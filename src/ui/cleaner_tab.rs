@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -49,10 +49,19 @@ struct DriveRefreshJob {
     rx: Receiver<Vec<DriveInfo>>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScanPurpose {
+    Analyze,
+    AutoClean,
+    AfterClean,
+}
+
+const AUTO_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+
 struct JunkScanJob {
     cancel: Arc<AtomicBool>,
     rx: Receiver<(Vec<CleanCategory>, u64)>,
-    silent: bool,
+    purpose: ScanPurpose,
 }
 
 struct CleanRunJob {
@@ -92,6 +101,7 @@ pub struct CleanerTab {
     hide_empty: bool,
     junk_scan_job: Option<JunkScanJob>,
     clean_job: Option<CleanRunJob>,
+    next_auto_clean: Option<Instant>,
     confirming_clean: bool,
     confirm_single_clean_id: Option<String>,
     last_clean_report: Option<CleanReportBanner>,
@@ -123,6 +133,7 @@ impl CleanerTab {
             hide_empty: false,
             junk_scan_job: None,
             clean_job: None,
+            next_auto_clean: None,
             confirming_clean: false,
             confirm_single_clean_id: None,
             last_clean_report: None,
@@ -183,7 +194,7 @@ impl CleanerTab {
         self.start_drive_refresh(ctx);
         match self.sub_view {
             CleanerSubView::JunkCleaner => {
-                if self.clean_job.is_none() {
+                if self.clean_job.is_none() && self.junk_scan_job.is_none() {
                     self.start_junk_scan(ctx);
                 }
             }
@@ -220,10 +231,10 @@ impl CleanerTab {
     }
 
     fn start_junk_scan(&mut self, ctx: &Context) {
-        self.start_junk_scan_internal(ctx, false);
+        self.start_junk_scan_internal(ctx, ScanPurpose::Analyze);
     }
 
-    fn start_junk_scan_internal(&mut self, ctx: &Context, silent: bool) {
+    fn start_junk_scan_internal(&mut self, ctx: &Context, purpose: ScanPurpose) {
         if let Some(prev) = self.junk_scan_job.take() {
             prev.cancel.store(true, Ordering::Relaxed);
         }
@@ -245,7 +256,11 @@ impl CleanerTab {
                 repaint_ctx.request_repaint();
             });
 
-        self.junk_scan_job = Some(JunkScanJob { cancel, rx, silent });
+        self.junk_scan_job = Some(JunkScanJob {
+            cancel,
+            rx,
+            purpose,
+        });
     }
 
     fn start_clean_ids(
@@ -321,81 +336,140 @@ impl CleanerTab {
     pub fn poll_jobs(&mut self, ctx: &Context) -> Option<CleanerFeedback> {
         let mut feedback: Option<CleanerFeedback> = None;
 
+        if let Some(next) = self.next_auto_clean {
+            let remaining = next.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                if self.clean_job.is_none()
+                    && self.junk_scan_job.is_none()
+                    && !self.confirming_clean
+                    && self.confirm_single_clean_id.is_none()
+                {
+                    self.start_junk_scan_internal(ctx, ScanPurpose::AutoClean);
+                    self.next_auto_clean = Some(Instant::now() + AUTO_INTERVAL);
+                }
+                ctx.request_repaint_after(Duration::from_secs(2));
+            } else {
+                ctx.request_repaint_after(remaining);
+            }
+        }
+
         // 1. Drive list refresh
         if let Some(job) = &self.drive_job {
-            if let Ok(drives) = job.rx.try_recv() {
-                if let Some(first) = drives.first() {
-                    if !self.wiztree.has_tree()
-                        && !self.wiztree.is_scanning()
-                        && self.pending_initial_scan.is_none()
-                    {
-                        self.wiztree.set_default_target(PathBuf::from(&first.root));
+            match job.rx.try_recv() {
+                Ok(drives) => {
+                    if let Some(first) = drives.first() {
+                        if !self.wiztree.has_tree()
+                            && !self.wiztree.is_scanning()
+                            && self.pending_initial_scan.is_none()
+                        {
+                            self.wiztree.set_default_target(PathBuf::from(&first.root));
+                        }
                     }
+                    self.drives = drives;
+                    self.drive_job = None;
                 }
-                self.drives = drives;
-                self.drive_job = None;
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    self.drive_job = None;
+                    feedback = Some(CleanerFeedback::Error(
+                        "Drive discovery stopped. Refresh to retry.".into(),
+                    ));
+                }
             }
         }
 
         // 2. Junk category scan
         if let Some(job) = &self.junk_scan_job {
-            if let Ok((mut cats, elapsed_ms)) = job.rx.try_recv() {
-                let was_cancelled = job.cancel.load(Ordering::Relaxed);
-                let was_silent = job.silent;
-                self.junk_scan_job = None;
-                if !was_cancelled {
-                    cats.sort_by(|a, b| {
-                        a.is_advanced
-                            .cmp(&b.is_advanced)
-                            .then_with(|| b.size_bytes.cmp(&a.size_bytes))
-                            .then_with(|| a.name.cmp(&b.name))
-                    });
-                    if self.has_scanned_once {
-                        self.selected_ids =
-                            preserve_selection_after_rescan(&self.selected_ids, &cats);
-                    } else {
-                        self.selected_ids = default_safe_selection(&cats);
-                        self.has_scanned_once = true;
+            match job.rx.try_recv() {
+                Ok((mut cats, elapsed_ms)) => {
+                    let was_cancelled = job.cancel.load(Ordering::Relaxed);
+                    let purpose = job.purpose;
+                    self.junk_scan_job = None;
+                    if !was_cancelled {
+                        cats.sort_by(|a, b| {
+                            a.is_advanced
+                                .cmp(&b.is_advanced)
+                                .then_with(|| b.size_bytes.cmp(&a.size_bytes))
+                                .then_with(|| a.name.cmp(&b.name))
+                        });
+                        if self.has_scanned_once {
+                            self.selected_ids =
+                                preserve_selection_after_rescan(&self.selected_ids, &cats);
+                        } else {
+                            self.selected_ids = default_safe_selection(&cats);
+                            self.has_scanned_once = true;
+                        }
+                        self.last_scan_ms = Some(elapsed_ms);
+                        let reclaimable: u64 = cats.iter().map(|c| c.size_bytes).sum();
+                        self.categories = cats;
+                        if purpose == ScanPurpose::AutoClean {
+                            let ids: Vec<_> = default_safe_selection(&self.categories)
+                                .into_iter()
+                                .collect();
+                            if ids.is_empty() {
+                                self.last_clean_report = Some(CleanReportBanner {
+                                    result: CleanExecutionResult {
+                                        notes: vec!["No recommended caches were found.".into()],
+                                        ..Default::default()
+                                    },
+                                    dry_run: false,
+                                });
+                                feedback = Some(CleanerFeedback::Info(
+                                    "Auto Clean found no recommended caches.".into(),
+                                ));
+                            } else {
+                                feedback = self.start_clean_ids(ctx, ids, false);
+                            }
+                        } else if purpose == ScanPurpose::Analyze {
+                            feedback = Some(CleanerFeedback::Success(format!(
+                                "Analyze complete in {} ms | {} reclaimable across {} categories",
+                                elapsed_ms,
+                                format_bytes(reclaimable),
+                                self.categories.len()
+                            )));
+                        }
+                    } else if purpose != ScanPurpose::AfterClean {
+                        feedback = Some(CleanerFeedback::Info("Junk scan cancelled".to_owned()));
                     }
-                    self.last_scan_ms = Some(elapsed_ms);
-                    let reclaimable: u64 = cats.iter().map(|c| c.size_bytes).sum();
-                    self.categories = cats;
-                    if !was_silent {
-                        feedback = Some(CleanerFeedback::Success(format!(
-                            "Analyze complete in {} ms | {} reclaimable across {} categories",
-                            elapsed_ms,
-                            format_bytes(reclaimable),
-                            self.categories.len()
-                        )));
-                    }
-                } else if !was_silent {
-                    feedback = Some(CleanerFeedback::Info("Junk scan cancelled".to_owned()));
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    self.junk_scan_job = None;
+                    feedback = Some(CleanerFeedback::Error(
+                        "The cache scan stopped. You can scan again.".into(),
+                    ));
                 }
             }
         }
 
         // 3. Cleanup execution (real or dry-run)
         if let Some(job) = &self.clean_job {
-            if let Ok(result) = job.rx.try_recv() {
-                let was_dry_run = job.dry_run;
-                self.clean_job = None;
-                let summary = if was_dry_run {
-                    format!("Dry Run: {}", format_clean_summary(&result))
-                } else {
-                    format_clean_summary(&result)
-                };
-                self.last_clean_report = Some(CleanReportBanner {
-                    result,
-                    dry_run: was_dry_run,
-                });
-                feedback = Some(if was_dry_run {
-                    CleanerFeedback::Info(summary)
-                } else {
-                    CleanerFeedback::Success(summary)
-                });
-                if !was_dry_run {
-                    self.start_drive_refresh(ctx);
-                    self.start_junk_scan_internal(ctx, true);
+            match job.rx.try_recv() {
+                Ok(result) => {
+                    let was_dry_run = job.dry_run;
+                    let cancelled = job.cancel.load(Ordering::Relaxed);
+                    self.clean_job = None;
+                    let summary = format_clean_summary(&result, was_dry_run);
+                    self.last_clean_report = Some(CleanReportBanner {
+                        result,
+                        dry_run: was_dry_run,
+                    });
+                    feedback = Some(if cancelled {
+                        CleanerFeedback::Info(format!("Stopped · {summary}"))
+                    } else if was_dry_run {
+                        CleanerFeedback::Info(summary)
+                    } else {
+                        CleanerFeedback::Success(summary)
+                    });
+                    if !was_dry_run {
+                        self.start_drive_refresh(ctx);
+                        self.start_junk_scan_internal(ctx, ScanPurpose::AfterClean);
+                    }
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    self.clean_job = None;
+                    feedback = Some(CleanerFeedback::Error("Cleanup stopped before a final report was available. Scan again to refresh the estimates.".into()));
                 }
             }
         }
@@ -418,7 +492,7 @@ impl CleanerTab {
 
     pub fn ui(&mut self, ui: &mut Ui, ctx: &Context) -> Option<CleanerFeedback> {
         self.ensure_initialized(ctx);
-        let mut feedback = self.poll_jobs(ctx);
+        let mut feedback = None;
 
         if self.sub_view == CleanerSubView::DiskExplorer && self.choosing_drive {
             return self.drive_landing(ui, ctx).or(feedback);
@@ -956,6 +1030,26 @@ impl CleanerTab {
                     }
                 });
                 ui.add_space(5.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui.add_enabled(!busy && !self.confirming_clean && self.confirm_single_clean_id.is_none(),
+                        egui::Button::new(RichText::new("Auto Clean now").strong()))
+                        .on_hover_text("Scan again and immediately clean only recommended caches. Manual selections do not affect Auto Clean.").clicked() {
+                        self.start_junk_scan_internal(ctx, ScanPurpose::AutoClean);
+                    }
+                    let mut daily = self.next_auto_clean.is_some();
+                    if ui.checkbox(&mut daily, "Every 24 hours while Lumina is open").changed() {
+                        self.next_auto_clean = daily.then(|| Instant::now() + AUTO_INTERVAL);
+                        ctx.request_repaint();
+                    }
+                });
+                let eligible: u64 = self.categories.iter().filter(|cat| bulk_selectable(cat)).map(|cat| cat.size_bytes).sum();
+                let hint = if self.has_scanned_once {
+                    format!("Recommended caches: {} detected. Offline downloads, system cleanup and the Recycle Bin require manual review.", format_bytes(eligible))
+                } else {
+                    "Auto Clean scans for rebuildable caches. Offline downloads, system cleanup and the Recycle Bin require manual review.".into()
+                };
+                ui.small(hint);
+                ui.separator();
                 // Top action toolbar
                 ui.horizontal(|ui| {
                     if is_scanning {
@@ -1159,7 +1253,7 @@ impl CleanerTab {
                                 ui.label(
                                     RichText::new(format!(
                                         "| {} | {} dirs | {} ms",
-                                        format_clean_summary(&report.result),
+                                        format_clean_summary(&report.result, report.dry_run),
                                         format_count(report.result.deleted_dirs),
                                         report.result.duration_ms
                                     ))
@@ -1262,8 +1356,10 @@ impl CleanerTab {
                         } else {
                             "Cleaning selected junk safely (skipping in-use files & preserving protected roots)..."
                         }
+                    } else if self.junk_scan_job.as_ref().is_some_and(|job| job.purpose == ScanPurpose::AutoClean) {
+                        "Auto Clean is scanning for rebuildable caches..."
                     } else {
-                        "Analyzing Windows System, Browsers & Apps, and GPU & Developer caches..."
+                        "Analyzing Windows, browser, application and developer caches..."
                     };
                     Frame::none()
                         .fill(theme::CLEANER_SOFT_BG)
@@ -2007,7 +2103,7 @@ impl CleanerTab {
                             .unwrap_or_else(|| path.display().to_string())
                     )));
                     self.start_drive_refresh(ctx);
-                    self.start_junk_scan_internal(ctx, true);
+                    self.start_junk_scan_internal(ctx, ScanPurpose::AfterClean);
                 }
                 Err(err) => {
                     feedback = Some(CleanerFeedback::Error(format!("Recycle failed: {err}")));
@@ -2226,16 +2322,21 @@ fn selected_totals(categories: &[CleanCategory], selected_ids: &HashSet<String>)
     (bytes, count)
 }
 
-fn format_clean_summary(result: &CleanExecutionResult) -> String {
+fn format_clean_summary(result: &CleanExecutionResult, dry_run: bool) -> String {
     let mut parts = vec![
-        format!("Freed {}", format_bytes(result.freed_bytes)),
-        format!("{} files removed", format_count(result.deleted_files)),
+        format!(
+            "{} {}",
+            if dry_run { "Estimated" } else { "Freed" },
+            format_bytes(result.freed_bytes)
+        ),
+        format!(
+            "{} files {}",
+            format_count(result.deleted_files),
+            if dry_run { "eligible" } else { "removed" }
+        ),
     ];
     if result.skipped_files > 0 {
-        parts.push(format!(
-            "{} locked skipped",
-            format_count(result.skipped_files)
-        ));
+        parts.push(format!("{} skipped", format_count(result.skipped_files)));
     }
     parts.join(" | ")
 }
@@ -2292,6 +2393,87 @@ mod tests {
             is_recycle_bin: false,
             requires_admin_hint: false,
         }
+    }
+
+    #[test]
+    fn auto_clean_uses_fresh_recommended_targets_even_after_manual_selection() {
+        use std::fs;
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("lumina-auto-test-{}-{nonce}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let mut categories = Vec::new();
+        for id in ["cache", "offline", "admin"] {
+            let path = root.join(id);
+            fs::write(&path, b"1234").unwrap();
+            let mut cat = sample_cat(id, CleanGroup::BrowsersApps, 4, 1, id == "offline");
+            cat.requires_admin_hint = id == "admin";
+            cat.paths = vec![path];
+            categories.push(cat);
+        }
+        let mut tab = CleanerTab::new();
+        tab.has_scanned_once = true;
+        tab.selected_ids.insert("offline".into());
+        let (tx, rx) = mpsc::channel();
+        tx.send((categories, 1)).unwrap();
+        tab.junk_scan_job = Some(JunkScanJob {
+            cancel: Default::default(),
+            rx,
+            purpose: ScanPurpose::AutoClean,
+        });
+        let ctx = Context::default();
+        tab.poll_jobs(&ctx);
+        if let Some(job) = tab.clean_job.take() {
+            let report = job.rx.recv_timeout(Duration::from_secs(20)).unwrap();
+            assert_eq!(report.freed_bytes, 4);
+        } else {
+            assert_eq!(
+                tab.last_clean_report.as_ref().unwrap().result.freed_bytes,
+                4
+            );
+        }
+        assert!(!root.join("cache").exists());
+        for id in ["offline", "admin"] {
+            assert_eq!(fs::read(root.join(id)).unwrap(), b"1234");
+            fs::remove_file(root.join(id)).unwrap();
+        }
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn daily_clean_waits_for_manual_confirmation() {
+        let mut tab = CleanerTab::new();
+        assert!(tab.next_auto_clean.is_none());
+        tab.next_auto_clean = Some(Instant::now());
+        tab.confirming_clean = true;
+        let ctx = Context::default();
+        tab.poll_jobs(&ctx);
+        assert!(tab.junk_scan_job.is_none());
+        assert!(tab.next_auto_clean.unwrap() <= Instant::now());
+    }
+
+    #[test]
+    fn cancelled_auto_scan_never_starts_cleanup() {
+        let mut bin = sample_cat("bin", CleanGroup::WindowsSystem, 10, 1, false);
+        bin.is_recycle_bin = true;
+        assert!(default_safe_selection(&[bin]).is_empty());
+        let mut tab = CleanerTab::new();
+        let (tx, rx) = mpsc::channel();
+        tx.send((
+            vec![sample_cat("cache", CleanGroup::BrowsersApps, 50, 1, false)],
+            1,
+        ))
+        .unwrap();
+        tab.junk_scan_job = Some(JunkScanJob {
+            cancel: Arc::new(AtomicBool::new(true)),
+            rx,
+            purpose: ScanPurpose::AutoClean,
+        });
+        tab.poll_jobs(&Context::default());
+        assert!(tab.clean_job.is_none() && tab.last_clean_report.is_none());
     }
 
     #[test]
@@ -2403,12 +2585,9 @@ mod tests {
             duration_ms: 800,
             notes: Vec::new(),
         };
-        let summary = format_clean_summary(&res);
+        let summary = format_clean_summary(&res, false);
         assert!(summary.is_ascii());
-        assert_eq!(
-            summary,
-            "Freed 2.00 MB | 1,234 files removed | 3 locked skipped"
-        );
+        assert_eq!(summary, "Freed 2.00 MB | 1,234 files removed | 3 skipped");
     }
 
     #[test]

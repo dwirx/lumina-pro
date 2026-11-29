@@ -1812,6 +1812,9 @@ impl eframe::App for BrightnessApp {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         self.poll_worker_events();
         self.handle_shortcuts(ctx);
+        if let Some(feedback) = self.cleaner_tab.poll_jobs(ctx) {
+            self.apply_cleaner_feedback(feedback);
+        }
         if self.status_tab.poll_tray(ctx) {
             self.active_tab = ActiveTab::Status;
         }
