@@ -97,6 +97,8 @@ Automatically detects every active Windows display and binds the optimal control
 
 ### 3. CCleaner+ Drive C: Quick Cleaner
 
+**Largest recommendation** shows the biggest eligible category as soon as the scan finishes. Expand it to see the other recommendations and their estimated sizes. Auto Clean includes regular, writable `.tmp` files directly under `%LOCALAPPDATA%\Temp` when their last modification is at least seven days old. Lumina checks again on the exclusively opened file before deleting it. Other Temp contents remain available for manual review. The seven-day rule follows [Microsoft’s Disk Cleanup guidance](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/cleanmgr).
+
 **Auto Clean now** scans again and removes rebuildable caches with detected content. Manual selections, offline storage, administrator-only targets and the Recycle Bin are excluded from this mode. For recurring runs, enable **Every 24 hours while Lumina is open**. The first scheduled run is 24 hours after enabling it. Closing Lumina ends the schedule. Use **Dry Run** to preview a manual selection.
 
 Open **Clean** to scan supported locations for the current installation. The catalog covers browser channels and profiles, application caches, and Windows, graphics, and developer caches. Only categories of rebuildable content with scan results are preselected.

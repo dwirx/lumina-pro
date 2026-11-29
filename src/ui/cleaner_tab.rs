@@ -1031,10 +1031,16 @@ impl CleanerTab {
                 });
                 ui.add_space(5.0);
                 ui.horizontal_wrapped(|ui| {
-                    if ui.add_enabled(!busy && !self.confirming_clean && self.confirm_single_clean_id.is_none(),
+                    let can_auto = !is_cleaning && self.junk_scan_job.as_ref().is_none_or(|job|
+                        job.purpose == ScanPurpose::Analyze && !job.cancel.load(Ordering::Relaxed));
+                    if ui.add_enabled(can_auto && !self.confirming_clean && self.confirm_single_clean_id.is_none(),
                         egui::Button::new(RichText::new("Auto Clean now").strong()))
-                        .on_hover_text("Scan again and immediately clean only recommended caches. Manual selections do not affect Auto Clean.").clicked() {
-                        self.start_junk_scan_internal(ctx, ScanPurpose::AutoClean);
+                        .on_hover_text("Analyze and clean recommended items, including eligible old .tmp files.").clicked() {
+                        if let Some(job) = &mut self.junk_scan_job {
+                            job.purpose = ScanPurpose::AutoClean;
+                        } else {
+                            self.start_junk_scan_internal(ctx, ScanPurpose::AutoClean);
+                        }
                     }
                     let mut daily = self.next_auto_clean.is_some();
                     if ui.checkbox(&mut daily, "Every 24 hours while Lumina is open").changed() {
@@ -1046,9 +1052,27 @@ impl CleanerTab {
                 let hint = if self.has_scanned_once {
                     format!("Recommended caches: {} detected. Offline downloads, system cleanup and the Recycle Bin require manual review.", format_bytes(eligible))
                 } else {
-                    "Auto Clean scans for rebuildable caches. Offline downloads, system cleanup and the Recycle Bin require manual review.".into()
+                    "Auto Clean checks rebuildable caches and local .tmp files last modified at least 7 days ago.".into()
                 };
                 ui.small(hint);
+                if self.has_scanned_once {
+                    let available = self.categories.iter().filter(|cat| bulk_selectable(cat) && (cat.size_bytes > 0 || cat.file_count > 0));
+                    let highest = available.clone().next();
+                    let label = highest.map_or_else(|| "No recommended items".to_owned(), |cat| {
+                        format!("Largest recommendation: {} ({})", cat.name, format_bytes(cat.size_bytes))
+                    });
+                    ui.collapsing(label, |ui| {
+                        let mut found = false;
+                        for cat in available {
+                            found = true;
+                            ui.horizontal_wrapped(|ui| {
+                                ui.strong(&cat.name).on_hover_text(&cat.description);
+                                ui.label(format!("{} · {} files", format_bytes(cat.size_bytes), format_count(cat.file_count)));
+                            });
+                        }
+                        if !found { ui.label("No recommended items found in the latest scan."); }
+                    });
+                }
                 ui.separator();
                 // Top action toolbar
                 ui.horizontal(|ui| {

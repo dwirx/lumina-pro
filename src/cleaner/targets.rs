@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::env;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime};
 
 use rayon::prelude::*;
 
@@ -70,25 +70,23 @@ fn dedup_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
 /// Removes exact duplicates AND any descendant path whose ancestor directory is already present,
 /// preventing parallel deletion races and double-counted freed bytes.
 fn dedup_nested_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
-    let mut unique = dedup_paths(paths);
-    unique.sort_by_key(|p| p.to_string_lossy().len());
-
-    let mut kept: Vec<(PathBuf, String)> = Vec::with_capacity(unique.len());
-    for path in unique {
-        let lower = normalize_display_path(&path)
+    let unique = dedup_paths(paths);
+    let key = |path: &Path| {
+        normalize_display_path(path)
             .to_string_lossy()
             .trim_end_matches('\\')
-            .to_ascii_lowercase();
-        let is_nested = kept.iter().any(|(_, parent_lower)| {
-            lower == *parent_lower
-                || (lower.starts_with(parent_lower.as_str())
-                    && lower.as_bytes().get(parent_lower.len()) == Some(&b'\\'))
-        });
-        if !is_nested {
-            kept.push((path, lower));
-        }
-    }
-    kept.into_iter().map(|(p, _)| p).collect()
+            .to_ascii_lowercase()
+    };
+    let keyed: Vec<_> = unique.into_iter().map(|path| (key(&path), path)).collect();
+    let keys: HashSet<_> = keyed.iter().map(|(key, _)| key.as_str()).collect();
+    keyed
+        .iter()
+        .filter(|(key, _)| {
+            !key.rmatch_indices('\\')
+                .any(|(end, _)| keys.contains(&key[..end]))
+        })
+        .map(|(_, path)| path.clone())
+        .collect()
 }
 
 fn nearest_existing_path(path: PathBuf) -> PathBuf {
@@ -123,6 +121,52 @@ fn discover_store_temp_states(local_app_data: Option<&Path>) -> Vec<PathBuf> {
         .collect()
 }
 
+const OLD_TEMP_ID: &str = "aged-user-temp";
+const TEMP_MIN_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+fn old_temp_file(path: &Path, meta: &std::fs::Metadata, now: SystemTime) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM,
+        };
+        if meta.file_attributes()
+            & (FILE_ATTRIBUTE_OFFLINE.0 | FILE_ATTRIBUTE_REPARSE_POINT.0 | FILE_ATTRIBUTE_SYSTEM.0)
+            != 0
+        {
+            return false;
+        }
+    }
+    meta.is_file()
+        && !meta.permissions().readonly()
+        && path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("tmp"))
+        && meta
+            .modified()
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age >= TEMP_MIN_AGE)
+}
+
+// Direct children form disjoint categories so review totals do not count Temp twice.
+fn partition_temp(root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    if !is_plain_path(root) {
+        return Default::default();
+    }
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return Default::default();
+    };
+    let now = SystemTime::now();
+    entries
+        .flatten()
+        .map(|entry| entry.path())
+        .partition(|path| {
+            std::fs::symlink_metadata(path).is_ok_and(|meta| old_temp_file(path, &meta, now))
+        })
+}
+
 /// Builds the full list of CCleaner+ Drive C: cleanup category definitions dynamically.
 fn discover_category_specs() -> Vec<CategorySpec> {
     let sys_root = system_root();
@@ -136,6 +180,11 @@ fn discover_category_specs() -> Vec<CategorySpec> {
         .as_ref()
         .map_or_else(std::env::temp_dir, |local| local.join("Temp"));
 
+    let (aged_temp, other_temp) = if local_app_data.is_some() {
+        partition_temp(&user_temp)
+    } else {
+        Default::default()
+    };
     let win_temp = sys_root.join("Temp");
 
     // Delivery Optimization is managed by Windows Disk Cleanup separately.
@@ -393,12 +442,23 @@ fn discover_category_specs() -> Vec<CategorySpec> {
     vec![
         // --- Windows System ---
         CategorySpec {
+            id: OLD_TEMP_ID,
+            name: "Old temporary files",
+            description: "Regular .tmp files directly in your local Temp folder, last modified at least 7 days ago. Their age and availability are checked again before removal.",
+            group: CleanGroup::WindowsSystem,
+            open_path: nearest_existing_path(user_temp.clone()),
+            paths: aged_temp,
+            is_advanced: false,
+            is_recycle_bin: false,
+            requires_admin_hint: false,
+        },
+        CategorySpec {
             id: "user-temp",
-            name: "User Temporary Files",
+            name: "Other user temporary files",
             description: "The standard local Temporary Files folder, which can contain active downloads or app work in progress. Review before selecting.",
             group: CleanGroup::WindowsSystem,
             open_path: nearest_existing_path(user_temp.clone()),
-            paths: if local_app_data.is_some() { vec![user_temp] } else { Vec::new() },
+            paths: other_temp,
             is_advanced: true,
             is_recycle_bin: false,
             requires_admin_hint: false,
@@ -889,10 +949,14 @@ pub fn clean_categories(
     }
     let include_recycle = chosen.iter().any(|c| c.is_recycle_bin);
 
+    let mut aged_targets = HashSet::new();
     let mut target_paths = Vec::new();
     for cat in &chosen {
         if !cat.is_recycle_bin {
             for p in &cat.paths {
+                if cat.id == OLD_TEMP_ID {
+                    aged_targets.insert(p.clone());
+                }
                 target_paths.push(p.clone());
             }
         }
@@ -901,7 +965,7 @@ pub fn clean_categories(
 
     let mut total = target_paths
         .par_iter()
-        .map(|path| clean_target_path(path, dry_run, cancel))
+        .map(|path| clean_target_path(path, dry_run, cancel, aged_targets.contains(path)))
         .reduce(CleanStats::default, |mut a, b| {
             a.merge(b);
             a
@@ -941,7 +1005,12 @@ pub fn clean_categories(
     }
 }
 
-fn clean_target_path(path: &Path, dry_run: bool, cancel: Option<&AtomicBool>) -> CleanStats {
+fn clean_target_path(
+    path: &Path,
+    dry_run: bool,
+    cancel: Option<&AtomicBool>,
+    aged_only: bool,
+) -> CleanStats {
     if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
         return CleanStats::default();
     }
@@ -951,7 +1020,7 @@ fn clean_target_path(path: &Path, dry_run: bool, cancel: Option<&AtomicBool>) ->
 
     #[cfg(windows)]
     {
-        windows_clean::clean(path, dry_run, cancel)
+        windows_clean::clean(path, dry_run, cancel, aged_only)
     }
 
     #[cfg(not(windows))]
@@ -959,7 +1028,7 @@ fn clean_target_path(path: &Path, dry_run: bool, cancel: Option<&AtomicBool>) ->
         let Ok(meta) = std::fs::symlink_metadata(path) else {
             return CleanStats::default();
         };
-        if !is_plain_path(path) {
+        if !is_plain_path(path) || (aged_only && !old_temp_file(path, &meta, SystemTime::now())) {
             return CleanStats::skipped();
         }
         if meta.is_dir() {
@@ -998,7 +1067,12 @@ mod windows_clean {
         FILE_SHARE_NONE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
     };
 
-    pub(super) fn clean(path: &Path, dry_run: bool, cancel: Option<&AtomicBool>) -> CleanStats {
+    pub(super) fn clean(
+        path: &Path,
+        dry_run: bool,
+        cancel: Option<&AtomicBool>,
+        aged_only: bool,
+    ) -> CleanStats {
         // Hold parent directories without FILE_SHARE_DELETE so a junction cannot replace a
         // previously checked ancestor between validation and deletion.
         let parents: Vec<_> = path
@@ -1022,10 +1096,13 @@ mod windows_clean {
             return CleanStats::skipped();
         }
 
+        if aged_only {
+            return clean_file(path, dry_run, true);
+        }
         if metadata.is_dir() {
             clean_contents(path, dry_run, cancel)
         } else {
-            clean_file(path, dry_run)
+            clean_file(path, dry_run, false)
         }
     }
 
@@ -1064,24 +1141,26 @@ mod windows_clean {
                     && !cancel.is_some_and(|flag| flag.load(Ordering::Relaxed));
                 stats.merge(child);
                 if can_remove {
-                    if delete_path(&path, true, dry_run).is_some() {
+                    if delete_path(&path, true, dry_run, false).is_some() {
                         stats.deleted_dirs = stats.deleted_dirs.saturating_add(1);
                     } else {
                         stats.merge(CleanStats::skipped());
                     }
                 }
             } else {
-                stats.merge(clean_file(&path, dry_run));
+                stats.merge(clean_file(&path, dry_run, false));
             }
         }
         stats
     }
 
-    fn clean_file(path: &Path, dry_run: bool) -> CleanStats {
-        delete_path(path, false, dry_run).map_or_else(CleanStats::skipped, |bytes| CleanStats {
-            freed_bytes: bytes,
-            deleted_files: 1,
-            ..CleanStats::default()
+    fn clean_file(path: &Path, dry_run: bool, aged_only: bool) -> CleanStats {
+        delete_path(path, false, dry_run, aged_only).map_or_else(CleanStats::skipped, |bytes| {
+            CleanStats {
+                freed_bytes: bytes,
+                deleted_files: 1,
+                ..CleanStats::default()
+            }
         })
     }
 
@@ -1133,13 +1212,19 @@ mod windows_clean {
         (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0).then_some((handle, info))
     }
 
-    fn delete_path(path: &Path, is_directory: bool, dry_run: bool) -> Option<u64> {
+    fn delete_path(path: &Path, is_directory: bool, dry_run: bool, aged_only: bool) -> Option<u64> {
         // Exclusive open also skips files in use by apps that allow shared deletion.
         let (handle, info) = open_path(path, DELETE.0 | FILE_READ_ATTRIBUTES.0, FILE_SHARE_NONE)?;
         if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0) != is_directory {
             return None;
         }
 
+        let handle = fs::File::from(handle);
+        if aged_only
+            && !super::old_temp_file(path, &handle.metadata().ok()?, std::time::SystemTime::now())
+        {
+            return None;
+        }
         if !dry_run {
             let raw_handle = HANDLE(handle.as_raw_handle());
             let disposition = FILE_DISPOSITION_INFO_EX {
@@ -1261,6 +1346,60 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn temp_recommendations_revalidate_files_before_removal() {
+        let root = make_temp_dir("aged-temp");
+        let old = std::time::SystemTime::now() - TEMP_MIN_AGE - Duration::from_secs(60);
+        for name in [
+            "old.TMP",
+            "changed.tmp",
+            "replaced.tmp",
+            "fresh.tmp",
+            "archive.zip",
+            "partial.crdownload",
+        ] {
+            let path = root.join(name);
+            let file = std::fs::File::create(path).unwrap();
+            if name != "fresh.tmp" {
+                file.set_modified(old).unwrap();
+            }
+        }
+        let (eligible, review) = partition_temp(&root);
+        assert_eq!(eligible.len(), 3);
+        assert_eq!(review.len(), 3);
+        assert!(eligible.contains(&root.join("old.TMP")));
+        let locked = std::fs::File::open(root.join("old.TMP")).unwrap();
+        assert_eq!(
+            clean_target_path(&root.join("old.TMP"), false, None, true).skipped_files,
+            1
+        );
+        drop(locked);
+        std::fs::write(root.join("changed.tmp"), b"active").unwrap();
+        let replaced = root.join("replaced.tmp");
+        std::fs::remove_file(&replaced).unwrap();
+        std::fs::create_dir(&replaced).unwrap();
+        std::fs::write(replaced.join("keep"), b"data").unwrap();
+        assert_eq!(
+            clean_target_path(&replaced, false, None, true).skipped_files,
+            1
+        );
+        assert_eq!(
+            clean_target_path(&root.join("changed.tmp"), false, None, true).skipped_files,
+            1
+        );
+        assert_eq!(
+            clean_target_path(&root.join("old.TMP"), true, None, true).deleted_files,
+            1
+        );
+        assert_eq!(
+            clean_target_path(&root.join("old.TMP"), false, None, true).deleted_files,
+            1
+        );
+        assert!(replaced.join("keep").exists() && root.join("fresh.tmp").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn skips_an_open_file_even_if_the_handle_shares_delete_access() {
         use std::os::windows::fs::OpenOptionsExt;
         use windows::Win32::Storage::FileSystem::{
@@ -1278,7 +1417,7 @@ mod tests {
             .open(&locked)
             .unwrap();
 
-        let preview = clean_target_path(&root, true, None);
+        let preview = clean_target_path(&root, true, None, false);
         assert_eq!(
             (
                 preview.freed_bytes,
@@ -1289,7 +1428,7 @@ mod tests {
         );
         assert!(free.exists());
 
-        let result = clean_target_path(&root, false, None);
+        let result = clean_target_path(&root, false, None, false);
         assert_eq!(
             (
                 result.freed_bytes,
@@ -1319,7 +1458,7 @@ mod tests {
 
         let redirected_cache = junction.join("Cache");
         assert!(!is_plain_path(&redirected_cache));
-        let result = clean_target_path(&redirected_cache, false, None);
+        let result = clean_target_path(&redirected_cache, false, None, false);
         assert_eq!((result.deleted_files, result.skipped_files), (0, 1));
         assert!(important.exists());
 
