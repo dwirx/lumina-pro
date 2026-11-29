@@ -6,6 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.0-beta.3] - 2026-11-29
+
+### Added
+
+- **Auto Clean** scans for recommended caches and cleans them in one action. Enable the optional 24-hour schedule to repeat cleanup while Lumina stays open.
+- **Clean recommendations** highlight the largest eligible category and show the size and file count for each recommendation. Regular, writable `.tmp` files directly in the user's local Temp folder qualify after seven days without modification. Lumina rechecks file eligibility under an exclusive handle before removal.
+
+### Changed
+
+- The Optimize landing page now uses the same navigation, footer, colors, and button styles as the other tabs.
+- Cleanup previews distinguish estimated reclaimable space from bytes freed by a completed cleanup.
+
+### Fixed
+
+- Apps keeps uninstall results tied to the confirmed app when the selection changes. The confirmation shows app details, and the result distinguishes cancellation, pending restart, and unverified removal.
+- Refresh shortcuts wait for the uninstall confirmation to close.
+
 ## [0.2.0-beta.2] - 2026-11-29
 
 - Monitor live system activity and inspect processes from Status or the compact Windows tray panel.
