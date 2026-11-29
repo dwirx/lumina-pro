@@ -18,7 +18,7 @@ use crate::types::{
     format_bytes, CleanCategory, CleanExecutionResult, CleanFileSample, CleanGroup, CleanerError,
 };
 
-const TOP_ITEMS_PER_CATEGORY: usize = 15;
+const TOP_ITEMS_PER_CATEGORY: usize = 25;
 
 /// Internal definition of a CCleaner+ cleanup category prior to size/file scanning.
 struct CategorySpec {
@@ -304,11 +304,16 @@ fn discover_category_specs() -> Vec<CategorySpec> {
         .as_ref()
         .map(|p| p.join("D3DSCache"))
         .unwrap_or_else(|| sys_root.clone());
-    let d3ds_paths = if local_app_data.is_some() && d3ds_dir.is_dir() {
-        vec![d3ds_dir.clone()]
-    } else {
-        Vec::new()
-    };
+    let mut d3ds_paths = Vec::new();
+    if let Some(lad) = &local_app_data {
+        for rel in ["D3DSCache", r"Microsoft\DirectX Shader Cache"] {
+            let p = lad.join(rel);
+            if p.is_dir() {
+                d3ds_paths.push(p);
+            }
+        }
+    }
+    let d3ds_paths = dedup_nested_paths(d3ds_paths);
 
     // 9. Windows Prefetch (Advanced)
     let prefetch_dir = sys_root.join("Prefetch");
@@ -381,6 +386,7 @@ fn discover_category_specs() -> Vec<CategorySpec> {
         for rel in [
             "npm-cache",
             r"pip\Cache",
+            r"pip\http-v2",
             r"uv\cache",
             r"NuGet\v3-cache",
             r"NuGet\Cache",
@@ -392,10 +398,25 @@ fn discover_category_specs() -> Vec<CategorySpec> {
             r"deno\deps",
             r"deno\npm",
             r"deno\gen",
+            r"electron\Cache",
+            r"Composer\files",
+            r"chocolatey\cache",
+            "ms-playwright",
+            r"pnpm\dlx",
+            r"node-gyp\Cache",
         ] {
             let p = lad.join(rel);
             if p.is_dir() {
                 dev_paths.push(p);
+            }
+        }
+        // JetBrains IDE caches & logs (IntelliJ, WebStorm, PyCharm, Rider, RustRover, etc.)
+        for jb_dir in child_directories(&lad.join("JetBrains")) {
+            for sub in ["caches", "log", "tmp"] {
+                let p = jb_dir.join(sub);
+                if p.is_dir() {
+                    dev_paths.push(p);
+                }
             }
         }
     }
@@ -406,21 +427,30 @@ fn discover_category_specs() -> Vec<CategorySpec> {
         }
     }
     if let Some(up) = &user_profile {
-        let bun_cache = up.join(r".bun\install\cache");
-        if bun_cache.is_dir() {
-            dev_paths.push(bun_cache);
+        for rel in [
+            r".bun\install\cache",
+            r".npm\_cacache",
+            r"scoop\cache",
+            r".gradle\wrapper\dists",
+            r".cache\puppeteer",
+            r".cache\ms-playwright",
+            r".cache\pip",
+            r".cache\yarn",
+        ] {
+            let p = up.join(rel);
+            if p.is_dir() {
+                dev_paths.push(p);
+            }
         }
     }
-    let cargo_cache = env_path("CARGO_HOME")
-        .map(|p| p.join(r"registry\cache"))
-        .or_else(|| {
-            user_profile
-                .as_ref()
-                .map(|p| p.join(r".cargo\registry\cache"))
-        });
-    if let Some(cc) = cargo_cache {
-        if cc.is_dir() {
-            dev_paths.push(cc);
+    let cargo_home = env_path("CARGO_HOME")
+        .or_else(|| user_profile.as_ref().map(|p| p.join(".cargo")));
+    if let Some(ch) = cargo_home {
+        for rel in [r"registry\cache", r"registry\src"] {
+            let p = ch.join(rel);
+            if p.is_dir() {
+                dev_paths.push(p);
+            }
         }
     }
     let gradle_cache = env_path("GRADLE_USER_HOME")
@@ -438,6 +468,52 @@ fn discover_category_specs() -> Vec<CategorySpec> {
             .clone()
             .unwrap_or_else(|| PathBuf::from(r"C:\Users")),
     );
+
+    // 14. Extracted Driver & App Update Installers (C:\AMD, EdgeUpdate, Google Update, WinGet)
+    let mut installer_paths = Vec::new();
+    if let Some(root) = sys_root.ancestors().last() {
+        let amd_dir = root.join("AMD");
+        if amd_dir.is_dir() {
+            installer_paths.push(amd_dir);
+        }
+    }
+    if let Some(lad) = &local_app_data {
+        for rel in [
+            r"Microsoft\EdgeUpdate\Download",
+            r"Temp\WinGet",
+            r"SquirrelTemp",
+        ] {
+            let p = lad.join(rel);
+            if p.is_dir() {
+                installer_paths.push(p);
+            }
+        }
+    }
+    if let Some(pf86) = env_path("ProgramFiles(x86)") {
+        for rel in [r"Google\Update\Download", r"Microsoft\EdgeUpdate\Download"] {
+            let p = pf86.join(rel);
+            if p.is_dir() {
+                installer_paths.push(p);
+            }
+        }
+    }
+    for rel in [
+        r"Microsoft\Diagnosis\ETLLogs",
+        r"Microsoft\Windows Defender\Scans\History\Store",
+        r"Microsoft\Windows Defender\Scans\History\CacheManager",
+        r"Microsoft\Search\Data\Temp",
+    ] {
+        let p = prog_data.join(rel);
+        if p.is_dir() {
+            installer_paths.push(p);
+        }
+    }
+    let dl_prog = sys_root.join("Downloaded Program Files");
+    if dl_prog.is_dir() {
+        installer_paths.push(dl_prog);
+    }
+    let installer_paths = dedup_nested_paths(installer_paths);
+    let installer_open = first_existing_or(&installer_paths, prog_data.clone());
 
     vec![
         // --- Windows System ---
@@ -648,6 +724,17 @@ fn discover_category_specs() -> Vec<CategorySpec> {
             group: CleanGroup::GpuDev,
             open_path: first_existing_or(&nvidia_installers, nvidia_downloader),
             paths: nvidia_installers,
+            is_advanced: true,
+            is_recycle_bin: false,
+            requires_admin_hint: true,
+        },
+        CategorySpec {
+            id: "update-installer-leftovers",
+            name: "Updater, Driver & Telemetry Leftovers",
+            description: "Leftover updater downloads (EdgeUpdate, Google Update, WinGet, Squirrel, C:\\AMD) and Windows diagnostic ETL logs.",
+            group: CleanGroup::WindowsSystem,
+            open_path: installer_open,
+            paths: installer_paths,
             is_advanced: true,
             is_recycle_bin: false,
             requires_admin_hint: true,

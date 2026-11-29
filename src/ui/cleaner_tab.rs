@@ -75,6 +75,23 @@ struct CleanReportBanner {
     dry_run: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AutoSelectMode {
+    Safe,
+    SafeAndTemp,
+    Deep,
+    Manual,
+}
+
+impl AutoSelectMode {
+    const ALL: [(Self, &str, &str); 4] = [
+        (Self::Safe, "Safe", "Auto-select recommended Safe rebuildable caches after each scan"),
+        (Self::SafeAndTemp, "Safe+Temp", "Auto-select Safe caches plus User & Windows Temp folders after each scan"),
+        (Self::Deep, "Deep", "Auto-select all eligible non-empty categories for maximum C: drive cleanup"),
+        (Self::Manual, "Manual", "Keep your custom manual selection across rescans"),
+    ];
+}
+
 // ---------------------------------------------------------------------------
 // Disk & Cleaner Tab State (CCleaner+ & Embedded WizTree Analyzer)
 // ---------------------------------------------------------------------------
@@ -85,6 +102,7 @@ pub struct CleanerTab {
     analysis_opened: bool,
     is_elevated: bool,
     sub_view: CleanerSubView,
+    auto_select_mode: AutoSelectMode,
 
     // Drives
     drives: Vec<DriveInfo>,
@@ -121,6 +139,7 @@ impl CleanerTab {
             analysis_opened: false,
             is_elevated: cleaner::is_elevated(),
             sub_view: CleanerSubView::JunkCleaner,
+            auto_select_mode: AutoSelectMode::Safe,
             drives: Vec::new(),
             drive_job: None,
             categories: Vec::new(),
@@ -332,6 +351,33 @@ impl CleanerTab {
         }
     }
 
+    fn apply_auto_select_mode(&self, cats: &[CleanCategory]) -> HashSet<String> {
+        match self.auto_select_mode {
+            AutoSelectMode::Safe => default_safe_selection(cats),
+            AutoSelectMode::SafeAndTemp => {
+                let mut ids = default_safe_selection(cats);
+                for c in cats {
+                    if matches!(c.id.as_str(), "aged-user-temp" | "user-temp" | "win-temp")
+                        && (c.size_bytes > 0 || c.file_count > 0)
+                        && (!c.requires_admin_hint || self.is_elevated)
+                    {
+                        ids.insert(c.id.clone());
+                    }
+                }
+                ids
+            }
+            AutoSelectMode::Deep => cats
+                .iter()
+                .filter(|c| {
+                    (c.size_bytes > 0 || c.file_count > 0)
+                        && (!c.requires_admin_hint || self.is_elevated)
+                })
+                .map(|c| c.id.clone())
+                .collect(),
+            AutoSelectMode::Manual => preserve_selection_after_rescan(&self.selected_ids, cats),
+        }
+    }
+
     /// Polls all background workers non-blockingly and returns any user-facing status toast.
     pub fn poll_jobs(&mut self, ctx: &Context) -> Option<CleanerFeedback> {
         let mut feedback: Option<CleanerFeedback> = None;
@@ -393,10 +439,16 @@ impl CleanerTab {
                                 .then_with(|| a.name.cmp(&b.name))
                         });
                         if self.has_scanned_once {
-                            self.selected_ids =
-                                preserve_selection_after_rescan(&self.selected_ids, &cats);
+                            self.selected_ids = match self.auto_select_mode {
+                                AutoSelectMode::Manual | AutoSelectMode::Safe => {
+                                    preserve_selection_after_rescan(&self.selected_ids, &cats)
+                                }
+                                AutoSelectMode::SafeAndTemp | AutoSelectMode::Deep => {
+                                    self.apply_auto_select_mode(&cats)
+                                }
+                            };
                         } else {
-                            self.selected_ids = default_safe_selection(&cats);
+                            self.selected_ids = self.apply_auto_select_mode(&cats);
                             self.has_scanned_once = true;
                         }
                         self.last_scan_ms = Some(elapsed_ms);
@@ -1072,6 +1124,116 @@ impl CleanerTab {
                         }
                         if !found { ui.label("No recommended items found in the latest scan."); }
                     });
+
+                    // Drive C: Storage Impact & Per-Group Breakdown Strip
+                    let c_drive = self
+                        .drives
+                        .iter()
+                        .find(|d| d.root.to_ascii_uppercase().starts_with('C'))
+                        .or_else(|| self.drives.first());
+                    let sys_bytes: u64 = self
+                        .categories
+                        .iter()
+                        .filter(|c| c.group == CleanGroup::WindowsSystem)
+                        .map(|c| c.size_bytes)
+                        .sum();
+                    let apps_bytes: u64 = self
+                        .categories
+                        .iter()
+                        .filter(|c| c.group == CleanGroup::BrowsersApps)
+                        .map(|c| c.size_bytes)
+                        .sum();
+                    let dev_bytes: u64 = self
+                        .categories
+                        .iter()
+                        .filter(|c| c.group == CleanGroup::GpuDev)
+                        .map(|c| c.size_bytes)
+                        .sum();
+
+                    ui.add_space(4.0);
+                    Frame::none()
+                        .fill(theme::SURFACE_ALT)
+                        .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+                        .rounding(Rounding::same(8.0))
+                        .inner_margin(Margin::symmetric(10.0, 8.0))
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 5.0;
+                            ui.horizontal_wrapped(|ui| {
+                                if let Some(d) = c_drive {
+                                    let projected = d.free_bytes.saturating_add(selected_bytes);
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} Free: {}",
+                                            d.root.trim_end_matches('\\'),
+                                            format_bytes(d.free_bytes)
+                                        ))
+                                        .size(12.0)
+                                        .strong()
+                                        .color(theme::TEXT_PRIMARY),
+                                    );
+                                    if selected_bytes > 0 {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "→ {} (+{})",
+                                                format_bytes(projected),
+                                                format_bytes(selected_bytes)
+                                            ))
+                                            .size(12.0)
+                                            .strong()
+                                            .color(theme::CLEANER_ACCENT_LIGHT),
+                                        );
+                                    }
+                                    ui.label(RichText::new("|").color(theme::BORDER));
+                                }
+                                ui.label(
+                                    RichText::new(format!(
+                                        "System: {}  ·  Browsers & Apps: {}  ·  GPU & Dev: {}",
+                                        format_bytes(sys_bytes),
+                                        format_bytes(apps_bytes),
+                                        format_bytes(dev_bytes),
+                                    ))
+                                    .size(11.0)
+                                    .color(theme::TEXT_SECONDARY),
+                                );
+                            });
+
+                            // Visual 3-segment Drive C: Storage Gauge (Used / Reclaimable Selected / Free)
+                            if let Some(d) = c_drive.filter(|d| d.total_bytes > 0) {
+                                let bar_w = ui.available_width().max(80.0);
+                                let (bar_rect, _) =
+                                    ui.allocate_exact_size(Vec2::new(bar_w, 7.0), Sense::hover());
+                                let p = ui.painter();
+                                p.rect_filled(bar_rect, Rounding::same(3.5), theme::TRACK_BG);
+
+                                let used_bytes = d.total_bytes.saturating_sub(d.free_bytes);
+                                let used_frac =
+                                    (used_bytes as f32 / d.total_bytes as f32).clamp(0.0, 1.0);
+                                let sel_frac = (selected_bytes.min(used_bytes) as f32
+                                    / d.total_bytes as f32)
+                                    .clamp(0.0, used_frac);
+                                let remaining_used_frac = (used_frac - sel_frac).max(0.0);
+
+                                let used_color = theme::drive_usage_color(used_frac);
+                                if remaining_used_frac > 0.0 {
+                                    let mut r = bar_rect;
+                                    r.max.x = r.left() + bar_rect.width() * remaining_used_frac;
+                                    p.rect_filled(r, Rounding::same(3.5), used_color);
+                                }
+                                if sel_frac > 0.0 {
+                                    let mut r = bar_rect;
+                                    r.min.x = bar_rect.left()
+                                        + bar_rect.width() * remaining_used_frac;
+                                    r.max.x = (bar_rect.left() + bar_rect.width() * used_frac)
+                                        .max(r.min.x + 3.0)
+                                        .min(bar_rect.right());
+                                    p.rect_filled(
+                                        r,
+                                        Rounding::same(3.5),
+                                        theme::CLEANER_ACCENT_LIGHT,
+                                    );
+                                }
+                            }
+                        });
                 }
                 ui.separator();
                 // Top action toolbar
@@ -1125,10 +1287,36 @@ impl CleanerTab {
                     );
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        // 1-Click Clean Selected button (immediate clean without 2-step confirmation)
+                        let can_quick_clean = !busy && selected_count > 0 && selected_bytes > 0;
+                        let quick_clean_label = if selected_bytes > 0 {
+                            format!("1-Click Clean ({})", format_bytes(selected_bytes))
+                        } else {
+                            "1-Click Clean".to_owned()
+                        };
+                        if theme::action_button(
+                            ui,
+                            &quick_clean_label,
+                            Vec2::new(146.0, 26.0),
+                            ActionStyle::EmeraldSolid,
+                            can_quick_clean,
+                        )
+                        .on_hover_text(
+                            "Clean all currently selected categories immediately in 1 click",
+                        )
+                        .clicked()
+                        {
+                            self.confirming_clean = false;
+                            self.confirm_single_clean_id = None;
+                            let ids: Vec<String> = self.selected_ids.iter().cloned().collect();
+                            feedback = self.start_clean_ids(ctx, ids, false);
+                        }
+
+                        ui.add_space(4.0);
                         if theme::action_button(
                             ui,
                             "None",
-                            Vec2::new(48.0, 24.0),
+                            Vec2::new(46.0, 24.0),
                             ActionStyle::Neutral,
                             !busy && !self.selected_ids.is_empty(),
                         )
@@ -1141,19 +1329,153 @@ impl CleanerTab {
 
                         if theme::action_button(
                             ui,
-                            "Safe",
+                            "Deep",
                             Vec2::new(46.0, 24.0),
+                            ActionStyle::AmberSubtle,
+                            !busy && !self.categories.is_empty(),
+                        )
+                        .on_hover_text("Select all eligible non-empty categories (including Advanced & Dev caches) for maximum C: drive cleanup")
+                        .clicked()
+                        {
+                            self.selected_ids = self
+                                .categories
+                                .iter()
+                                .filter(|c| {
+                                    (c.size_bytes > 0 || c.file_count > 0)
+                                        && (!c.requires_admin_hint || self.is_elevated)
+                                })
+                                .map(|c| c.id.clone())
+                                .collect();
+                            self.confirming_clean = false;
+                        }
+
+                        if theme::action_button(
+                            ui,
+                            "Safe",
+                            Vec2::new(44.0, 24.0),
                             ActionStyle::Neutral,
                             !busy && !self.categories.is_empty(),
                         )
                         .on_hover_text("Select recommended Safe categories with reclaimable space")
                         .clicked()
                         {
+                            self.auto_select_mode = AutoSelectMode::Safe;
                             self.selected_ids = default_safe_selection(&self.categories);
                             self.confirming_clean = false;
                         }
                     });
                 });
+
+                // Auto-Select Mode Bar + 1-Click Quick-Select Preset Chips
+                if !self.categories.is_empty() {
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
+                        ui.label(
+                            RichText::new("Auto-Select:")
+                                .size(11.0)
+                                .strong()
+                                .color(theme::TEXT_SECONDARY),
+                        );
+                        for (mode, label, tip) in AutoSelectMode::ALL {
+                            let active = self.auto_select_mode == mode;
+                            let style = if active {
+                                ActionStyle::AmberSubtle
+                            } else {
+                                ActionStyle::Neutral
+                            };
+                            let w = (label.len() as f32 * 6.8 + 16.0).clamp(48.0, 88.0);
+                            if theme::action_button(ui, label, Vec2::new(w, 22.0), style, !busy)
+                                .on_hover_text(tip)
+                                .clicked()
+                            {
+                                self.auto_select_mode = mode;
+                                if mode != AutoSelectMode::Manual {
+                                    self.selected_ids =
+                                        self.apply_auto_select_mode(&self.categories);
+                                }
+                                self.confirming_clean = false;
+                            }
+                        }
+
+                        ui.label(RichText::new("|").color(theme::BORDER));
+                        ui.label(
+                            RichText::new("Quick Select:")
+                                .size(11.0)
+                                .strong()
+                                .color(theme::TEXT_SECONDARY),
+                        );
+
+                        let presets: [(&str, &[&str]); 6] = [
+                            ("Temp", &["aged-user-temp", "user-temp", "win-temp"]),
+                            ("Browsers", &["browser-cache", "inet-cache"]),
+                            ("Apps", &["app-caches", "store-temp-state"]),
+                            (
+                                "GPU & Dev",
+                                &["gpu-shader-cache", "directx-cache", "dev-caches"],
+                            ),
+                            ("Recycle Bin", &["recycle-bin"]),
+                            (
+                                "Logs & Dumps",
+                                &["crash-wer", "win-logs", "update-installer-leftovers"],
+                            ),
+                        ];
+
+                        for (label, ids) in presets {
+                            let eligible_ids: Vec<&str> = self
+                                .categories
+                                .iter()
+                                .filter(|c| {
+                                    ids.contains(&c.id.as_str())
+                                        && (!c.requires_admin_hint || self.is_elevated)
+                                })
+                                .map(|c| c.id.as_str())
+                                .collect();
+                            let preset_bytes: u64 = self
+                                .categories
+                                .iter()
+                                .filter(|c| eligible_ids.contains(&c.id.as_str()))
+                                .map(|c| c.size_bytes)
+                                .sum();
+                            let all_selected = !eligible_ids.is_empty()
+                                && eligible_ids
+                                    .iter()
+                                    .all(|id| self.selected_ids.contains(*id));
+                            let chip_text = if preset_bytes > 0 {
+                                format!("{label} ({})", format_bytes(preset_bytes))
+                            } else {
+                                label.to_owned()
+                            };
+                            let style = if all_selected {
+                                ActionStyle::EmeraldSubtle
+                            } else {
+                                ActionStyle::Neutral
+                            };
+                            let btn_w = (chip_text.len() as f32 * 6.4 + 16.0).clamp(58.0, 175.0);
+                            if theme::action_button(
+                                ui,
+                                &chip_text,
+                                Vec2::new(btn_w, 22.0),
+                                style,
+                                !busy && !eligible_ids.is_empty(),
+                            )
+                            .on_hover_text(format!("Toggle {label} categories for cleanup"))
+                            .clicked()
+                            {
+                                if all_selected {
+                                    for id in eligible_ids {
+                                        self.selected_ids.remove(id);
+                                    }
+                                } else {
+                                    for id in eligible_ids {
+                                        self.selected_ids.insert(id.to_owned());
+                                    }
+                                }
+                                self.confirming_clean = false;
+                            }
+                        }
+                    });
+                }
 
                 // Filter + Hide Empty + Expand/Collapse controls bar
                 if !self.categories.is_empty() {
@@ -1764,22 +2086,69 @@ impl CleanerTab {
                                                         }
 
                                                         ui.add_space(8.0);
-                                                        ui.label(
-                                                            RichText::new(format_bytes(
-                                                                cat.size_bytes,
-                                                            ))
-                                                            .size(12.5)
-                                                            .strong()
-                                                            .color(if cat.size_bytes > 0 {
-                                                                theme::TEXT_PRIMARY
+                                                        let share_text = if total_reclaimable > 0
+                                                            && cat.size_bytes > 0
+                                                        {
+                                                            let pct = (cat.size_bytes as f64
+                                                                / total_reclaimable as f64)
+                                                                * 100.0;
+                                                            if pct >= 1.0 {
+                                                                format!(
+                                                                    "{} ({pct:.0}%)",
+                                                                    format_bytes(cat.size_bytes)
+                                                                )
                                                             } else {
-                                                                theme::TEXT_MUTED
-                                                            }),
+                                                                format_bytes(cat.size_bytes)
+                                                            }
+                                                        } else {
+                                                            format_bytes(cat.size_bytes)
+                                                        };
+                                                        ui.label(
+                                                            RichText::new(share_text)
+                                                                .size(12.5)
+                                                                .strong()
+                                                                .color(if cat.size_bytes > 0 {
+                                                                    theme::TEXT_PRIMARY
+                                                                } else {
+                                                                    theme::TEXT_MUTED
+                                                                }),
                                                         );
                                                     },
                                                 );
                                             },
                                         );
+
+                                        // Subtle proportional size bar inside each non-empty category card
+                                        if cat.size_bytes > 0 && total_reclaimable > 0 {
+                                            ui.add_space(3.0);
+                                            let frac = (cat.size_bytes as f32
+                                                / total_reclaimable as f32)
+                                                .clamp(0.015, 1.0);
+                                            let bar_w = ui.available_width().max(40.0);
+                                            let (bar_rect, _) = ui.allocate_exact_size(
+                                                Vec2::new(bar_w, 3.0),
+                                                Sense::hover(),
+                                            );
+                                            ui.painter().rect_filled(
+                                                bar_rect,
+                                                Rounding::same(1.5),
+                                                theme::TRACK_BG,
+                                            );
+                                            let mut fill = bar_rect;
+                                            fill.max.x = fill.left() + bar_rect.width() * frac;
+                                            let bar_color = if checked {
+                                                theme::CLEANER_ACCENT_LIGHT
+                                            } else if cat.is_advanced {
+                                                theme::ACCENT
+                                            } else {
+                                                theme::AUDIO_ACCENT
+                                            };
+                                            ui.painter().rect_filled(
+                                                fill,
+                                                Rounding::same(1.5),
+                                                bar_color,
+                                            );
+                                        }
 
                                         // Inline CCleaner-style File Preview drawer when expanded
                                         if is_expanded && has_preview {
@@ -1791,6 +2160,45 @@ impl CleanerTab {
                                                 .inner_margin(Margin::symmetric(10.0, 6.0))
                                                 .show(ui, |ui| {
                                                     ui.spacing_mut().item_spacing.y = 3.0;
+                                                    ui.label(
+                                                        RichText::new(&cat.description)
+                                                            .size(11.0)
+                                                            .color(theme::TEXT_SECONDARY),
+                                                    );
+                                                    if !cat.paths.is_empty() {
+                                                        let shown = cat.paths.len().min(5);
+                                                        let more = cat.paths.len().saturating_sub(shown);
+                                                        let loc_hdr = if more > 0 {
+                                                            format!("Scanned locations ({} total, showing first {shown}):", cat.paths.len())
+                                                        } else {
+                                                            format!("Scanned locations ({}):", cat.paths.len())
+                                                        };
+                                                        ui.label(
+                                                            RichText::new(loc_hdr)
+                                                                .size(10.0)
+                                                                .color(theme::TEXT_MUTED),
+                                                        );
+                                                        for loc in cat.paths.iter().take(shown) {
+                                                            ui.horizontal(|ui| {
+                                                                if ui
+                                                                    .small_button("Open")
+                                                                    .on_hover_text("Open folder in Explorer")
+                                                                    .clicked()
+                                                                {
+                                                                    feedback = Some(open_path_feedback(loc));
+                                                                }
+                                                                ui.add(
+                                                                    egui::Label::new(
+                                                                        RichText::new(loc.display().to_string())
+                                                                            .size(10.5)
+                                                                            .color(theme::TEXT_SECONDARY),
+                                                                    )
+                                                                    .truncate(),
+                                                                );
+                                                            });
+                                                        }
+                                                        ui.add_space(2.0);
+                                                    }
                                                     ui.horizontal(|ui| {
                                                         ui.label(
                                                             RichText::new(format!(

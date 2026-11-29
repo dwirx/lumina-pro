@@ -61,6 +61,8 @@ const ELECTRON_ROOTS: &[&str] = &[
     "Logseq",
     "Linear",
     "Bitwarden",
+    "Claude",
+    "LM Studio",
 ];
 
 const EDITOR_ROOTS: &[&str] = &[
@@ -71,6 +73,7 @@ const EDITOR_ROOTS: &[&str] = &[
     "Cursor",
     "Windsurf",
     "Antigravity",
+    "Trae",
 ];
 
 const CHROMIUM_ENGINE_CACHES: &[&str] = &[
@@ -157,6 +160,10 @@ pub(super) fn desktop_paths(local: Option<&Path>, roaming: Option<&Path>) -> Cac
             &[
                 r"Adobe\Common\Media Cache Files",
                 r"Adobe\Common\Media Cache",
+                r"Adobe\Common\Peak Files",
+                r"obs-studio\logs",
+                r"Zoom\logs",
+                r"Zoom\data\Cache",
             ],
             &mut paths.rebuildable,
         );
@@ -182,6 +189,12 @@ pub(super) fn desktop_paths(local: Option<&Path>, roaming: Option<&Path>) -> Cac
                 r"EpicGamesLauncher\Saved\webcache",
                 r"EpicGamesLauncher\Saved\webcache_4147",
                 r"EpicGamesLauncher\Saved\webcache_4430",
+                r"CapCut\User Data\Cache",
+                r"Microsoft\OneDrive\logs",
+                r"Google\DriveFS\Logs",
+                r"Microsoft\Terminal Server Client\Cache",
+                r"Roblox\logs",
+                r"Riot Games\Riot Client\Logs",
             ],
             &mut paths.rebuildable,
         );

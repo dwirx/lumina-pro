@@ -1,6 +1,6 @@
 [package]
 name = "win-brightness"
-version = "0.2.0-beta.3"
+version = "0.2.0-beta.4"
 edition = "2021"
 description = "Windows brightness, volume, disk cleanup and analysis, and live system monitoring"
 

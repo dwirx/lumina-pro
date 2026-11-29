@@ -6,6 +6,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.0-beta.4] - 2026-11-30
+
+### Added
+
+- **Interactive Brand Icon Menu**: Click the Lumina Pro icon in the top-left header to open a quick-access utility menu with 11 working tools:
+  - **Settings**: Configure Windows startup registration (`HKCU\...\Run`), background display/audio sync, Keep Screen On, Hide Desktop Icons, Floating Status Bar, and Administrator elevation.
+  - **Keep Screen On** & **Clean Screen**: Quick toggles directly from the brand menu with live active status badges.
+  - **Desktop Icons Hidden / Hide Desktop Icons**: Instant native Windows desktop icon visibility toggle (`SHELLDLL_DefView`) with live state indicator.
+  - **Network & Speed Test**: Displays active Windows network adapter details (IPv4, Gateway, DNS, Link Speed, Public IP, ISP) and runs a real Ping/Jitter, Download, and Upload speed test.
+  - **Floating Status Bar**: Draggable, always-on-top compact status bar showing live CPU, RAM, and Network ↓/↑ telemetry.
+  - **AI Tool Cleanup**: Scans and safely cleans temporary caches, GPU/Dawn shaders, logs, and broken partial model downloads for Cursor, Windsurf, Antigravity/Gemini, Claude Desktop & Code, VS Code & Copilot, Trae, ChatGPT Desktop, LM Studio, Ollama, Zed & Continue, Pip/UV, and optional Model Caches (Hugging Face, PyTorch, Whisper) with expandable per-folder breakdown, Top 8 largest files, Dry Run simulation, Quick Select chips, and 1-Click Clean.
+  - **Run Doctor**: 8-point Windows system health diagnostics (Drive C: free space, memory pressure, display drivers, audio output, network & DNS, `%TEMP%` bloat, pending Windows reboot, and admin privilege status) with a 0–100 health score and quick-action jumps.
+  - **Check for Updates**, **What's New**, and **About Lumina Pro**: Live GitHub Releases version check, formatted changelog viewer, and system summary modal.
+- **Deep Drive C: Cleanup & Auto-Select Modes**:
+  - Added **Auto-Select** presets (`Safe`, `Safe+Temp`, `Deep`, `Manual`) that automatically select matching categories after every scan.
+  - Added **Quick Select** chips (`Temp`, `Browsers`, `Apps`, `GPU & Dev`, `Recycle Bin`, `Logs & Dumps`) with live sizes and a **1-Click Clean** action button in the toolbar.
+  - Added **Updater, Driver & Telemetry Leftovers** (`C:\AMD`, EdgeUpdate, Google Update, WinGet, Squirrel, Windows Defender scan history, Search Temp, ETL logs) and expanded developer & desktop caches (JetBrains IDEs, `.npm\_cacache`, `.cargo\registry\src`, `.gradle\wrapper\dists`, Playwright, Puppeteer, CapCut, Zoom, OBS, OneDrive/DriveFS logs, RDP cache, Claude, LM Studio, Trae).
+
+### Changed
+
+- **Clean Workspace UI Polish**: Added a 3-segment Drive `C:` storage gauge bar (Used / Selected Reclaimable / Free) with projected free-space impact, per-group size totals, proportional size bars and percentage shares on every category card, scanned folder lists with `Open` buttons, and expanded inline previews up to the Top 25 largest files.
+
 ## [0.2.0-beta.3] - 2026-11-29
 
 ### Added

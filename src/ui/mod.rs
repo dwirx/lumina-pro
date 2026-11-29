@@ -2,6 +2,7 @@ mod analyze_tools;
 pub mod app;
 mod app_icons;
 mod apps_tab;
+mod brand_menu;
 pub mod cleaner_tab;
 mod optimize_tab;
 mod startup;

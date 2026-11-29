@@ -10,8 +10,10 @@ use egui::{
     Pos2, RichText, Rounding, ScrollArea, Sense, Stroke, TopBottomPanel, Ui, Vec2,
 };
 
+use crate::backend::tools::DoctorAction;
 use crate::backend::{AudioManager, BrightnessManager};
 use crate::types::{AudioError, AudioInfo, ControlMethod, MonitorInfo};
+use crate::ui::brand_menu::{BrandMenuEvent, BrandMenuState};
 use crate::ui::cleaner_tab::{CleanerFeedback, CleanerSubView, CleanerTab};
 use crate::ui::theme::{self, SliderTone};
 use crate::ui::{apps_tab::AppsTab, optimize_tab::OptimizeTab, status_tab::StatusTab};
@@ -453,6 +455,8 @@ pub struct BrightnessApp {
     last_user_write_at: Option<Instant>,
     any_slider_dragging: bool,
     toast: Option<StatusToast>,
+    brand_menu: BrandMenuState,
+    brand_button_rect: egui::Rect,
 }
 
 impl BrightnessApp {
@@ -506,6 +510,8 @@ impl BrightnessApp {
             last_user_write_at: None,
             any_slider_dragging: false,
             toast: None,
+            brand_menu: BrandMenuState::new(),
+            brand_button_rect: egui::Rect::NOTHING,
         }
     }
 
@@ -701,7 +707,7 @@ impl BrightnessApp {
     }
 
     fn maybe_schedule_external_sync(&mut self, ctx: &Context) {
-        if self.active_tab != ActiveTab::Controls {
+        if self.active_tab != ActiveTab::Controls || !self.brand_menu.external_sync_enabled {
             return;
         }
 
@@ -996,15 +1002,37 @@ impl BrightnessApp {
             .show_separator_line(false)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    let (brand, _) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::hover());
+                    let (brand, brand_resp) =
+                        ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
+                    self.brand_button_rect = brand;
+                    let brand_resp = brand_resp
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text("Lumina Pro Menu");
+                    let brand_bg = if self.brand_menu.menu_open {
+                        Color32::from_rgb(0x46, 0x31, 0x10)
+                    } else if brand_resp.hovered() {
+                        Color32::from_rgb(0x3D, 0x2B, 0x0E)
+                    } else {
+                        theme::ACCENT_SOFT_BG
+                    };
                     ui.painter()
-                        .rect_filled(brand, Rounding::same(9.0), theme::ACCENT_SOFT_BG);
+                        .rect_filled(brand, Rounding::same(9.0), brand_bg);
+                    if self.brand_menu.menu_open || brand_resp.hovered() {
+                        ui.painter().rect_stroke(
+                            brand,
+                            Rounding::same(9.0),
+                            Stroke::new(1.0_f32, theme::ACCENT_BORDER),
+                        );
+                    }
                     theme::draw_sun_icon(
                         ui.painter(),
                         brand.center(),
                         11.0,
                         f32::from(self.master_brightness) / 100.0,
                     );
+                    if brand_resp.clicked() {
+                        self.brand_menu.toggle_menu();
+                    }
                     ui.label(
                         RichText::new("Lumina Pro")
                             .size(15.0)
@@ -1954,6 +1982,63 @@ impl eframe::App for BrightnessApp {
         if self.status_tab.render_auxiliary(ctx) {
             self.active_tab = ActiveTab::Status;
             ctx.request_repaint();
+        }
+
+        let menu_events = self.brand_menu.show(
+            ctx,
+            self.brand_button_rect,
+            self.status_tab.is_keep_screen_on(),
+            self.status_tab.is_floating_bar_open(),
+            &self.monitors,
+            self.audio.as_ref(),
+        );
+        for event in menu_events {
+            match event {
+                BrandMenuEvent::ToggleKeepScreenOn => {
+                    self.status_tab.toggle_keep_screen_on();
+                    let next = !self.status_tab.is_keep_screen_on();
+                    self.show_toast(
+                        if next {
+                            "Keep Screen On enabled"
+                        } else {
+                            "Keep Screen On disabled"
+                        },
+                        ToastKind::Info,
+                    );
+                }
+                BrandMenuEvent::StartCleanScreen => {
+                    self.status_tab.start_clean_screen();
+                }
+                BrandMenuEvent::ToggleFloatingBar => {
+                    self.status_tab.toggle_floating_bar(ctx);
+                }
+                BrandMenuEvent::DoctorAction(action) => match action {
+                    DoctorAction::OpenClean => self.activate_tab(ActiveTab::DiskCleaner),
+                    DoctorAction::OpenOptimize => self.activate_tab(ActiveTab::Optimize),
+                    DoctorAction::OpenApps => {
+                        self.apps_tab.open_startup();
+                        self.activate_tab(ActiveTab::Apps);
+                    }
+                    DoctorAction::OpenControls => self.activate_tab(ActiveTab::Controls),
+                    DoctorAction::ElevateAdmin => {
+                        let tab_arg = match self.active_tab {
+                            ActiveTab::Controls => "controls",
+                            ActiveTab::DiskCleaner => "clean",
+                            ActiveTab::Apps => "apps",
+                            ActiveTab::Optimize => "optimize",
+                            ActiveTab::Analyze => "analyze",
+                            ActiveTab::Status => "status",
+                        };
+                        match crate::cleaner::relaunch_as_admin_for_tab(Some(tab_arg)) {
+                            Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                            Err(err) => self.show_toast(err.to_string(), ToastKind::Error),
+                        }
+                    }
+                },
+                BrandMenuEvent::ToastInfo(msg) => self.show_toast(msg, ToastKind::Info),
+                BrandMenuEvent::ToastSuccess(msg) => self.show_toast(msg, ToastKind::Success),
+                BrandMenuEvent::ToastError(msg) => self.show_toast(msg, ToastKind::Error),
+            }
         }
 
         if self.is_refreshing {

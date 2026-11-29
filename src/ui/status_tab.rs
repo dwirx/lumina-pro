@@ -159,6 +159,7 @@ pub struct StatusTab {
     descending: bool,
     selected_process: Option<(u32, Option<u64>)>,
     compact: Option<ViewportBuilder>,
+    floating_bar: bool,
     clean_screen: Option<clean_screen::Session>,
     keep_screen_on: bool,
     power_error: bool,
@@ -185,11 +186,33 @@ impl StatusTab {
             descending: true,
             selected_process: None,
             compact: None,
+            floating_bar: false,
             clean_screen: None,
             keep_screen_on: false,
             power_error: false,
             power_pending: false,
         }
+    }
+
+    pub fn is_keep_screen_on(&self) -> bool {
+        self.keep_screen_on
+    }
+
+    pub fn is_floating_bar_open(&self) -> bool {
+        self.floating_bar
+    }
+
+    pub fn toggle_floating_bar(&mut self, ctx: &Context) {
+        self.floating_bar = !self.floating_bar;
+        if self.floating_bar {
+            ctx.send_viewport_cmd_to(floating_bar_id(), ViewportCommand::Minimized(false));
+        }
+        ctx.request_repaint();
+    }
+
+    #[allow(dead_code)]
+    pub fn latest_snapshot(&self) -> Option<&StatusSnapshot> {
+        self.snapshot.as_ref()
     }
 
     pub fn poll_tray(&mut self, ctx: &Context) -> bool {
@@ -243,7 +266,7 @@ impl StatusTab {
     pub fn update(&mut self, dashboard: bool) {
         let mode = if dashboard {
             SamplingMode::Dashboard
-        } else if self.compact.is_some() {
+        } else if self.compact.is_some() || self.floating_bar {
             SamplingMode::Compact
         } else if self.tray.is_some() {
             SamplingMode::Tray
@@ -785,7 +808,7 @@ impl StatusTab {
         .clicked()
     }
 
-    fn toggle_keep_screen_on(&mut self) {
+    pub fn toggle_keep_screen_on(&mut self) {
         if self.power_pending {
             return;
         }
@@ -795,15 +818,16 @@ impl StatusTab {
         }
     }
 
-    fn start_clean_screen(&mut self) {
+    pub fn start_clean_screen(&mut self) {
         self.compact = None;
         self.clean_screen = Some(clean_screen::Session::new());
     }
 
     pub fn render_auxiliary(&mut self, ctx: &Context) -> bool {
         self.render_clean_screen(ctx);
+        let mut open_status = self.render_floating_bar(ctx);
         let Some(builder) = self.compact.clone() else {
-            return false;
+            return open_status;
         };
         let (close, expand, toggle, screen) =
             ctx.show_viewport_immediate(compact_id(), builder, |ctx, class| {
@@ -855,6 +879,139 @@ impl StatusTab {
         }
         if expand {
             focus_main_window(ctx);
+            open_status = true;
+        }
+        open_status
+    }
+
+    fn render_floating_bar(&mut self, ctx: &Context) -> bool {
+        if !self.floating_bar {
+            return false;
+        }
+        let cpu_str = self
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.cpu_percent)
+            .map_or_else(|| "—".into(), |v| format!("{v:.0}%"));
+        let ram_str = self
+            .snapshot
+            .as_ref()
+            .and_then(memory_percent)
+            .map_or_else(|| "—".into(), |v| format!("{v:.0}%"));
+        let net_down = self
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.network_down_per_sec)
+            .map_or_else(|| "—".into(), |v| format!("{}/s", format_bytes(v)));
+        let net_up = self
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.network_up_per_sec)
+            .map_or_else(|| "—".into(), |v| format!("{}/s", format_bytes(v)));
+
+        let builder = ViewportBuilder::default()
+            .with_title("Lumina Floating Bar")
+            .with_inner_size([368.0, 38.0])
+            .with_decorations(false)
+            .with_resizable(false)
+            .with_window_level(WindowLevel::AlwaysOnTop)
+            .with_taskbar(false);
+
+        let (close, expand) =
+            ctx.show_viewport_immediate(floating_bar_id(), builder, |ctx, class| {
+                let mut close = ctx.input(|input| {
+                    input.key_pressed(Key::Escape) || input.viewport().close_requested()
+                });
+                let mut expand = false;
+                let content = |ui: &mut Ui| {
+                    // Drag anywhere on the background to move the floating bar
+                    let bg_resp = ui.interact(
+                        ui.max_rect(),
+                        ui.id().with("floating_bar_drag"),
+                        Sense::drag(),
+                    );
+                    if bg_resp.drag_started() {
+                        ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                    }
+                    ui.horizontal_centered(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.label(
+                            RichText::new("CPU")
+                                .size(10.5)
+                                .strong()
+                                .color(STATUS_ACCENT),
+                        );
+                        ui.label(
+                            RichText::new(&cpu_str)
+                                .size(12.0)
+                                .strong()
+                                .color(theme::TEXT_PRIMARY),
+                        );
+                        ui.label(RichText::new("·").color(theme::TEXT_MUTED));
+                        ui.label(
+                            RichText::new("RAM")
+                                .size(10.5)
+                                .strong()
+                                .color(theme::ACCENT_LIGHT),
+                        );
+                        ui.label(
+                            RichText::new(&ram_str)
+                                .size(12.0)
+                                .strong()
+                                .color(theme::TEXT_PRIMARY),
+                        );
+                        ui.label(RichText::new("·").color(theme::TEXT_MUTED));
+                        ui.label(
+                            RichText::new(format!("↓ {net_down}  ↑ {net_up}"))
+                                .size(11.0)
+                                .color(theme::CLEANER_ACCENT_LIGHT),
+                        );
+
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .small_button("×")
+                                .on_hover_text("Hide Floating Bar")
+                                .clicked()
+                            {
+                                close = true;
+                            }
+                            if ui
+                                .small_button("↗")
+                                .on_hover_text("Open Status Dashboard")
+                                .clicked()
+                            {
+                                expand = true;
+                            }
+                        });
+                    });
+                };
+
+                if class == ViewportClass::Embedded {
+                    let mut open = true;
+                    egui::Window::new("Lumina Floating Bar")
+                        .open(&mut open)
+                        .show(ctx, content);
+                    close |= !open;
+                } else {
+                    CentralPanel::default()
+                        .frame(
+                            Frame::none()
+                                .fill(Color32::from_rgb(0x18, 0x1B, 0x22))
+                                .stroke(Stroke::new(1.0_f32, theme::BORDER))
+                                .rounding(Rounding::same(10.0))
+                                .inner_margin(Margin::symmetric(12.0, 6.0)),
+                        )
+                        .show(ctx, content);
+                }
+                (close, expand)
+            });
+
+        if close {
+            self.floating_bar = false;
+            ctx.request_repaint();
+        }
+        if expand {
+            focus_main_window(ctx);
         }
         expand
     }
@@ -895,6 +1052,10 @@ impl StatusTab {
 
 fn compact_id() -> ViewportId {
     ViewportId::from_hash_of("status_compact")
+}
+
+fn floating_bar_id() -> ViewportId {
+    ViewportId::from_hash_of("status_floating_bar")
 }
 
 fn process_row(ui: &mut Ui, process: &ProcessStats, widths: [f32; 4], selected: bool) -> bool {
