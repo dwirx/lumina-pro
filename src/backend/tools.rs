@@ -560,7 +560,7 @@ fn dir_stats_with_samples(path: &Path, max_samples: usize) -> (u64, u64, Vec<AiF
                 name,
                 bytes: len,
             });
-            samples.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+            samples.sort_by_key(|sample| std::cmp::Reverse(sample.bytes));
             if samples.len() > max_samples {
                 samples.truncate(max_samples);
             }
@@ -884,8 +884,8 @@ pub fn scan_ai_tools() -> Vec<AiToolTarget> {
             all_samples.extend(samples);
         }
 
-        folder_details.sort_by(|a, b| b.bytes.cmp(&a.bytes));
-        all_samples.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+        folder_details.sort_by_key(|folder| std::cmp::Reverse(folder.bytes));
+        all_samples.sort_by_key(|sample| std::cmp::Reverse(sample.bytes));
         all_samples.truncate(8);
 
         targets.push(AiToolTarget {
@@ -903,7 +903,7 @@ pub fn scan_ai_tools() -> Vec<AiToolTarget> {
         });
     }
 
-    targets.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+    targets.sort_by_key(|target| std::cmp::Reverse(target.bytes));
     targets
 }
 

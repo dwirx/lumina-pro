@@ -457,52 +457,6 @@ pub fn draw_shield_icon(painter: &Painter, center: Pos2, size: f32, color: Color
     painter.add(Shape::convex_polygon(pts, fill, Stroke::new(1.35_f32, color)));
 }
 
-/// Draws a crisp custom checkbox with emerald checkmark.
-pub fn custom_checkbox(ui: &mut Ui, checked: &mut bool) -> bool {
-    let size = Vec2::new(17.0, 17.0);
-    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
-    let response = response.on_hover_cursor(CursorIcon::PointingHand);
-
-    let mut changed = false;
-    if response.clicked() {
-        *checked = !*checked;
-        changed = true;
-    }
-
-    if ui.is_rect_visible(rect) {
-        let painter = ui.painter();
-        let rounding = Rounding::same(4.5);
-        let (bg, border) = if *checked {
-            (
-                if response.hovered() {
-                    CLEANER_ACCENT_LIGHT
-                } else {
-                    CLEANER_ACCENT
-                },
-                CLEANER_ACCENT_LIGHT,
-            )
-        } else if response.hovered() {
-            (CONTROL_BG_HOVER, CLEANER_BORDER)
-        } else {
-            (CONTROL_BG, BORDER)
-        };
-
-        painter.rect_filled(rect, rounding, bg);
-        painter.rect_stroke(rect, rounding, Stroke::new(1.0_f32, border));
-
-        if *checked {
-            let p1 = Pos2::new(rect.left() + 4.0, rect.center().y + 0.5);
-            let p2 = Pos2::new(rect.center().x - 1.0, rect.bottom() - 4.0);
-            let p3 = Pos2::new(rect.right() - 3.5, rect.top() + 4.5);
-            let check_stroke = Stroke::new(2.0_f32, BG_DARK);
-            painter.line_segment([p1, p2], check_stroke);
-            painter.line_segment([p2, p3], check_stroke);
-        }
-    }
-
-    changed
-}
-
 // ---------------------------------------------------------------------------
 // Custom Interactive Widgets
 // ---------------------------------------------------------------------------

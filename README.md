@@ -101,10 +101,11 @@ Automatically detects every active Windows display and binds the optimal control
 
 **Auto Clean now** scans again and removes rebuildable caches with detected content. Manual selections, offline storage, administrator-only targets and the Recycle Bin are excluded from this mode. For recurring runs, enable **Every 24 hours while Lumina is open**. The first scheduled run is 24 hours after enabling it. Closing Lumina ends the schedule. Use **Dry Run** to preview a manual selection.
 
-Open **Clean** to scan supported locations for the current installation. The catalog covers browser channels and profiles, application caches, and Windows, graphics, and developer caches. Only categories of rebuildable content with scan results are preselected.
+Open **Clean** to scan supported locations for the current installation. The catalog covers browser channels and profiles, application caches, and Windows, graphics, and developer caches.
 
-- Review the category list and file previews, then use **Dry Run** or confirm **Clean Selected**. The cleaner skips files it cannot open exclusively and rejects junctions and reparse points.
-- Opt in individually to caches that may include offline content, developer caches, and the Recycle Bin. Windows system Temp, crash dumps, and NVIDIA installer packages require administrator rights and individual selection.
+- **Auto-select** applies a preset after Analyze. **Safe** selects recommended caches and eligible old temporary files, **Safe+Temp** also selects other Temp categories you can access, and **Deep** selects all available categories for review. Editing the selection switches to **Manual** and carries your choices into the next scan.
+- Expand a category to see its largest file samples and browse its target paths. Use **Dry Run** to check cleanup candidates or choose **Clean Selected** and confirm. The cleaner skips files it cannot open exclusively and rejects junctions and reparse points.
+- Review offline content, developer caches, and the Recycle Bin before confirming. Windows system Temp, crash dumps, and NVIDIA installer packages require administrator rights.
 - **Delivery Optimization…** opens Windows Disk Cleanup without Lumina requesting elevation. Select **Delivery Optimization Files** in the Windows dialog when it is offered, and review the other selections before continuing. The direct PowerShell cache-removal cmdlet requires an elevated session.
 
 ### 4. WizTree Pro Disk Analyzer & Treemap

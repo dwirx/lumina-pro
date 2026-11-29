@@ -6,6 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.0-beta.5] - 2026-11-30
+
+### Added
+
+- Browse every cleanup target location and open it in Explorer or copy its path. Search categories, target paths, and the largest scanned file samples.
+- The selection summary shows estimated size, file count, and selected categories outside the current filter.
+
+### Changed
+
+- Aligned category rows and grouped Dry Run and Clean Selected in one action bar. Cleaning the selection requires confirmation.
+- Safe, Safe+Temp, and Deep apply automatically after Analyze. Editing a checkbox, group, or Quick Select preset switches to Manual and preserves your choices on the next scan.
+- Show actual C: free space and group totals separately from the cleanup estimate, which can include targets on other drives.
+
+### Fixed
+
+- Empty categories can no longer be added via bulk selection.
+- Fixed Clippy errors in AI Tool Cleanup that blocked the previous Windows release workflow.
+
 ## [0.2.0-beta.4] - 2026-11-30
 
 ### Added
