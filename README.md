@@ -103,7 +103,7 @@ Automatically detects every active Windows display and binds the optimal control
 
 Open **Clean** to scan supported locations for the current installation. The catalog covers browser channels and profiles, application caches, and Windows, graphics, and developer caches.
 
-- **Auto-select** applies a preset after Analyze. **Safe** selects recommended caches and eligible old temporary files, **Safe+Temp** also selects other Temp categories you can access, and **Deep** selects all available categories for review. Editing the selection switches to **Manual** and carries your choices into the next scan.
+- Check individual categories or use **Select all**. When a search is active, **Select results** changes the matching categories. **Selection** offers optional **Temporary files** and **All available** modes that apply after Analyze. Editing a checkbox switches to **Manual** and carries your choices into the next scan.
 - Expand a category to see its largest file samples and browse its target paths. Use **Dry Run** to check cleanup candidates or choose **Clean Selected** and confirm. The cleaner skips files it cannot open exclusively and rejects junctions and reparse points.
 - Review offline content, developer caches, and the Recycle Bin before confirming. Windows system Temp, crash dumps, and NVIDIA installer packages require administrator rights.
 - **Delivery Optimization…** opens Windows Disk Cleanup without Lumina requesting elevation. Select **Delivery Optimization Files** in the Windows dialog when it is offered, and review the other selections before continuing. The direct PowerShell cache-removal cmdlet requires an elevated session.

@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.0-beta.6] - 2026-11-30
+
+### Added
+
+- Select cleanup categories directly from a Windows-style checklist. Use Select all, select a group, or use Select results while searching. Bulk selection skips empty categories and categories that require elevation.
+- The Selection menu offers optional Temporary files and All available modes for future scans.
+
+### Changed
+
+- Categories start unchecked in Manual mode. Manual selections carry into the next scan, and the Safe, Safe+Temp, and Deep presets were retired.
+- Temporary-file categories appear first under Windows System. Checkboxes align on the left, and file counts and sizes align on the right.
+- The Clean header uses two compact rows for scan status, search, and selection controls. Auto Clean, scheduling, administrator access, and scan details are in More. Dry Run and Clean Selected stay together below the list.
+
 ## [0.2.0-beta.5] - 2026-11-30
 
 ### Added

@@ -77,18 +77,16 @@ struct CleanReportBanner {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AutoSelectMode {
-    Safe,
-    SafeAndTemp,
-    Deep,
     Manual,
+    TemporaryFiles,
+    AllAvailable,
 }
 
 impl AutoSelectMode {
-    const ALL: [(Self, &str, &str); 4] = [
-        (Self::Safe, "Safe", "Auto-select recommended Safe rebuildable caches after each scan"),
-        (Self::SafeAndTemp, "Safe+Temp", "Auto-select Safe caches plus User & Windows Temp folders after each scan"),
-        (Self::Deep, "Deep", "Selects advanced categories, offline content, and Recycle Bin. Review before cleaning."),
-        (Self::Manual, "Manual", "Keep your custom manual selection across rescans"),
+    const ALL: [(Self, &str, &str); 3] = [
+        (Self::Manual, "Manual", "Choose categories with their checkboxes."),
+        (Self::TemporaryFiles, "Temporary files", "Select available user and Windows temporary-file categories after Analyze."),
+        (Self::AllAvailable, "All available", "Select all available categories after Analyze, including offline content and the Recycle Bin."),
     ];
 }
 
@@ -139,7 +137,7 @@ impl CleanerTab {
             analysis_opened: false,
             is_elevated: cleaner::is_elevated(),
             sub_view: CleanerSubView::JunkCleaner,
-            auto_select_mode: AutoSelectMode::Safe,
+            auto_select_mode: AutoSelectMode::Manual,
             drives: Vec::new(),
             drive_job: None,
             categories: Vec::new(),
@@ -352,30 +350,17 @@ impl CleanerTab {
     }
 
     fn apply_auto_select_mode(&self, cats: &[CleanCategory]) -> HashSet<String> {
-        match self.auto_select_mode {
-            AutoSelectMode::Safe => default_safe_selection(cats),
-            AutoSelectMode::SafeAndTemp => {
-                let mut ids = default_safe_selection(cats);
-                for c in cats {
-                    if matches!(c.id.as_str(), "aged-user-temp" | "user-temp" | "win-temp")
-                        && (c.size_bytes > 0 || c.file_count > 0)
-                        && (!c.requires_admin_hint || self.is_elevated)
-                    {
-                        ids.insert(c.id.clone());
-                    }
-                }
-                ids
-            }
-            AutoSelectMode::Deep => cats
-                .iter()
-                .filter(|c| {
-                    (c.size_bytes > 0 || c.file_count > 0)
-                        && (!c.requires_admin_hint || self.is_elevated)
-                })
-                .map(|c| c.id.clone())
-                .collect(),
-            AutoSelectMode::Manual => preserve_selection_after_rescan(&self.selected_ids, cats),
+        if self.auto_select_mode == AutoSelectMode::Manual {
+            return preserve_selection_after_rescan(&self.selected_ids, cats);
         }
+        cats.iter()
+            .filter(|cat| selectable_category(cat, self.is_elevated))
+            .filter(|cat| {
+                self.auto_select_mode == AutoSelectMode::AllAvailable
+                    || temp_category_order(&cat.id) < 3
+            })
+            .map(|cat| cat.id.clone())
+            .collect()
     }
 
     fn selection_edited(&mut self) {
@@ -439,8 +424,8 @@ impl CleanerTab {
                     self.junk_scan_job = None;
                     if !was_cancelled {
                         cats.sort_by(|a, b| {
-                            a.is_advanced
-                                .cmp(&b.is_advanced)
+                            temp_category_order(&a.id)
+                                .cmp(&temp_category_order(&b.id))
                                 .then_with(|| b.size_bytes.cmp(&a.size_bytes))
                                 .then_with(|| a.name.cmp(&b.name))
                         });
@@ -455,7 +440,7 @@ impl CleanerTab {
                         let reclaimable: u64 = cats.iter().map(|c| c.size_bytes).sum();
                         self.categories = cats;
                         if purpose == ScanPurpose::AutoClean {
-                            let ids: Vec<_> = default_safe_selection(&self.categories)
+                            let ids: Vec<_> = recommended_auto_clean_selection(&self.categories)
                                 .into_iter()
                                 .collect();
                             if ids.is_empty() {
@@ -544,52 +529,36 @@ impl CleanerTab {
 
     pub fn ui(&mut self, ui: &mut Ui, ctx: &Context) -> Option<CleanerFeedback> {
         self.ensure_initialized(ctx);
-        let mut feedback = None;
-
-        if self.sub_view == CleanerSubView::DiskExplorer && self.choosing_drive {
-            return self.drive_landing(ui, ctx).or(feedback);
+        if self.sub_view == CleanerSubView::JunkCleaner {
+            return self.render_ccleaner_view(ui, ctx);
+        }
+        if self.choosing_drive {
+            return self.drive_landing(ui, ctx);
         }
 
-        // 1. Compact Top Status Bar with Admin / MFT Turbo Badge or Relaunch Button
-        if let Some(fb) = self.render_admin_status_bar(ui, ctx) {
-            feedback = Some(fb);
-        }
+        let feedback = self.render_admin_status_bar(ui, ctx);
         ui.add_space(6.0);
-
-        // 2. Compact Responsive 2-4 Column Drive Cards Strip
-        if self.sub_view == CleanerSubView::DiskExplorer {
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(!self.wiztree.is_scanning(), egui::Button::new("All drives"))
-                    .clicked()
-                {
-                    self.choosing_drive = true;
-                    self.start_drive_refresh(ctx);
-                }
-                ui.label(self.wiztree.target_root().display().to_string());
-            });
-            ui.add_space(7.0);
-        }
-
-        let sub_fb = match self.sub_view {
-            CleanerSubView::JunkCleaner => self.render_ccleaner_view(ui, ctx),
-            CleanerSubView::DiskExplorer => {
-                let outcome = render_wiztree_view(ui, ctx, &mut self.wiztree);
-                if outcome.drives_changed {
-                    self.start_drive_refresh(ctx);
-                }
-                if outcome.relaunch_as_admin {
-                    Some(self.trigger_relaunch_as_admin(ctx))
-                } else {
-                    outcome.feedback.map(map_wiztree_feedback)
-                }
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(!self.wiztree.is_scanning(), egui::Button::new("All drives"))
+                .clicked()
+            {
+                self.choosing_drive = true;
+                self.start_drive_refresh(ctx);
             }
-        };
-        if sub_fb.is_some() {
-            feedback = sub_fb;
-        }
+            ui.label(self.wiztree.target_root().display().to_string());
+        });
+        ui.add_space(7.0);
 
-        feedback
+        let outcome = render_wiztree_view(ui, ctx, &mut self.wiztree);
+        if outcome.drives_changed {
+            self.start_drive_refresh(ctx);
+        }
+        if outcome.relaunch_as_admin {
+            Some(self.trigger_relaunch_as_admin(ctx))
+        } else {
+            outcome.feedback.map(map_wiztree_feedback).or(feedback)
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -677,9 +646,7 @@ impl CleanerTab {
         let mut feedback: Option<CleanerFeedback> = None;
 
         ui.horizontal(|ui| {
-            let drives_summary = if self.sub_view == CleanerSubView::JunkCleaner {
-                "Rebuildable caches are preselected. Review opt-in items before cleanup.".to_owned()
-            } else if self.drives.is_empty() {
+            let drives_summary = if self.drives.is_empty() {
                 "Scanning Windows drives...".to_owned()
             } else {
                 let total_free: u64 = self.drives.iter().map(|d| d.free_bytes).sum();
@@ -1066,9 +1033,7 @@ impl CleanerTab {
                     .categories
                     .iter()
                     .filter(|cat| {
-                        ids.contains(&cat.id.as_str())
-                            && has_targets(cat)
-                            && (!cat.requires_admin_hint || self.is_elevated)
+                        ids.contains(&cat.id.as_str()) && selectable_category(cat, self.is_elevated)
                     })
                     .collect();
                 let bytes = eligible.iter().map(|cat| cat.size_bytes).sum();
@@ -1102,21 +1067,296 @@ impl CleanerTab {
         });
     }
 
+    fn render_clean_tools(&mut self, ui: &mut Ui, ctx: &Context) -> Option<CleanerFeedback> {
+        let mut feedback = None;
+        ui.menu_button("More", |ui| {
+            let can_auto = self.clean_job.is_none()
+                && !self.confirming_clean
+                && self.confirm_single_clean_id.is_none()
+                && self.junk_scan_job.as_ref().is_none_or(|job| {
+                    job.purpose == ScanPurpose::Analyze && !job.cancel.load(Ordering::Relaxed)
+                });
+            if ui.add_enabled(can_auto, egui::Button::new("Auto Clean now"))
+                .on_hover_text("Scan and remove recommended caches and eligible old temporary files.")
+                .clicked()
+            {
+                if let Some(job) = &mut self.junk_scan_job {
+                    job.purpose = ScanPurpose::AutoClean;
+                } else {
+                    self.start_junk_scan_internal(ctx, ScanPurpose::AutoClean);
+                }
+                ui.close_menu();
+            }
+            let mut daily = self.next_auto_clean.is_some();
+            if ui.checkbox(&mut daily, "Auto Clean every 24 hours")
+                .on_hover_text("Runs while Lumina is open.")
+                .changed()
+            {
+                self.next_auto_clean = daily.then(|| Instant::now() + AUTO_INTERVAL);
+                ctx.request_repaint();
+            }
+            ui.separator();
+            if ui.button("Delivery Optimization…")
+                .on_hover_text("Open Windows Disk Cleanup to manage Delivery Optimization files.")
+                .clicked()
+            {
+                feedback = Some(match cleaner::open_delivery_cleanup() {
+                    Ok(()) => CleanerFeedback::Info("In Windows Disk Cleanup, select Delivery Optimization Files and review the other selections.".into()),
+                    Err(error) => CleanerFeedback::Error(error.to_string()),
+                });
+                ui.close_menu();
+            }
+            if self.is_elevated {
+                ui.small("Administrator active");
+            } else {
+                let protected: u64 = self.categories.iter()
+                    .filter(|cat| cat.requires_admin_hint)
+                    .map(|cat| cat.size_bytes)
+                    .sum();
+                if ui.add_enabled(self.junk_scan_job.is_none() && self.clean_job.is_none(), egui::Button::new("Run as Administrator"))
+                    .on_hover_text(format!("Unlock protected Windows cleanup categories ({} detected).", format_bytes(protected)))
+                    .clicked()
+                {
+                    feedback = Some(self.trigger_relaunch_as_admin(ctx));
+                    ui.close_menu();
+                }
+            }
+            ui.separator();
+            ui.collapsing("Scan details", |ui| {
+                ui.small(format!("{} supported cache locations", cleaner::supported_cache_locations()));
+                if let Some(ms) = self.last_scan_ms {
+                    ui.small(format!("Last scan took {ms} ms"));
+                }
+                if let Some(drive) = self.drives.iter().find(|d| d.root.eq_ignore_ascii_case(r"C:\")) {
+                    ui.small(format!("C: free  {}", format_bytes(drive.free_bytes)));
+                    if drive.total_bytes > 0 {
+                        let used = drive.total_bytes.saturating_sub(drive.free_bytes) as f32 / drive.total_bytes as f32;
+                        ui.add(egui::ProgressBar::new(used).desired_width(200.0)
+                            .fill(theme::drive_usage_color(used * 100.0)).show_percentage());
+                    }
+                }
+            });
+        });
+        feedback
+    }
+
+    fn render_clean_header(
+        &mut self,
+        ui: &mut Ui,
+        ctx: &Context,
+        total_reclaimable: u64,
+    ) -> Option<CleanerFeedback> {
+        let mut feedback = None;
+        ui.horizontal(|ui| {
+            ui.heading("Temporary files");
+            if self.clean_job.is_some() || self.junk_scan_job.is_some() {
+                ui.spinner();
+                let status = match (&self.clean_job, &self.junk_scan_job) {
+                    (Some(job), _) if job.cancel.load(Ordering::Relaxed) => "Stopping…",
+                    (_, Some(job)) if job.cancel.load(Ordering::Relaxed) => "Stopping…",
+                    (Some(job), _) if job.dry_run => "Running dry run…",
+                    (Some(_), _) => "Cleaning…",
+                    (_, Some(job)) if job.purpose == ScanPurpose::AutoClean => {
+                        "Auto Clean scanning…"
+                    }
+                    _ => "Scanning…",
+                };
+                ui.label(RichText::new(status).color(theme::TEXT_SECONDARY));
+            } else if self.has_scanned_once {
+                ui.label(
+                    RichText::new(format!("{} found", format_bytes(total_reclaimable)))
+                        .color(theme::TEXT_SECONDARY),
+                )
+                .on_hover_text("Estimated size of all categories in the latest scan.");
+            }
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                feedback = self.render_clean_tools(ui, ctx);
+                if let Some(job) = &self.clean_job {
+                    if theme::action_button(
+                        ui,
+                        "Stop",
+                        Vec2::new(82.0, 28.0),
+                        ActionStyle::AmberSubtle,
+                        !job.cancel.load(Ordering::Relaxed),
+                    )
+                    .clicked()
+                    {
+                        job.cancel.store(true, Ordering::Relaxed);
+                    }
+                } else if let Some(job) = &self.junk_scan_job {
+                    if theme::action_button(
+                        ui,
+                        "Cancel scan",
+                        Vec2::new(96.0, 28.0),
+                        ActionStyle::AmberSubtle,
+                        !job.cancel.load(Ordering::Relaxed),
+                    )
+                    .clicked()
+                    {
+                        job.cancel.store(true, Ordering::Relaxed);
+                    }
+                } else if theme::action_button(
+                    ui,
+                    "Analyze",
+                    Vec2::new(82.0, 28.0),
+                    ActionStyle::EmeraldSubtle,
+                    true,
+                )
+                .clicked()
+                {
+                    self.start_junk_scan(ctx);
+                }
+            });
+        });
+        feedback
+    }
+
+    fn render_clean_filters(&mut self, ui: &mut Ui, busy: bool) {
+        ui.horizontal(|ui| {
+            let can_clear = !self.category_filter.is_empty();
+            let search_width = (ui.available_width() - 340.0).clamp(110.0, 470.0);
+            ui.add_sized(
+                Vec2::new(search_width, 28.0),
+                TextEdit::singleline(&mut self.category_filter)
+                    .hint_text("Search categories or files"),
+            )
+            .on_hover_text("Search by category name, target path, or sample file.");
+            if can_clear
+                && ui
+                    .small_button("Clear")
+                    .on_hover_text("Clear search")
+                    .clicked()
+            {
+                self.category_filter.clear();
+            }
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.menu_button("View", |ui| {
+                    let empty = self
+                        .categories
+                        .iter()
+                        .filter(|cat| !has_targets(cat))
+                        .count();
+                    ui.checkbox(&mut self.hide_empty, format!("Hide empty ({empty})"));
+                    let any_expanded = !self.expanded_categories.is_empty();
+                    if ui
+                        .button(if any_expanded {
+                            "Collapse details"
+                        } else {
+                            "Expand details"
+                        })
+                        .clicked()
+                    {
+                        if any_expanded {
+                            self.expanded_categories.clear();
+                        } else {
+                            self.expanded_categories = self
+                                .categories
+                                .iter()
+                                .filter(|cat| has_category_details(cat))
+                                .map(|cat| cat.id.clone())
+                                .collect();
+                        }
+                        ui.close_menu();
+                    }
+                });
+
+                let (_, mode_label, description) = AutoSelectMode::ALL
+                    .iter()
+                    .find(|(mode, _, _)| *mode == self.auto_select_mode)
+                    .expect("each selection mode has a display label");
+                ui.menu_button(format!("Selection · {mode_label}"), |ui| {
+                    for (mode, label, tip) in AutoSelectMode::ALL {
+                        if ui
+                            .add_enabled(
+                                !busy,
+                                egui::SelectableLabel::new(self.auto_select_mode == mode, label),
+                            )
+                            .on_hover_text(tip)
+                            .clicked()
+                        {
+                            self.selection_edited();
+                            self.auto_select_mode = mode;
+                            self.selected_ids = self.apply_auto_select_mode(&self.categories);
+                            ui.close_menu();
+                        }
+                    }
+                    ui.separator();
+                    ui.collapsing("Quick select", |ui| {
+                        ui.set_max_width(255.0);
+                        self.render_quick_select(ui, busy);
+                    });
+                    if ui
+                        .add_enabled(
+                            !busy && !self.selected_ids.is_empty(),
+                            egui::Button::new("Clear selection"),
+                        )
+                        .clicked()
+                    {
+                        self.selected_ids.clear();
+                        self.selection_edited();
+                        ui.close_menu();
+                    }
+                })
+                .response
+                .on_hover_text(*description);
+            });
+        });
+    }
+
+    fn render_clean_report(&mut self, ui: &mut Ui) {
+        let Some(report) = &self.last_clean_report else {
+            return;
+        };
+        let mut dismiss = false;
+        Frame::none()
+            .fill(theme::SURFACE_ALT)
+            .rounding(8.0)
+            .inner_margin(Margin::symmetric(9.0, 4.0))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.strong(if report.dry_run {
+                        "Dry run"
+                    } else {
+                        "Last cleanup"
+                    });
+                    let summary = format_clean_summary(&report.result, report.dry_run);
+                    let summary_width = (ui.available_width() - 145.0).max(0.0);
+                    ui.add_sized(
+                        Vec2::new(summary_width, 22.0),
+                        egui::Label::new(RichText::new(&summary).color(theme::TEXT_SECONDARY))
+                            .truncate(),
+                    )
+                    .on_hover_text(summary);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        dismiss = ui.small_button("Dismiss").clicked();
+                        ui.menu_button("Details", |ui| {
+                            ui.set_max_width(380.0);
+                            ui.label(format!(
+                                "{} directories · {} ms",
+                                format_count(report.result.deleted_dirs),
+                                report.result.duration_ms
+                            ));
+                            for note in &report.result.notes {
+                                ui.label(note);
+                            }
+                        });
+                    });
+                });
+            });
+        if dismiss {
+            self.last_clean_report = None;
+        }
+    }
+
     fn render_ccleaner_view(&mut self, ui: &mut Ui, ctx: &Context) -> Option<CleanerFeedback> {
-        let mut feedback: Option<CleanerFeedback> = None;
-        let is_scanning = self.junk_scan_job.is_some();
-        let is_cleaning = self.clean_job.is_some();
-        let busy = is_scanning || is_cleaning;
+        const DETAILS_WIDTH: f32 = 24.0;
+        const SIZE_WIDTH: f32 = 75.0;
+        const FILES_WIDTH: f32 = 86.0;
 
+        let mut feedback = None;
         let total_reclaimable: u64 = self.categories.iter().map(|c| c.size_bytes).sum();
-        let admin_reclaimable: u64 = self
-            .categories
-            .iter()
-            .filter(|c| c.requires_admin_hint)
-            .map(|c| c.size_bytes)
-            .sum();
-
-        let mut relaunch_requested = false;
         let mut single_clean_id: Option<String> = None;
         let mut recycle_sample_path: Option<PathBuf> = None;
 
@@ -1126,406 +1366,35 @@ impl CleanerTab {
             .rounding(Rounding::same(theme::CARD_ROUNDING))
             .inner_margin(Margin::symmetric(12.0, 10.0))
             .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.heading("Cache cleanup");
-                    ui.label(RichText::new(format!("{} supported cache locations", cleaner::supported_cache_locations())).color(theme::TEXT_SECONDARY));
-                    if ui.button("Delivery Optimization…").on_hover_text("Open Windows Disk Cleanup and select Delivery Optimization Files").clicked() {
-                        feedback = Some(match cleaner::open_delivery_cleanup() {
-                            Ok(()) => CleanerFeedback::Info("In Windows Disk Cleanup, select Delivery Optimization Files and review the other selections.".into()),
-                            Err(error) => CleanerFeedback::Error(error.to_string()),
-                        });
-                    }
-                });
-                ui.add_space(5.0);
-                ui.horizontal_wrapped(|ui| {
-                    let can_auto = !is_cleaning && self.junk_scan_job.as_ref().is_none_or(|job|
-                        job.purpose == ScanPurpose::Analyze && !job.cancel.load(Ordering::Relaxed));
-                    if ui.add_enabled(can_auto && !self.confirming_clean && self.confirm_single_clean_id.is_none(),
-                        egui::Button::new(RichText::new("Auto Clean now").strong()))
-                        .on_hover_text("Analyze and clean recommended items, including eligible old .tmp files.").clicked() {
-                        if let Some(job) = &mut self.junk_scan_job {
-                            job.purpose = ScanPurpose::AutoClean;
-                        } else {
-                            self.start_junk_scan_internal(ctx, ScanPurpose::AutoClean);
-                        }
-                    }
-                    let mut daily = self.next_auto_clean.is_some();
-                    if ui.checkbox(&mut daily, "Every 24 hours while Lumina is open").changed() {
-                        self.next_auto_clean = daily.then(|| Instant::now() + AUTO_INTERVAL);
-                        ctx.request_repaint();
-                    }
-                });
-                if self.has_scanned_once {
-                    let drive = self.drives.iter().find(|d| d.root.eq_ignore_ascii_case(r"C:\"));
-                    ui.horizontal_wrapped(|ui| {
-                        if let Some(drive) = drive {
-                            ui.small(format!("C: free  {}", format_bytes(drive.free_bytes)));
-                        }
-                        for group in GROUP_ORDER {
-                            let bytes = self.categories.iter().filter(|cat| cat.group == group).map(|cat| cat.size_bytes).sum();
-                            ui.small(format!("{group}  {}", format_bytes(bytes)));
-                        }
-                    });
-                    if let Some(drive) = drive.filter(|drive| drive.total_bytes > 0) {
-                        let used = drive.total_bytes.saturating_sub(drive.free_bytes) as f32 / drive.total_bytes as f32;
-                        let (track, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 5.0), Sense::hover());
-                        response.on_hover_text(format!("C: {:.1}% used", used * 100.0));
-                        ui.painter().rect_filled(track, 2.5, theme::TRACK_BG);
-                        if used > 0.0 {
-                            let mut fill = track;
-                            fill.max.x = track.left() + track.width() * used;
-                            ui.painter().rect_filled(fill, 2.5, theme::drive_usage_color(used * 100.0));
-                        }
-                    }
-                }
-                ui.separator();
-                ui.horizontal_wrapped(|ui| {
-                    if is_scanning {
-                        if theme::action_button(
-                            ui,
-                            "Cancel Analyze",
-                            Vec2::new(108.0, 26.0),
-                            ActionStyle::AmberSubtle,
-                            true,
-                        )
-                        .clicked()
-                        {
-                            if let Some(job) = &self.junk_scan_job {
-                                job.cancel.store(true, Ordering::Relaxed);
-                            }
-                        }
-                    } else if theme::action_button(
-                        ui,
-                        "Analyze",
-                        Vec2::new(84.0, 26.0),
-                        ActionStyle::EmeraldSubtle,
-                        !is_cleaning,
-                    )
-                    .clicked()
-                    {
-                        self.start_junk_scan(ctx);
-                        feedback = Some(CleanerFeedback::Info(
-                            "Analyzing Windows, browser, app & developer caches...".to_owned(),
-                        ));
-                    }
-
-                    ui.add_space(6.0);
-                    let status_summary = if is_scanning {
-                        "Scanning caches & collecting largest file previews...".to_owned()
-                    } else if let Some(ms) = self.last_scan_ms {
-                        format!("{} reclaimable ({} ms)", format_bytes(total_reclaimable), ms)
-                    } else {
-                        format!("{} reclaimable", format_bytes(total_reclaimable))
-                    };
-                    ui.label(
-                        RichText::new(status_summary)
-                            .size(12.5)
-                            .strong()
-                            .color(if total_reclaimable > 0 {
-                                theme::CLEANER_ACCENT_LIGHT
-                            } else {
-                                theme::TEXT_SECONDARY
-                            }),
-                    );
-
-                });
+                feedback = self.render_clean_header(ui, ctx, total_reclaimable);
+                let is_scanning = self.junk_scan_job.is_some();
+                let busy = is_scanning || self.clean_job.is_some();
 
                 if !self.categories.is_empty() {
                     ui.add_space(4.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.strong("Auto-select");
-                        for (mode, label, tip) in AutoSelectMode::ALL {
-                            if ui.add_enabled(!busy, egui::SelectableLabel::new(self.auto_select_mode == mode, label))
-                                .on_hover_text(tip).clicked()
-                            {
-                                self.selection_edited();
-                                self.auto_select_mode = mode;
-                                self.selected_ids = self.apply_auto_select_mode(&self.categories);
-                            }
-                        }
-                        if ui.add_enabled(!busy && !self.selected_ids.is_empty(), egui::Button::new("Clear selection")).clicked() {
-                            self.selected_ids.clear();
+                    self.render_clean_filters(ui, busy);
+                }
+                self.render_clean_report(ui);
+                ui.separator();
+
+                let filtered_cats = filter_categories(&self.categories, &self.category_filter, self.hide_empty);
+                if !filtered_cats.is_empty() {
+                    let (available, selected) = selection_counts(&filtered_cats, &self.selected_ids, self.is_elevated);
+                    let mut all = available > 0 && selected == available;
+                    let partial = selected > 0 && !all;
+                    ui.horizontal(|ui| {
+                        ui.add_space(8.0);
+                        let label = if self.category_filter.trim().is_empty() { "Select all" } else { "Select results" };
+                        if ui.add_enabled(!busy && available > 0, egui::Checkbox::new(&mut all, label).indeterminate(partial))
+                            .on_hover_text("Toggle available categories in the current results. Review offline content and the Recycle Bin before cleaning.")
+                            .changed()
+                        {
+                            toggle_selection(&mut self.selected_ids, &filtered_cats, self.is_elevated);
                             self.selection_edited();
                         }
                     });
-                    if let Some((_, _, description)) = AutoSelectMode::ALL.iter().find(|(mode, _, _)| *mode == self.auto_select_mode) {
-                        ui.small(*description);
-                    }
-
-                    ui.collapsing("Quick select by category", |ui| {
-                        self.render_quick_select(ui, busy);
-                    });
                 }
 
-                // Filter + Hide Empty + Expand/Collapse controls bar
-                if !self.categories.is_empty() {
-                    ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
-                        let filter_w = (ui.available_width() - 282.0).clamp(150.0, 340.0);
-                        ui.add_sized(
-                            Vec2::new(filter_w, 23.0),
-                            TextEdit::singleline(&mut self.category_filter)
-                                .hint_text("Search categories, paths or sample files...")
-                                .font(FontId::proportional(11.5)),
-                        );
-
-                        if !self.category_filter.is_empty()
-                            && theme::action_button(
-                                ui,
-                                "x",
-                                Vec2::new(22.0, 23.0),
-                                ActionStyle::Neutral,
-                                true,
-                            )
-                            .on_hover_text("Clear filter")
-                            .clicked()
-                        {
-                            self.category_filter.clear();
-                        }
-
-                        ui.horizontal_wrapped(|ui| {
-                            let any_expanded = !self.expanded_categories.is_empty();
-                            let exp_label = if any_expanded {
-                                "Collapse Previews"
-                            } else {
-                                "Expand Previews"
-                            };
-                            if theme::action_button(
-                                ui,
-                                exp_label,
-                                Vec2::new(112.0, 23.0),
-                                ActionStyle::Neutral,
-                                true,
-                            )
-                            .on_hover_text("Expand or collapse inline file previews")
-                            .clicked()
-                            {
-                                if any_expanded {
-                                    self.expanded_categories.clear();
-                                } else {
-                                    self.expanded_categories = self
-                                        .categories
-                                        .iter()
-                                        .filter(|c| has_category_details(c))
-                                        .map(|c| c.id.clone())
-                                        .collect();
-                                }
-                            }
-
-                            ui.add_space(4.0);
-                            let empty_count = self
-                                .categories
-                                .iter()
-                                .filter(|c| c.size_bytes == 0 && c.file_count == 0)
-                                .count();
-                            let hide_lbl = if self.hide_empty {
-                                format!("Hiding Empty ({empty_count})")
-                            } else {
-                                format!("Hide Empty ({empty_count})")
-                            };
-                            if theme::action_button(
-                                ui,
-                                &hide_lbl,
-                                Vec2::new(116.0, 23.0),
-                                if self.hide_empty {
-                                    ActionStyle::EmeraldSubtle
-                                } else {
-                                    ActionStyle::Neutral
-                                },
-                                empty_count > 0 || self.hide_empty,
-                            )
-                            .on_hover_text("Toggle hiding categories with 0 B reclaimable")
-                            .clicked()
-                            {
-                                self.hide_empty = !self.hide_empty;
-                            }
-                        });
-                    });
-                }
-
-                // Dismissible Cleanup / Dry-Run Report Card
-                if let Some(report) = &self.last_clean_report {
-                    ui.add_space(6.0);
-                    let mut dismiss_report = false;
-                    let (bg, border, title_color, title_text) = if report.dry_run {
-                        (
-                            theme::AUDIO_SOFT_BG,
-                            theme::AUDIO_BORDER,
-                            theme::AUDIO_ACCENT_LIGHT,
-                            "Dry Run Simulation (no files deleted)",
-                        )
-                    } else {
-                        (
-                            theme::CLEANER_SOFT_BG,
-                            theme::CLEANER_BORDER,
-                            theme::CLEANER_ACCENT_LIGHT,
-                            "Cleanup Complete",
-                        )
-                    };
-
-                    Frame::none()
-                        .fill(bg)
-                        .stroke(Stroke::new(1.0_f32, border))
-                        .rounding(Rounding::same(8.0))
-                        .inner_margin(Margin::symmetric(10.0, 7.0))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(title_text)
-                                        .size(11.5)
-                                        .strong()
-                                        .color(title_color),
-                                );
-                                ui.label(
-                                    RichText::new(format!(
-                                        "| {} | {} dirs | {} ms",
-                                        format_clean_summary(&report.result, report.dry_run),
-                                        format_count(report.result.deleted_dirs),
-                                        report.result.duration_ms
-                                    ))
-                                    .size(11.0)
-                                    .color(theme::TEXT_PRIMARY),
-                                );
-
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if theme::action_button(
-                                        ui,
-                                        "x",
-                                        Vec2::new(20.0, 19.0),
-                                        ActionStyle::Neutral,
-                                        true,
-                                    )
-                                    .on_hover_text("Dismiss report")
-                                    .clicked()
-                                    {
-                                        dismiss_report = true;
-                                    }
-
-                                    if !self.is_elevated && report.result.skipped_files > 0 {
-                                        ui.add_space(6.0);
-                                        if theme::action_button(
-                                            ui,
-                                            "Relaunch as Admin",
-                                            Vec2::new(118.0, 20.0),
-                                            ActionStyle::AmberSubtle,
-                                            true,
-                                        )
-                                        .on_hover_text(
-                                            "Elevate to Administrator to clean skipped protected Windows caches",
-                                        )
-                                        .clicked()
-                                        {
-                                            relaunch_requested = true;
-                                        }
-                                    }
-                                });
-                            });
-
-                            if !report.result.notes.is_empty() {
-                                ui.add_space(2.0);
-                                let note_line = report.result.notes.join("  |  ");
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(note_line)
-                                            .size(10.5)
-                                            .color(theme::TEXT_SECONDARY),
-                                    )
-                                    .truncate(),
-                                );
-                            }
-                        });
-
-                    if dismiss_report {
-                        self.last_clean_report = None;
-                    }
-                } else if !self.is_elevated && admin_reclaimable > 0 && !busy {
-                    // Subtle non-Admin tip when protected system caches contain reclaimable space
-                    ui.add_space(6.0);
-                    Frame::none()
-                        .fill(theme::ACCENT_SOFT_BG)
-                        .stroke(Stroke::new(1.0_f32, theme::ACCENT_BORDER))
-                        .rounding(Rounding::same(7.0))
-                        .inner_margin(Margin::symmetric(10.0, 5.0))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{} in Windows system caches require Administrator rights for full cleaning.",
-                                        format_bytes(admin_reclaimable)
-                                    ))
-                                    .size(11.0)
-                                    .color(theme::ACCENT_LIGHT),
-                                );
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if theme::action_button(
-                                        ui,
-                                        "Run as Admin",
-                                        Vec2::new(92.0, 20.0),
-                                        ActionStyle::AmberSubtle,
-                                        true,
-                                    )
-                                    .clicked()
-                                    {
-                                        relaunch_requested = true;
-                                    }
-                                });
-                            });
-                        });
-                }
-
-                // Live progress banner while scanning or cleaning
-                if is_cleaning || is_scanning {
-                    ui.add_space(6.0);
-                    let banner_text = if is_cleaning {
-                        if self.clean_job.as_ref().is_some_and(|j| j.dry_run) {
-                            "Simulating dry-run across selected categories (no files modified)..."
-                        } else {
-                            "Cleaning selected junk safely (skipping in-use files & preserving protected roots)..."
-                        }
-                    } else if self.junk_scan_job.as_ref().is_some_and(|job| job.purpose == ScanPurpose::AutoClean) {
-                        "Auto Clean is scanning for rebuildable caches..."
-                    } else {
-                        "Analyzing Windows, browser, application and developer caches..."
-                    };
-                    Frame::none()
-                        .fill(theme::CLEANER_SOFT_BG)
-                        .stroke(Stroke::new(1.0_f32, theme::CLEANER_BORDER))
-                        .rounding(Rounding::same(7.0))
-                        .inner_margin(Margin::symmetric(10.0, 6.0))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(banner_text)
-                                        .size(11.5)
-                                        .color(theme::CLEANER_ACCENT_LIGHT),
-                                );
-                                if is_cleaning {
-                                    ui.with_layout(
-                                        Layout::right_to_left(Align::Center),
-                                        |ui| {
-                                            if theme::action_button(
-                                                ui,
-                                                "Stop",
-                                                Vec2::new(48.0, 20.0),
-                                                ActionStyle::AmberSubtle,
-                                                true,
-                                            )
-                                            .clicked()
-                                            {
-                                                if let Some(job) = &self.clean_job {
-                                                    job.cancel.store(true, Ordering::Relaxed);
-                                                }
-                                            }
-                                        },
-                                    );
-                                }
-                            });
-                        });
-                }
-
-                ui.add_space(7.0);
-
-                // Grouped CCleaner+ categories list
                 let list_height = (ui.available_height() - 64.0).max(96.0);
                 let mut open_target: Option<(bool, PathBuf)> = None;
 
@@ -1541,7 +1410,7 @@ impl CleanerTab {
                             ui.vertical_centered(|ui| {
                                 ui.label(
                                     RichText::new(
-                                        "Click Analyze to inspect Windows, browser & app caches",
+                                        "Run Analyze to find cleanup targets.",
                                     )
                                     .size(12.5)
                                     .color(theme::TEXT_SECONDARY),
@@ -1550,17 +1419,12 @@ impl CleanerTab {
                             return;
                         }
 
-                        let filtered_cats = filter_categories(
-                            &self.categories,
-                            &self.category_filter,
-                            self.hide_empty,
-                        );
                         if filtered_cats.is_empty() && !is_scanning {
                             ui.add_space(18.0);
                             ui.vertical_centered(|ui| {
                                 ui.label(
                                     RichText::new(
-                                        "No categories match the current filter (try clearing the filter or showing empty categories).",
+                                        "No categories match your filters.",
                                     )
                                     .size(12.0)
                                     .color(theme::TEXT_SECONDARY),
@@ -1578,86 +1442,44 @@ impl CleanerTab {
                             let group_bytes: u64 = items.iter().map(|c| c.size_bytes).sum();
                             let group_collapsed = self.collapsed_groups.contains(&group);
                             let group_accent = group_accent_color(group);
-                            let mut group_targets = items.iter().filter(|c| bulk_selectable(c) && has_targets(c)).peekable();
-                            let has_group_targets = group_targets.peek().is_some();
-                            let all_group_selected = group_targets.all(|c| self.selected_ids.contains(&c.id));
-                            let mut toggle_group_sel = false;
+                            let (group_available, group_selected) = selection_counts(&items, &self.selected_ids, self.is_elevated);
+                            let mut all = group_available > 0 && group_selected == group_available;
+                            let partial = group_selected > 0 && !all;
 
-                            // Collapsible Group Header Strip with Group Select Toggle
-                            let header_resp = Frame::none()
+                            Frame::none()
                                 .fill(theme::SURFACE_ALT)
                                 .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
                                 .rounding(Rounding::same(7.0))
-                                .inner_margin(Margin::symmetric(10.0, 5.0))
+                                .inner_margin(Margin::symmetric(9.0, 5.0))
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
-                                        let chev = if group_collapsed { ">" } else { "v" };
-                                        ui.label(
-                                            RichText::new(chev)
-                                                .size(11.0)
-                                                .strong()
-                                                .color(group_accent),
-                                        );
-                                        ui.label(
-                                            RichText::new(group.to_string())
-                                                .size(12.0)
-                                                .strong()
-                                                .color(theme::TEXT_PRIMARY),
-                                        );
-                                        ui.label(
-                                            RichText::new(format!("({} categories)", items.len()))
-                                                .size(10.5)
-                                                .color(theme::TEXT_MUTED),
-                                        );
+                                        let name = RichText::new(group.to_string()).size(12.5).strong();
+                                        if ui.add_enabled(!busy && group_available > 0,
+                                            egui::Checkbox::new(&mut all, name).indeterminate(partial))
+                                            .on_hover_text("Toggle available categories in this group and current results.")
+                                            .changed()
+                                        {
+                                            toggle_selection(&mut self.selected_ids, &items, self.is_elevated);
+                                            self.selection_edited();
+                                        }
 
-                                        ui.with_layout(
-                                            Layout::right_to_left(Align::Center),
-                                            |ui| {
-                                                let grp_btn_lbl = if all_group_selected {
-                                                    "Clear"
-                                                } else {
-                                                    "Select"
-                                                };
-                                                if theme::action_button(
-                                                    ui,
-                                                    grp_btn_lbl,
-                                                    Vec2::new(46.0, 19.0),
-                                                    ActionStyle::Neutral,
-                                                    !busy && has_group_targets,
-                                                )
-                                                .on_hover_text(
-                                                    "Toggle recommended categories visible in this group",
-                                                )
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            if theme::action_button(ui, if group_collapsed { ">" } else { "v" },
+                                                Vec2::new(DETAILS_WIDTH, 22.0), ActionStyle::Neutral, true)
+                                                .on_hover_text(if group_collapsed { "Show categories" } else { "Hide categories" })
                                                 .clicked()
-                                                {
-                                                    toggle_group_sel = true;
-                                                }
-
-                                                ui.add_space(8.0);
-                                                ui.label(
-                                                    RichText::new(format_bytes(group_bytes))
-                                                        .size(11.5)
-                                                        .strong()
-                                                        .color(if group_bytes > 0 {
-                                                            group_accent
-                                                        } else {
-                                                            theme::TEXT_MUTED
-                                                        }),
-                                                );
-                                            },
-                                        );
+                                            {
+                                                toggle_group_collapsed(&mut self.collapsed_groups, group);
+                                            }
+                                            ui.allocate_ui_with_layout(Vec2::new(SIZE_WIDTH, 22.0),
+                                                Layout::right_to_left(Align::Center), |ui| {
+                                                    ui.set_min_width(SIZE_WIDTH);
+                                                    ui.label(RichText::new(format_bytes(group_bytes)).size(11.5).strong()
+                                                        .color(if group_bytes > 0 { group_accent } else { theme::TEXT_SECONDARY }));
+                                                });
+                                        });
                                     });
                                 });
-
-                            if toggle_group_sel {
-                                toggle_group_selection(&mut self.selected_ids, &items);
-                                self.selection_edited();
-                            } else if ui.rect_contains_pointer(header_resp.response.rect) {
-                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                                if ui.input(|i| i.pointer.primary_clicked()) {
-                                    toggle_group_collapsed(&mut self.collapsed_groups, group);
-                                }
-                            }
 
                             if group_collapsed {
                                 continue;
@@ -1685,103 +1507,68 @@ impl CleanerTab {
                                     .fill(row_bg)
                                     .stroke(Stroke::new(1.0_f32, row_border))
                                     .rounding(Rounding::same(8.0))
-                                    .inner_margin(Margin::symmetric(9.0, 6.0))
+                                    .inner_margin(Margin::symmetric(9.0, 5.0))
                                     .show(ui, |ui| {
                                         ui.allocate_ui_with_layout(
                                             Vec2::new(ui.available_width(), 28.0),
                                             Layout::left_to_right(Align::Center),
                                             |ui| {
-                                                let expand_label = if is_expanded { "v" } else { ">" };
-                                                if theme::action_button(ui, expand_label, Vec2::new(22.0, 22.0), ActionStyle::Neutral, has_details)
-                                                    .on_hover_text("Show category details").clicked()
-                                                {
-                                                    toggle_category_expanded(&mut self.expanded_categories, &cat.id);
-                                                }
-
-                                                if ui.add_enabled(!busy && allowed && !is_empty_cat,
-                                                    egui::Checkbox::without_text(&mut checked))
-                                                    .on_disabled_hover_text(if busy {
-                                                        "Wait for the active scan or cleanup."
-                                                    } else if !allowed {
-                                                        "Administrator rights required."
-                                                    } else {
-                                                        "No cleanup targets found."
-                                                    }).changed()
-                                                {
-                                                    if checked {
-                                                        self.selected_ids.insert(cat.id.clone());
-                                                    } else {
-                                                        self.selected_ids.remove(&cat.id);
-                                                    }
-                                                    self.selection_edited();
-                                                }
-
-                                                let name_width = (ui.available_width() - 261.0).max(0.0);
-                                                ui.allocate_ui_with_layout(Vec2::new(name_width, 24.0), Layout::left_to_right(Align::Center), |ui| {
-                                                    let name = RichText::new(&cat.name).size(12.5).strong().color(if is_empty_cat {
+                                                let right_width = DETAILS_WIDTH + SIZE_WIDTH + FILES_WIDTH + 4.0 * ui.spacing().item_spacing.x;
+                                                let name_width = (ui.available_width() - right_width).max(0.0);
+                                                ui.allocate_ui_with_layout(Vec2::new(name_width, 26.0), Layout::left_to_right(Align::Center), |ui| {
+                                                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                                                    let name = RichText::new(&cat.name).size(13.0).strong().color(if is_empty_cat {
                                                         theme::TEXT_SECONDARY
                                                     } else {
                                                         theme::TEXT_PRIMARY
                                                     });
-                                                    if ui.add(egui::Label::new(name).truncate().sense(Sense::click()))
-                                                        .on_hover_text(build_category_tooltip(&cat, self.is_elevated))
-                                                        .clicked() && has_details
+                                                    let checkbox = egui::Checkbox::new(&mut checked, name);
+                                                    if ui.add_enabled(!busy && selectable_category(&cat, self.is_elevated), checkbox)
+                                                        .on_hover_text(format!("{}\n{}", cat.name, cat.description))
+                                                        .on_disabled_hover_text(if !allowed {
+                                                            "Requires Administrator. Use More to relaunch."
+                                                        } else if busy {
+                                                            "Wait for the active scan or cleanup."
+                                                        } else {
+                                                            "No cleanup targets found."
+                                                        }).changed()
                                                     {
-                                                        toggle_category_expanded(&mut self.expanded_categories, &cat.id);
+                                                        if checked {
+                                                            self.selected_ids.insert(cat.id.clone());
+                                                        } else {
+                                                            self.selected_ids.remove(&cat.id);
+                                                        }
+                                                        self.selection_edited();
+                                                    }
+                                                    if !allowed {
+                                                        ui.label(RichText::new("Needs admin").size(11.0).color(theme::ACCENT_LIGHT))
+                                                            .on_hover_text("Choose More → Run as Administrator to unlock this category.");
                                                     }
                                                 });
 
                                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                                    if theme::action_button(ui, "Open", Vec2::new(44.0, 22.0), ActionStyle::Neutral, true)
-                                                        .on_hover_text("Open the category location in Explorer").clicked()
+                                                    if theme::action_button(ui, if is_expanded { "v" } else { ">" },
+                                                        Vec2::new(DETAILS_WIDTH, 22.0), ActionStyle::Neutral, has_details)
+                                                        .on_hover_text(if is_expanded { "Hide details" } else { "Show details" })
+                                                        .clicked()
                                                     {
-                                                        open_target = Some((cat.is_recycle_bin, cat.open_path.clone()));
+                                                        toggle_category_expanded(&mut self.expanded_categories, &cat.id);
                                                     }
                                                     for (text, width, color) in [
-                                                        (format_bytes(cat.size_bytes), 67.0, theme::TEXT_PRIMARY),
-                                                        (format!("{} files", format_count(cat.file_count)), 63.0, theme::TEXT_SECONDARY),
-                                                        (category_status(&cat, self.is_elevated).to_owned(), 75.0,
-                                                            if bulk_selectable(&cat) { theme::CLEANER_ACCENT_LIGHT } else { theme::ACCENT_LIGHT }),
+                                                        (format_bytes(cat.size_bytes), SIZE_WIDTH, theme::TEXT_PRIMARY),
+                                                        (format!("{} files", format_count(cat.file_count)), FILES_WIDTH, theme::TEXT_SECONDARY),
                                                     ] {
-                                                        ui.add_sized(Vec2::new(width, 22.0), egui::Label::new(
-                                                            RichText::new(&text).size(11.0).color(color)
-                                                        ).truncate()).on_hover_text(text);
+                                                        ui.allocate_ui_with_layout(Vec2::new(width, 22.0),
+                                                            Layout::right_to_left(Align::Center), |ui| {
+                                                                ui.set_min_width(width);
+                                                                ui.add(egui::Label::new(RichText::new(&text).size(11.5).color(color)).truncate())
+                                                                    .on_hover_text(text);
+                                                            },
+                                                        );
                                                     }
                                                 });
                                             },
                                         );
-
-                                        // Subtle proportional size bar inside each non-empty category card
-                                        if cat.size_bytes > 0 && total_reclaimable > 0 {
-                                            ui.add_space(3.0);
-                                            let frac = (cat.size_bytes as f32
-                                                / total_reclaimable as f32)
-                                                .clamp(0.015, 1.0);
-                                            let bar_w = ui.available_width().max(40.0);
-                                            let (bar_rect, _) = ui.allocate_exact_size(
-                                                Vec2::new(bar_w, 3.0),
-                                                Sense::hover(),
-                                            );
-                                            ui.painter().rect_filled(
-                                                bar_rect,
-                                                Rounding::same(1.5),
-                                                theme::TRACK_BG,
-                                            );
-                                            let mut fill = bar_rect;
-                                            fill.max.x = fill.left() + bar_rect.width() * frac;
-                                            let bar_color = if checked {
-                                                theme::CLEANER_ACCENT_LIGHT
-                                            } else if cat.is_advanced {
-                                                theme::ACCENT
-                                            } else {
-                                                theme::AUDIO_ACCENT
-                                            };
-                                            ui.painter().rect_filled(
-                                                fill,
-                                                Rounding::same(1.5),
-                                                bar_color,
-                                            );
-                                        }
 
                                         // Inline CCleaner-style File Preview drawer when expanded
                                         if is_expanded && has_details {
@@ -1800,9 +1587,8 @@ impl CleanerTab {
                                                     );
                                                     ui.horizontal_wrapped(|ui| {
                                                         ui.small(format!("{} files · {} estimated", format_count(cat.file_count), format_bytes(cat.size_bytes)));
-                                                        ui.small(category_status(&cat, self.is_elevated));
-                                                        if cat.is_recycle_bin {
-                                                            ui.small("Windows Recycle Bin");
+                                                        if ui.small_button("Open in Explorer").clicked() {
+                                                            open_target = Some((cat.is_recycle_bin, cat.open_path.clone()));
                                                         }
                                                     });
                                                     if !cat.paths.is_empty() {
@@ -2035,45 +1821,55 @@ impl CleanerTab {
 
                 let (selected_bytes, selected_count, selected_files) =
                     selected_totals(&self.categories, &self.selected_ids);
+                let query = self.category_filter.trim().to_ascii_lowercase();
                 let hidden = selected_count.saturating_sub(
-                    {
-                        let query = self.category_filter.trim().to_ascii_lowercase();
-                        self.categories.iter().filter(|cat| self.selected_ids.contains(&cat.id) &&
-                            category_matches(cat, &query, self.hide_empty)).count()
-                    },
+                    self.categories.iter().filter(|cat| self.selected_ids.contains(&cat.id) &&
+                        category_matches(cat, &query, self.hide_empty)).count(),
                 );
                 ui.separator();
-                ui.horizontal_wrapped(|ui| {
-                    if self.confirming_clean && !busy {
-                        ui.strong(format!("Permanently clean {} estimated across {} categories?", format_bytes(selected_bytes), selected_count));
-                        if theme::action_button(ui, "Confirm Clean", Vec2::new(112.0, 26.0), ActionStyle::DangerSolid, selected_count > 0).clicked() {
-                            feedback = self.start_clean_selected(ctx, false);
-                        }
-                        if ui.button("Cancel").clicked() {
-                            self.confirming_clean = false;
-                        }
+                ui.horizontal(|ui| {
+                    let confirming = self.confirming_clean && !busy;
+                    let summary = if confirming {
+                        format!("Permanently clean {} across {} categories?", format_bytes(selected_bytes), selected_count)
+                    } else if selected_count > 0 {
+                        format!("{} estimated · {} files · {} selected", format_bytes(selected_bytes), format_count(selected_files), selected_count)
                     } else {
-                        let can_clean = !busy && selected_count > 0;
-                        if theme::action_button(ui, "Clean Selected", Vec2::new(116.0, 26.0), ActionStyle::EmeraldSolid, can_clean).clicked() {
-                            self.confirming_clean = true;
-                            self.confirm_single_clean_id = None;
+                        "No categories selected".to_owned()
+                    };
+
+                    let summary_width = (ui.available_width() - 214.0).max(0.0);
+                    ui.allocate_ui_with_layout(Vec2::new(summary_width, 28.0), Layout::top_down(Align::Min), |ui| {
+                        ui.add(egui::Label::new(RichText::new(&summary).strong()).truncate())
+                            .on_hover_text(summary);
+                        if hidden > 0 {
+                            ui.label(RichText::new(format!("{hidden} selected outside the filter")).small().color(theme::ACCENT_LIGHT));
                         }
-                        if ui.add_enabled(can_clean, egui::Button::new("Dry Run"))
-                            .on_hover_text("Check the current cleanup candidates without deleting files.").clicked()
-                        {
-                            feedback = self.start_clean_selected(ctx, true);
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if confirming {
+                            if theme::action_button(ui, "Confirm Clean", Vec2::new(116.0, 28.0), ActionStyle::DangerSolid, selected_count > 0).clicked() {
+                                feedback = self.start_clean_selected(ctx, false);
+                            }
+                            if ui.button("Cancel").clicked() {
+                                self.confirming_clean = false;
+                            }
+                        } else {
+                            let can_clean = !busy && selected_count > 0;
+                            if theme::action_button(ui, "Clean Selected", Vec2::new(116.0, 28.0), ActionStyle::EmeraldSolid, can_clean).clicked() {
+                                self.confirming_clean = true;
+                                self.confirm_single_clean_id = None;
+                            }
+                            if ui.add_enabled(can_clean, egui::Button::new("Dry Run"))
+                                .on_hover_text("Check the current cleanup candidates without deleting files.").clicked()
+                            {
+                                feedback = self.start_clean_selected(ctx, true);
+                            }
                         }
-                        ui.label(format!("{} estimated · {} files · {} selected", format_bytes(selected_bytes), format_count(selected_files), selected_count));
-                    }
-                    if hidden > 0 {
-                        ui.small(format!("{hidden} selected outside filter"));
-                    }
+                    });
                 });
             });
 
-        if relaunch_requested {
-            feedback = Some(self.trigger_relaunch_as_admin(ctx));
-        } else if let Some(cat_id) = single_clean_id {
+        if let Some(cat_id) = single_clean_id {
             if let Some(fb) = self.start_clean_ids(ctx, vec![cat_id], false) {
                 feedback = Some(fb);
             }
@@ -2172,14 +1968,17 @@ fn group_accent_color(group: CleanGroup) -> Color32 {
     }
 }
 
-fn category_status(cat: &CleanCategory, elevated: bool) -> &'static str {
-    if cat.requires_admin_hint && !elevated {
-        "Needs admin"
-    } else if bulk_selectable(cat) {
-        "Recommended"
-    } else {
-        "Review"
+fn temp_category_order(id: &str) -> u8 {
+    match id {
+        "user-temp" => 0,
+        "win-temp" => 1,
+        "aged-user-temp" => 2,
+        _ => 3,
     }
+}
+
+fn selectable_category(cat: &CleanCategory, elevated: bool) -> bool {
+    has_targets(cat) && (!cat.requires_admin_hint || elevated)
 }
 
 fn has_targets(cat: &CleanCategory) -> bool {
@@ -2236,17 +2035,29 @@ fn preserve_selection_after_rescan(
     kept
 }
 
-fn bulk_selectable(category: &CleanCategory) -> bool {
-    !category.is_advanced && !category.requires_admin_hint && !category.is_recycle_bin
+fn selection_counts(
+    items: &[CleanCategory],
+    selected: &HashSet<String>,
+    elevated: bool,
+) -> (usize, usize) {
+    items
+        .iter()
+        .filter(|cat| selectable_category(cat, elevated))
+        .fold((0, 0), |(available, checked), cat| {
+            (
+                available + 1,
+                checked + usize::from(selected.contains(&cat.id)),
+            )
+        })
 }
 
-fn toggle_group_selection(selected: &mut HashSet<String>, items: &[CleanCategory]) {
+fn toggle_selection(selected: &mut HashSet<String>, items: &[CleanCategory], elevated: bool) {
     let eligible = items
         .iter()
-        .filter(|cat| bulk_selectable(cat) && has_targets(cat));
+        .filter(|cat| selectable_category(cat, elevated));
     if eligible.clone().all(|cat| selected.contains(&cat.id)) {
-        for item in eligible {
-            selected.remove(&item.id);
+        for cat in eligible {
+            selected.remove(&cat.id);
         }
     } else {
         selected.extend(eligible.map(|cat| cat.id.clone()));
@@ -2281,29 +2092,6 @@ fn toggle_group_collapsed(collapsed: &mut HashSet<CleanGroup>, group: CleanGroup
     }
 }
 
-fn build_category_tooltip(cat: &CleanCategory, is_elevated: bool) -> String {
-    let mut lines = vec![cat.description.clone()];
-    if cat.is_recycle_bin {
-        lines.push("Target: Windows Recycle Bin".to_owned());
-    } else if !cat.open_path.as_os_str().is_empty() {
-        lines.push(format!("Path: {}", cat.open_path.display()));
-    }
-    if cat.requires_admin_hint {
-        if is_elevated {
-            lines.push("Admin privileges active: full cleaning unlocked.".to_owned());
-        } else {
-            lines.push(
-                "Needs Admin: Click 'Relaunch as Admin' to clean protected system items."
-                    .to_owned(),
-            );
-        }
-    }
-    if has_category_details(cat) {
-        lines.push("Open category details to review the targets.".to_owned());
-    }
-    lines.join("\n")
-}
-
 /// Keeps `C:\` first while sorting remaining drives alphabetically by root.
 fn sort_drives_c_first(drives: &mut [DriveInfo]) {
     drives.sort_by(|a, b| {
@@ -2313,11 +2101,11 @@ fn sort_drives_c_first(drives: &mut [DriveInfo]) {
     });
 }
 
-/// Default selection: all Safe (`!is_advanced`) categories that currently have reclaimable content.
-fn default_safe_selection(categories: &[CleanCategory]) -> HashSet<String> {
+/// Auto Clean uses fresh, rebuildable targets independently of the checklist.
+fn recommended_auto_clean_selection(categories: &[CleanCategory]) -> HashSet<String> {
     categories
         .iter()
-        .filter(|c| bulk_selectable(c) && (c.size_bytes > 0 || c.file_count > 0))
+        .filter(|cat| !cat.is_advanced && !cat.is_recycle_bin && selectable_category(cat, false))
         .map(|c| c.id.clone())
         .collect()
 }
@@ -2461,25 +2249,45 @@ mod tests {
     }
 
     #[test]
-    fn analyze_reapplies_safe_and_manual_keeps_only_current_targets() {
+    fn scan_starts_unchecked_and_manual_preserves_temp_selection() {
+        let mut admin = sample_cat("win-temp", CleanGroup::WindowsSystem, 90, 3, true);
+        admin.requires_admin_hint = true;
         let cats = [
             sample_cat("new-cache", CleanGroup::BrowsersApps, 100, 1, false),
             sample_cat("user-temp", CleanGroup::WindowsSystem, 80, 2, true),
             sample_cat("empty", CleanGroup::WindowsSystem, 0, 0, false),
+            admin,
         ];
         let mut tab = CleanerTab::new();
-        tab.has_scanned_once = true;
-        tab.selected_ids.insert("user-temp".to_owned());
+        tab.is_elevated = false;
         let ctx = Context::default();
         for (purpose, mode, expected) in [
-            (ScanPurpose::AfterClean, AutoSelectMode::Safe, "user-temp"),
-            (ScanPurpose::Analyze, AutoSelectMode::Safe, "new-cache"),
-            (ScanPurpose::Analyze, AutoSelectMode::Manual, "user-temp"),
+            (ScanPurpose::Analyze, AutoSelectMode::Manual, &[][..]),
+            (
+                ScanPurpose::Analyze,
+                AutoSelectMode::TemporaryFiles,
+                &["user-temp"][..],
+            ),
+            (
+                ScanPurpose::AfterClean,
+                AutoSelectMode::AllAvailable,
+                &["user-temp"][..],
+            ),
+            (
+                ScanPurpose::Analyze,
+                AutoSelectMode::AllAvailable,
+                &["new-cache", "user-temp"][..],
+            ),
+            (
+                ScanPurpose::Analyze,
+                AutoSelectMode::Manual,
+                &["user-temp"][..],
+            ),
         ] {
-            if mode == AutoSelectMode::Manual {
-                tab.selection_edited();
+            if tab.has_scanned_once && mode == AutoSelectMode::Manual {
                 tab.selected_ids = HashSet::from(["user-temp".to_owned(), "empty".to_owned()]);
             }
+            tab.auto_select_mode = mode;
             let (tx, rx) = mpsc::channel();
             tx.send((cats.to_vec(), 1)).unwrap();
             tab.junk_scan_job = Some(JunkScanJob {
@@ -2488,39 +2296,119 @@ mod tests {
                 purpose,
             });
             tab.poll_jobs(&ctx);
-            assert_eq!(tab.selected_ids, HashSet::from([expected.to_owned()]));
+            assert_eq!(
+                tab.selected_ids,
+                expected.iter().map(|id| (*id).to_owned()).collect()
+            );
         }
+        let mut selected = HashSet::from(["hidden-category".to_owned()]);
+        toggle_selection(&mut selected, &cats, false);
+        assert_eq!(selection_counts(&cats, &selected, false), (2, 2));
+        assert!(!selected.contains("win-temp"));
+        toggle_selection(&mut selected, &cats, false);
+        assert_eq!(selected, HashSet::from(["hidden-category".to_owned()]));
+
+        tab.is_elevated = true;
+        tab.auto_select_mode = AutoSelectMode::TemporaryFiles;
+        assert_eq!(
+            tab.apply_auto_select_mode(&cats),
+            HashSet::from(["user-temp".to_owned(), "win-temp".to_owned()])
+        );
     }
 
     #[test]
-    fn cleanup_list_and_action_bar_fit_supported_window_sizes() {
+    fn cleanup_controls_and_numeric_columns_align_at_supported_window_sizes() {
         let mut tab = CleanerTab::new();
         tab.has_scanned_once = true;
         tab.categories = vec![
-            sample_cat("browser-cache", CleanGroup::BrowsersApps, 400_000, 38, false),
-            sample_cat("recycle-bin", CleanGroup::WindowsSystem, 500_000, 17, true),
+            sample_cat("browser-cache", CleanGroup::BrowsersApps, 4096, 38, false),
+            sample_cat("app-caches", CleanGroup::BrowsersApps, 16_384, 1200, false),
         ];
-        tab.expanded_categories.insert("browser-cache".to_owned());
-        tab.selected_ids = tab.apply_auto_select_mode(&tab.categories);
-        let ctx = Context::default();
-        for (width, height) in [(720.0, 460.0), (900.0, 620.0), (1200.0, 720.0)] {
-            let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(width, height))),
+        tab.selected_ids.insert("browser-cache".to_owned());
+        tab.last_clean_report = Some(CleanReportBanner {
+            result: CleanExecutionResult {
+                notes: vec!["Fixture report details".to_owned()],
                 ..Default::default()
+            },
+            dry_run: true,
+        });
+        let ctx = Context::default();
+        theme::apply_theme(&ctx);
+        for (width, height) in [(720.0, 460.0), (900.0, 620.0), (1200.0, 720.0)] {
+            let render = |tab: &mut CleanerTab, events| {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        Pos2::ZERO,
+                        Vec2::new(width, height),
+                    )),
+                    events,
+                    ..Default::default()
+                };
+                ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let available = ui.available_width();
+                        tab.render_ccleaner_view(ui, ctx);
+                        assert!(ui.min_rect().width() <= available + 1.0);
+                    });
+                })
             };
-            let output = ctx.run(input, |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    let available = ui.available_width();
-                    tab.render_ccleaner_view(ui, ctx);
-                    assert!(ui.min_rect().width() <= available + 1.0);
-                });
-            });
-            assert!(output.shapes.iter().any(|shape| {
-                matches!(&shape.shape, egui::Shape::Text(text)
-                    if text.galley.text() == "Clean Selected"
-                        && text.pos.y + text.galley.size().y <= shape.clip_rect.bottom()
-                        && text.pos.y + text.galley.size().y <= height)
-            }));
+            let output = render(&mut tab, Vec::new());
+
+            let mut labels = std::collections::HashMap::new();
+            for shape in &output.shapes {
+                if let egui::Shape::Text(text) = &shape.shape {
+                    let bounds = text.galley.rect.translate(text.pos.to_vec2());
+                    labels.insert(text.galley.text(), (bounds, shape.clip_rect));
+                }
+            }
+            let rect = |label: &str| {
+                labels
+                    .get(label)
+                    .unwrap_or_else(|| panic!("missing {label} at {width}"))
+                    .0
+            };
+            assert!(rect("Search categories or files").left() < rect("Selection · Manual").left());
+            assert!((rect("Analyze").center().y - rect("More").center().y).abs() < 4.0);
+            for (first, second) in [
+                ("38 files", "1,200 files"),
+                ("4.00 KB", "16.0 KB"),
+                ("20.0 KB", "16.0 KB"),
+            ] {
+                let right = rect(first).right();
+                let other = rect(second).right();
+                assert!(
+                    (right - other).abs() <= 1.0,
+                    "{first} at {right} and {second} at {other} on {width}"
+                );
+            }
+            let clean = rect("Clean Selected");
+            assert!(rect("Dry Run").right() < clean.left());
+            assert!(
+                clean.bottom() <= height && clean.bottom() <= labels["Clean Selected"].1.bottom()
+            );
+            assert!(rect("Select all").left() < rect("browser-cache").left() + 5.0);
+            assert!(!labels.contains_key("Auto Clean now"));
+            assert!(!labels.contains_key("Fixture report details"));
+            if width == 720.0 {
+                let click = |tab: &mut CleanerTab, pos| {
+                    let button = |pressed| egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    };
+                    let _ = render(tab, vec![egui::Event::PointerMoved(pos), button(true)]);
+                    let _ = render(tab, vec![button(false)]);
+                };
+                click(&mut tab, rect("Select all").center());
+                assert_eq!(tab.selected_ids.len(), 2);
+                click(&mut tab, rect("browser-cache").center());
+                assert_eq!(tab.selected_ids, HashSet::from(["app-caches".to_owned()]));
+                click(&mut tab, rect("Browsers & Apps").center());
+                assert_eq!(tab.selected_ids.len(), 2);
+                click(&mut tab, rect("Select all").center());
+                assert!(tab.selected_ids.is_empty());
+            }
         }
     }
 
@@ -2540,7 +2428,7 @@ mod tests {
     fn cancelled_auto_scan_never_starts_cleanup() {
         let mut bin = sample_cat("bin", CleanGroup::WindowsSystem, 10, 1, false);
         bin.is_recycle_bin = true;
-        assert!(default_safe_selection(&[bin]).is_empty());
+        assert!(recommended_auto_clean_selection(&[bin]).is_empty());
         let mut tab = CleanerTab::new();
         let (tx, rx) = mpsc::channel();
         tx.send((
@@ -2602,7 +2490,7 @@ mod tests {
     }
 
     #[test]
-    fn default_safe_selection_and_grouping_work_as_expected() {
+    fn recommended_auto_clean_selection_and_grouping_work_as_expected() {
         let cats = vec![
             sample_cat("user-temp", CleanGroup::WindowsSystem, 500_000, 12, false),
             sample_cat("empty-safe", CleanGroup::WindowsSystem, 0, 0, false),
@@ -2616,7 +2504,7 @@ mod tests {
             sample_cat("dev-caches", CleanGroup::GpuDev, 9_000_000, 500, true),
         ];
 
-        let selected = default_safe_selection(&cats);
+        let selected = recommended_auto_clean_selection(&cats);
         assert!(selected.contains("user-temp"));
         assert!(selected.contains("browser-cache"));
         assert!(!selected.contains("empty-safe"));
@@ -2718,10 +2606,10 @@ mod tests {
             .cloned()
             .collect();
         prev.clear();
-        toggle_group_selection(&mut prev, &win_group);
+        toggle_selection(&mut prev, &win_group, false);
         assert!(prev.contains("user-temp"));
         assert!(!prev.contains("empty-safe"));
-        toggle_group_selection(&mut prev, &win_group);
+        toggle_selection(&mut prev, &win_group, false);
         assert!(!prev.contains("user-temp"));
         assert!(!prev.contains("empty-safe"));
     }
