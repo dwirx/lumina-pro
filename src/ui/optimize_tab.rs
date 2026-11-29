@@ -127,18 +127,6 @@ impl OptimizeTab {
 
     fn landing(&mut self, ui: &mut Ui) -> bool {
         let area = ui.max_rect();
-        let mut background = egui::Mesh::default();
-        for (point, color) in [
-            (area.left_top(), egui::Color32::from_rgb(56, 52, 49)),
-            (area.right_top(), egui::Color32::from_rgb(56, 52, 49)),
-            (area.right_center(), egui::Color32::from_rgb(39, 37, 37)),
-            (area.left_center(), egui::Color32::from_rgb(39, 37, 37)),
-        ] {
-            background.colored_vertex(point, color);
-        }
-        background.add_triangle(0, 1, 2);
-        background.add_triangle(0, 2, 3);
-        ui.painter().add(background);
         let scale = (area.height() / 670.0)
             .min(area.width() / 340.0)
             .clamp(0.35, 1.0);
@@ -192,7 +180,7 @@ impl OptimizeTab {
                 egui::Align2::CENTER_TOP,
                 line,
                 egui::FontId::new((15.0 * scale).max(10.0), family.clone()),
-                egui::Color32::from_rgb(218, 214, 210),
+                theme::TEXT_SECONDARY,
             );
         }
         let button = egui::Rect::from_center_size(
@@ -207,10 +195,11 @@ impl OptimizeTab {
             egui::Button::new(
                 RichText::new("Optimize")
                     .strong()
-                    .color(egui::Color32::from_gray(25)),
+                    .color(theme::TEXT_PRIMARY),
             )
-            .fill(egui::Color32::WHITE)
-            .rounding(button_height / 2.0),
+            .fill(theme::ACCENT_SOFT_BG)
+            .stroke(egui::Stroke::new(1.0_f32, theme::ACCENT_BORDER))
+            .rounding(theme::CARD_ROUNDING),
         )
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text("Preview maintenance actions")

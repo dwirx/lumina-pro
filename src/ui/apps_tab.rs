@@ -9,7 +9,7 @@ use egui::{Align, Align2, Button, Context, Frame, Layout, Margin, RichText, Scro
 
 use crate::backend::apps::{
     self, AppIdentity, AppInventory, AppSize, CleanupReport, InstalledApp, LeftoverTarget,
-    RemovedApp,
+    RemovedApp, UninstallOutcome,
 };
 use crate::ui::theme;
 
@@ -27,7 +27,10 @@ enum Action {
 
 enum Completed {
     Refresh(AppInventory),
-    Uninstall(Result<(AppInventory, String), String>),
+    Uninstall(
+        AppIdentity,
+        Result<(AppInventory, UninstallOutcome), String>,
+    ),
     Cleanup(Result<(AppInventory, CleanupReport), String>),
 }
 
@@ -57,9 +60,9 @@ pub struct AppsTab {
     selected: HashSet<LeftoverTarget>,
     confirmation: Option<Action>,
     worker: Option<Receiver<Completed>>,
-    busy_text: &'static str,
+    busy_text: String,
     loaded: bool,
-    message: Option<(String, bool)>,
+    message: Option<(String, egui::Color32)>,
     cleanup_report: Option<CleanupReport>,
 }
 
@@ -145,6 +148,9 @@ impl AppsTab {
     }
 
     pub fn refresh(&mut self, ctx: &Context) {
+        if self.confirmation.is_some() {
+            return;
+        }
         if self.startup_open {
             self.startup.refresh(ctx);
             return;
@@ -186,7 +192,13 @@ impl AppsTab {
                 ui.separator();
                 ui.vertical(|ui| {
                     ui.set_width(ui.available_width());
-                    self.details(ui);
+                    if self.view == View::Installed {
+                        ScrollArea::vertical()
+                            .id_salt("installed_details")
+                            .show(ui, |ui| self.details(ui));
+                    } else {
+                        self.details(ui);
+                    }
                 });
             });
         });
@@ -241,15 +253,11 @@ impl AppsTab {
         if self.worker.is_some() {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label(self.busy_text);
+                ui.label(&self.busy_text);
             });
         }
-        if let Some((message, error)) = &self.message {
-            ui.label(RichText::new(message).color(if *error {
-                theme::STATUS_ERR
-            } else {
-                theme::STATUS_OK
-            }));
+        if let Some((message, color)) = &self.message {
+            ui.colored_label(*color, message);
         }
         if !self.inventory.notices.is_empty() {
             ui.collapsing("Inventory details", |ui| {
@@ -363,7 +371,14 @@ impl AppsTab {
                 info_card(ui, &entry.identity, Some(entry));
                 if entry.uninstall_available {
                     if ui
-                        .add_enabled(self.worker.is_none(), Button::new("Uninstall…"))
+                        .add_enabled(
+                            self.worker.is_none(),
+                            Button::new(
+                                RichText::new("Uninstall…")
+                                    .strong()
+                                    .color(theme::STATUS_ERR),
+                            ),
+                        )
                         .clicked()
                     {
                         self.confirmation = Some(Action::Uninstall(app.clone()));
@@ -401,13 +416,9 @@ impl AppsTab {
         };
         let mut cancel = ctx.input(|input| input.key_pressed(egui::Key::Escape));
         let mut confirmed = false;
-        let (name, title, button) = match action {
-            Action::Uninstall(app) => (&app.name, "Run the app uninstaller?", "Run uninstaller"),
-            Action::Cleanup(app, _) => (
-                &app.name,
-                "Clean selected leftovers?",
-                "Clean selected items",
-            ),
+        let (app, title, button) = match action {
+            Action::Uninstall(app) => (app, "Confirm uninstall", "Uninstall"),
+            Action::Cleanup(app, _) => (app, "Clean selected leftovers?", "Clean selected items"),
         };
         egui::Window::new(title)
             .anchor(Align2::CENTER_CENTER, egui::Vec2::ZERO)
@@ -416,10 +427,28 @@ impl AppsTab {
             .show(ctx, |ui| {
                 Frame::none().inner_margin(Margin::same(16.0)).show(ui, |ui| {
                     ui.set_max_width(410.0);
-                    ui.heading(name);
+                    let entry = self.inventory.installed.iter().find(|entry| &entry.identity == app);
+                    ui.horizontal(|ui| {
+                        super::app_icons::show(ui, 38.0, &app.name, entry.and_then(|e| e.icon.as_ref()));
+                        ui.vertical(|ui| {
+                            ui.add(egui::Label::new(RichText::new(&app.name).heading()).wrap());
+                            let metadata = match entry.filter(|e| !e.version.is_empty()) {
+                                Some(e) => format!("{} · Version {}", app.source.label(), e.version),
+                                None => app.source.label().to_owned(),
+                            };
+                            ui.label(RichText::new(metadata).small().color(theme::TEXT_SECONDARY));
+                        });
+                    });
+                    ui.separator();
                     match action {
                         Action::Uninstall(_) => {
-                            ui.label("The app’s own uninstaller will run. It may remove app data or ask for administrator approval.");
+                            let description = match app.source {
+                                apps::AppSource::Store => "Windows will remove this Store package for the current user.",
+                                apps::AppSource::ScoopUser | apps::AppSource::ScoopGlobal => "Scoop will uninstall this package. Global packages may require administrator approval.",
+                                _ => "The app’s uninstaller will open. Follow its prompts to finish removal.",
+                            };
+                            ui.label(description);
+                            ui.small("App data may be removed. You can review any detected leftovers afterward.");
                         }
                         Action::Cleanup(_, selected) => {
                             ui.label(format!(
@@ -443,8 +472,9 @@ impl AppsTab {
             self.cleanup_report = None;
             match action {
                 Action::Uninstall(app) => {
-                    self.run(ctx, "Waiting for the app uninstaller", move || {
-                        Completed::Uninstall(apps::uninstall(&app))
+                    self.run(ctx, format!("Uninstalling {}…", app.name), move || {
+                        let result = apps::uninstall(&app);
+                        Completed::Uninstall(app, result)
                     })
                 }
                 Action::Cleanup(app, targets) => {
@@ -461,7 +491,7 @@ impl AppsTab {
     fn run(
         &mut self,
         ctx: &Context,
-        busy: &'static str,
+        busy: impl Into<String>,
         job: impl FnOnce() -> Completed + Send + 'static,
     ) {
         let (tx, rx) = mpsc::channel();
@@ -473,11 +503,14 @@ impl AppsTab {
                 ctx.request_repaint_of(egui::ViewportId::ROOT);
             }) {
             Ok(_) => {
-                self.busy_text = busy;
+                self.busy_text = busy.into();
                 self.worker = Some(rx);
             }
             Err(error) => {
-                self.message = Some((format!("Could not start Apps task · {error}"), true))
+                self.message = Some((
+                    format!("Could not start Apps task · {error}"),
+                    theme::STATUS_ERR,
+                ))
             }
         }
     }
@@ -491,41 +524,49 @@ impl AppsTab {
                 self.worker = None;
                 self.message = Some((
                     "The Apps task ended before returning a result.".into(),
-                    true,
+                    theme::STATUS_ERR,
                 ));
                 return;
             }
         };
         self.worker = None;
-        self.selected.clear();
         match result {
             Completed::Refresh(inventory) => self.set_inventory(inventory, ctx),
-            Completed::Uninstall(Ok((inventory, message))) => {
-                if let Some(current) = &self.current {
-                    if inventory
-                        .removed
-                        .iter()
-                        .any(|group| group.identity == *current)
-                    {
-                        self.view = View::Leftovers;
-                    }
+            Completed::Uninstall(app, Ok((inventory, outcome))) => {
+                let has_leftovers = inventory.removed.iter().any(|group| group.identity == app);
+                if has_leftovers
+                    && self.view == View::Installed
+                    && self.current.as_ref() == Some(&app)
+                {
+                    self.view = View::Leftovers;
                 }
+                let (detail, color) = match outcome {
+                    UninstallOutcome::Removed if has_leftovers => ("Removed. Leftovers are available for review.", theme::STATUS_OK),
+                    UninstallOutcome::Removed => ("Removed.", theme::STATUS_OK),
+                    UninstallOutcome::RestartRequired => ("A restart is required. Refresh Apps after restarting Windows.", theme::TEXT_SECONDARY),
+                    UninstallOutcome::Cancelled => ("Uninstall cancelled.", theme::TEXT_SECONDARY),
+                    UninstallOutcome::Unverified => ("Removal could not be confirmed. Refresh Apps after the uninstaller finishes.", theme::TEXT_SECONDARY),
+                };
                 self.set_inventory(inventory, ctx);
-                self.message = Some((message, false));
+                self.message = Some((format!("{} · {detail}", app.name), color));
             }
             Completed::Cleanup(Ok((inventory, report))) => {
+                self.selected.clear();
                 self.message = Some((
                     format!(
                         "{} folders recycled · {} registry keys removed",
                         report.recycled, report.registry_removed
                     ),
-                    false,
+                    theme::STATUS_OK,
                 ));
                 self.set_inventory(inventory, ctx);
                 self.cleanup_report = Some(report);
             }
-            Completed::Uninstall(Err(error)) | Completed::Cleanup(Err(error)) => {
-                self.message = Some((error, true));
+            Completed::Uninstall(app, Err(error)) => {
+                self.message = Some((format!("{} · {error}", app.name), theme::STATUS_ERR));
+            }
+            Completed::Cleanup(Err(error)) => {
+                self.message = Some((error, theme::STATUS_ERR));
             }
         }
         if let Some(current) = &self.current {
@@ -545,6 +586,16 @@ impl AppsTab {
                 self.current = None;
             }
         }
+        let leftovers = self
+            .inventory
+            .removed
+            .iter()
+            .find(|entry| Some(&entry.identity) == self.current.as_ref());
+        self.selected.retain(|target| {
+            self.view == View::Leftovers
+                && leftovers
+                    .is_some_and(|entry| entry.leftovers.iter().any(|item| &item.target == target))
+        });
     }
 }
 
@@ -708,4 +759,68 @@ fn leftover_details(
         Button::new("Clean selected…"),
     )
     .clicked()
+}
+
+#[cfg(test)]
+mod uninstall_tests {
+    use super::*;
+
+    fn identity(name: &str) -> AppIdentity {
+        AppIdentity {
+            name: name.into(),
+            key: name.into(),
+            source: apps::AppSource::DesktopUser,
+            publisher: String::new(),
+            install_dir: None,
+        }
+    }
+
+    #[test]
+    fn refresh_shortcut_waits_for_uninstall_confirmation() {
+        let mut tab = AppsTab {
+            confirmation: Some(Action::Uninstall(identity("Example"))),
+            ..Default::default()
+        };
+        tab.refresh(&Context::default());
+        assert!(tab.worker.is_none());
+        assert!(!tab.loaded);
+    }
+
+    #[test]
+    fn completion_only_opens_leftovers_for_the_confirmed_app() {
+        let target = identity("Uninstalled");
+        for selected in [target.clone(), identity("Other")] {
+            let (tx, rx) = mpsc::channel();
+            let mut tab = AppsTab {
+                worker: Some(rx),
+                current: Some(selected.clone()),
+                ..Default::default()
+            };
+            let inventory = AppInventory {
+                removed: vec![RemovedApp {
+                    identity: target.clone(),
+                    leftovers: Vec::new(),
+                }],
+                installed: vec![InstalledApp {
+                    identity: identity("Other"),
+                    version: String::new(),
+                    size: AppSize::Unknown,
+                    size_folder: None,
+                    uninstall_available: true,
+                    icon: None,
+                }],
+                ..Default::default()
+            };
+            tx.send(Completed::Uninstall(
+                target.clone(),
+                Ok((inventory, UninstallOutcome::Removed)),
+            ))
+            .ok()
+            .unwrap();
+            tab.poll(&Context::default());
+            assert_eq!(tab.view == View::Leftovers, selected == target);
+            assert_eq!(tab.current, Some(selected));
+            assert!(tab.message.unwrap().0.starts_with(&target.name));
+        }
+    }
 }

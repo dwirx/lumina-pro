@@ -981,56 +981,6 @@ impl BrightnessApp {
     // UI Sections — Header & Segmented Tab Switcher
     // -----------------------------------------------------------------------
 
-    fn render_mercury_header(&mut self, ctx: &Context) {
-        TopBottomPanel::top("mercury_navigation")
-            .frame(
-                Frame::none()
-                    .fill(Color32::from_rgb(56, 52, 49))
-                    .inner_margin(Margin::symmetric(8.0, 14.0)),
-            )
-            .show_separator_line(false)
-            .show(ctx, |ui| {
-                let width = ui.available_width().min(466.0);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 0.0;
-                    ui.add_space(((ui.available_width() - width) * 0.5).max(0.0));
-                    Frame::none()
-                        .fill(Color32::from_rgb(67, 63, 60))
-                        .rounding(22.0)
-                        .inner_margin(Margin::same(4.0))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                for (tab, label, _) in ActiveTab::NAVIGATION {
-                                    let active = tab == self.active_tab;
-                                    let text = RichText::new(label).size(12.0).color(if active {
-                                        Color32::BLACK
-                                    } else {
-                                        Color32::from_gray(210)
-                                    });
-                                    let fill = if active {
-                                        Color32::WHITE
-                                    } else {
-                                        Color32::TRANSPARENT
-                                    };
-                                    if ui
-                                        .add_sized(
-                                            [(width - 8.0) / 6.0, 34.0],
-                                            egui::Button::new(text)
-                                                .fill(fill)
-                                                .stroke(Stroke::NONE)
-                                                .rounding(18.0),
-                                        )
-                                        .clicked()
-                                    {
-                                        self.activate_tab(tab);
-                                    }
-                                }
-                            });
-                        });
-                });
-            });
-    }
-
     fn render_header(&mut self, ctx: &Context) {
         let refresh_busy = match self.active_tab {
             ActiveTab::Controls => Some(self.is_refreshing),
@@ -1870,36 +1820,15 @@ impl eframe::App for BrightnessApp {
         self.status_tab.update(status_visible);
         self.any_slider_dragging = false;
 
-        let landing = self.active_tab == ActiveTab::Optimize && self.optimize_tab.on_landing();
-        if landing {
-            self.render_mercury_header(ctx);
-            if self.toast.is_some() {
-                self.render_footer(ctx);
-            }
-        } else {
-            self.render_header(ctx);
-            self.render_footer(ctx);
-        }
-
+        self.render_header(ctx);
+        self.render_footer(ctx);
         CentralPanel::default()
-            .frame(
-                Frame::none()
-                    .fill(if landing {
-                        Color32::from_rgb(39, 37, 37)
-                    } else {
-                        theme::BG_DARK
-                    })
-                    .inner_margin(if landing {
-                        Margin::ZERO
-                    } else {
-                        Margin {
-                            left: 16.0,
-                            right: 16.0,
-                            top: 2.0,
-                            bottom: 10.0,
-                        }
-                    }),
-            )
+            .frame(Frame::none().fill(theme::BG_DARK).inner_margin(Margin {
+                left: 16.0,
+                right: 16.0,
+                top: 2.0,
+                bottom: 10.0,
+            }))
             .show(ctx, |ui| match self.active_tab {
                 ActiveTab::Controls => {
                     let avail_w = ui.available_width();

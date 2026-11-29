@@ -23,6 +23,15 @@ impl AppSource {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub enum UninstallOutcome {
+    Removed,
+    RestartRequired,
+    Cancelled,
+    Unverified,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(windows, derive(serde::Deserialize, serde::Serialize))]
 pub struct AppIdentity {
@@ -111,7 +120,7 @@ pub fn refresh() -> AppInventory {
 }
 
 #[cfg(not(windows))]
-pub fn uninstall(_: &AppIdentity) -> Result<(AppInventory, String), String> {
+pub fn uninstall(_: &AppIdentity) -> Result<(AppInventory, UninstallOutcome), String> {
     Err("Uninstalling applications is available on Windows.".into())
 }
 
@@ -283,11 +292,13 @@ mod platform {
         reconcile(inventory, &roots, None)
     }
 
-    pub fn uninstall(app: &AppIdentity) -> std::result::Result<(AppInventory, String), String> {
+    pub fn uninstall(
+        app: &AppIdentity,
+    ) -> std::result::Result<(AppInventory, UninstallOutcome), String> {
         uninstall_app(app).map_err(|error| format!("{error:#}"))
     }
 
-    fn uninstall_app(app: &AppIdentity) -> Result<(AppInventory, String)> {
+    fn uninstall_app(app: &AppIdentity) -> Result<(AppInventory, UninstallOutcome)> {
         let roots = scoop_roots();
         let inventory = enumerate(&roots);
         let entry = inventory
@@ -299,26 +310,42 @@ mod platform {
             .uninstaller
             .as_ref()
             .context("This app does not have a supported uninstaller.")?;
-        let code = apply_uninstall(command)?;
+        let code = match apply_uninstall(command) {
+            Err(err)
+                if err
+                    .downcast_ref::<windows::core::Error>()
+                    .is_some_and(|error| {
+                        error.code() == windows::Win32::Foundation::ERROR_CANCELLED.to_hresult()
+                    }) =>
+            {
+                return Ok((
+                    reconcile(inventory, &roots, None),
+                    UninstallOutcome::Cancelled,
+                ));
+            }
+            result => result?,
+        };
         let inventory = enumerate(&roots);
-        let absent = owner_absent(app, &inventory);
+        let absent = inventory.complete.contains(&app.source)
+            && !inventory
+                .entries
+                .iter()
+                .any(|entry| identity_key(&entry.app.identity) == identity_key(app));
         if absent {
             crate::backend::activity::REMOVED_APPS
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         let after = reconcile(inventory, &roots, Some(app));
-        let message = if matches!(code, 1641 | 3010) {
-            "Windows Installer reported that a restart is required. Refresh Apps after restarting."
-                .into()
+        let outcome = if matches!(code, 1641 | 3010) {
+            UninstallOutcome::RestartRequired
         } else if absent {
-            format!(
-                "{} was removed. Review Leftovers for any remaining items.",
-                app.name
-            )
+            UninstallOutcome::Removed
+        } else if code == 1602 {
+            UninstallOutcome::Cancelled
         } else {
-            "The uninstaller exited, but the app is still listed or its removal could not be verified. Refresh Apps to check again.".into()
+            UninstallOutcome::Unverified
         };
-        Ok((after, message))
+        Ok((after, outcome))
     }
 
     fn enumerate(roots: &ScoopRoots) -> Inventory {
@@ -763,7 +790,7 @@ mod platform {
                 )
             }
         };
-        if code == 0 || (msi && matches!(code, 1641 | 3010)) {
+        if code == 0 || (msi && matches!(code, 1602 | 1641 | 3010)) {
             Ok(code)
         } else {
             bail!("The app uninstaller returned exit code {code}.")
