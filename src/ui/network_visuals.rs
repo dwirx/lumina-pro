@@ -144,7 +144,7 @@ fn arc(painter: &Painter, center: Pos2, radius: f32, start: f32, end: f32, strok
 pub(super) fn card(ui: &mut Ui, show: impl FnOnce(&mut Ui)) {
     Frame::none()
         .fill(theme::CARD_BG)
-        .stroke(Stroke::new(1.0, theme::BORDER))
+        .stroke(Stroke::new(1.0_f32, theme::BORDER))
         .rounding(theme::CARD_ROUNDING)
         .inner_margin(Margin::symmetric(14.0, 12.0))
         .show(ui, |ui| {
@@ -168,7 +168,7 @@ pub(super) fn action(ui: &mut Ui, label: &str, primary: bool, enabled: bool) -> 
     if primary {
         button = button
             .fill(theme::AUDIO_SOFT_BG)
-            .stroke(Stroke::new(1.0, theme::AUDIO_BORDER));
+            .stroke(Stroke::new(1.0_f32, theme::AUDIO_BORDER));
     }
     ui.add_enabled(enabled, button)
 }
@@ -293,7 +293,7 @@ pub(super) fn chart(ui: &mut Ui, history: &HistoryView, range: ChartRange) {
 
     for step in 0..=2 {
         let y = egui::lerp(plot.y_range(), step as f32 / 2.0);
-        painter.hline(plot.x_range(), y, Stroke::new(1.0, theme::BORDER));
+        painter.hline(plot.x_range(), y, Stroke::new(1.0_f32, theme::BORDER));
         let value = (scale * f64::from(2 - step) / 2.0) as u64;
         painter.text(
             pos2(plot.left() - 9.0, y),
@@ -306,7 +306,7 @@ pub(super) fn chart(ui: &mut Ui, history: &HistoryView, range: ChartRange) {
     let units = range.units();
     for step in 0..=4 {
         let x = egui::lerp(plot.x_range(), step as f32 / 4.0);
-        painter.vline(x, plot.y_range(), Stroke::new(1.0, theme::BORDER_SUBTLE));
+        painter.vline(x, plot.y_range(), Stroke::new(1.0_f32, theme::BORDER_SUBTLE));
         let label = if step == 4 {
             "Now".to_owned()
         } else {
@@ -358,7 +358,7 @@ pub(super) fn chart(ui: &mut Ui, history: &HistoryView, range: ChartRange) {
     if let Some(pos) = response.hover_pos().filter(|pos| plot.contains(*pos)) {
         let index = (((pos.x - plot.left()) / width) as usize).min(rates.len() - 1);
         let x = position(index, 0).x;
-        painter.vline(x, plot.y_range(), Stroke::new(1.0, theme::TEXT_MUTED));
+        painter.vline(x, plot.y_range(), Stroke::new(1.0_f32, theme::TEXT_MUTED));
         let from = units - index as u64 * units / rates.len() as u64;
         let to = units - (index + 1) as u64 * units / rates.len() as u64;
         let label = if to == 0 {
@@ -429,7 +429,7 @@ fn paint_series(painter: &Painter, points: Vec<Pos2>, color: Color32) {
             painter.circle_filled(*point, 2.5, color);
         }
         _ => {
-            painter.add(Shape::line(points, Stroke::new(1.8, color)));
+            painter.add(Shape::line(points, Stroke::new(1.8_f32, color)));
         }
     }
 }

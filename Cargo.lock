@@ -3474,7 +3474,7 @@ checksum = "72069c3113ab32ab29e5584db3c6ec55d416895e60715417b5b883a357c3e471"
 
 [[package]]
 name = "win-brightness"
-version = "0.2.0-beta.7"
+version = "0.2.0-beta.8"
 dependencies = [
  "anyhow",
  "base64",

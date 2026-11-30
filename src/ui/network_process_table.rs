@@ -50,7 +50,7 @@ impl Columns {
         ui.painter().vline(
             band.left() + self.edge(3),
             (band.top() + 5.0)..=(band.bottom() - 5.0),
-            Stroke::new(1.0, theme::BORDER_SUBTLE),
+            Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
         );
     }
 }
@@ -94,7 +94,7 @@ pub(super) fn show_process_table(
                     ui.painter().hline(
                         rect.x_range(),
                         rect.bottom(),
-                        Stroke::new(1.0, theme::BORDER_SUBTLE),
+                        Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
                     );
                     columns.divide_rates_and_totals(ui, rect);
                     show_row(ui, rect, &columns, rows[index], running);

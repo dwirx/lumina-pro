@@ -289,7 +289,7 @@ impl NetworkTab {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 Frame::none()
                     .fill(theme::SURFACE_ALT)
-                    .stroke(Stroke::new(1.0, theme::BORDER))
+                    .stroke(Stroke::new(1.0_f32, theme::BORDER))
                     .rounding(9.0)
                     .inner_margin(Margin::same(3.0))
                     .show(ui, |ui| {
@@ -680,7 +680,7 @@ impl NetworkTab {
             .horizontal(|ui| {
                 Frame::none()
                     .fill(theme::SURFACE_ALT)
-                    .stroke(Stroke::new(1.0, theme::BORDER))
+                    .stroke(Stroke::new(1.0_f32, theme::BORDER))
                     .rounding(8.0)
                     .inner_margin(Margin::symmetric(8.0, 5.0))
                     .show(ui, |ui| {
@@ -896,7 +896,7 @@ fn segment(ui: &mut Ui, label: &str, selected: bool, height: f32) -> egui::Respo
     if selected {
         button = button
             .fill(theme::AUDIO_SOFT_BG)
-            .stroke(Stroke::new(1.0, theme::AUDIO_BORDER));
+            .stroke(Stroke::new(1.0_f32, theme::AUDIO_BORDER));
     } else {
         button = button.frame(false);
     }

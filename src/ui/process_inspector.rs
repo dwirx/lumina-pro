@@ -428,7 +428,7 @@ fn dialog(ctx: &Context, title: &str, width: f32, content: impl FnOnce(&mut Ui))
         .frame(
             Frame::none()
                 .fill(theme::CARD_BG)
-                .stroke(Stroke::new(1.0, theme::BORDER))
+                .stroke(Stroke::new(1.0_f32, theme::BORDER))
                 .rounding(13.0)
                 .inner_margin(Margin::same(16.0)),
         )

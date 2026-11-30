@@ -6,7 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-## [0.2.0-beta.7] - 2026-11-30
+## [0.2.0-beta.8] - 2026-11-30
 
 ### Added
 
@@ -26,6 +26,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Speed tests use native Windows HTTP and proxy settings to resolve startup failures caused by launching `curl.exe`.
 - Network charts distinguish gaps in monitoring from zero traffic. The application traffic table keeps its headers and rate columns aligned as the list updates.
 - Removed apps remain in the inventory history when their leftovers appear later. Cleanup rechecks ownership against installed apps, protects unselected subfolders, and reports partial cleanup separately from complete success.
+- Specified stroke width types explicitly so the Windows release build passes the current Rust lint checks.
+
+## [0.2.0-beta.7] - 2026-11-30
+
+The Windows release workflow stopped at Clippy. These changes shipped in beta.8.
 
 ## [0.2.0-beta.6] - 2026-11-30
 

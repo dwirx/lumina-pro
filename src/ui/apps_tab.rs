@@ -867,7 +867,7 @@ fn leftover_details(
                             theme::CARD_BG
                         })
                         .stroke(egui::Stroke::new(
-                            1.0,
+                            1.0_f32,
                             if checked {
                                 theme::CLEANER_BORDER
                             } else {
