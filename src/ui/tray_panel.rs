@@ -233,7 +233,7 @@ impl StatusTab {
                                 .on_hover_text(format!("{} · PID {}", proc.name, proc.pid))
                                 .clicked()
                             {
-                                picked = Some((proc.pid, proc.started_at));
+                                picked = Some(proc.clone());
                             }
                         },
                     );
@@ -249,8 +249,8 @@ impl StatusTab {
                 caption(ui, "Waiting for process data…");
             }
         });
-        if let Some(identity) = picked {
-            self.selected_process = Some(identity);
+        if let Some(process) = picked {
+            self.process_inspector.open(ui.ctx(), process, false);
             *expand = true;
         }
         ui.horizontal_wrapped(|ui| {

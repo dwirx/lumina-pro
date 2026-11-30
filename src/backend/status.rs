@@ -45,6 +45,8 @@ pub struct ProcessStats {
 }
 
 #[cfg(windows)]
+pub(super) use windows_status::NetworkSample;
+#[cfg(windows)]
 pub use windows_status::StatusSampler;
 
 #[cfg(not(windows))]
@@ -452,14 +454,14 @@ mod windows_status {
         value.round() as u64
     }
 
-    struct NetworkSample {
-        label: String,
+    pub(crate) struct NetworkSample {
+        pub(crate) label: String,
         time: Instant,
         octets: HashMap<GUID, (u64, u64)>,
     }
 
     impl NetworkSample {
-        fn read() -> Option<Self> {
+        pub(crate) fn read() -> Option<Self> {
             const HARDWARE_INTERFACE: u8 = 1;
             const FILTER_INTERFACE: u8 = 1 << 1;
             const ENDPOINT_INTERFACE: u8 = 1 << 7;
@@ -519,19 +521,25 @@ mod windows_status {
             })
         }
 
-        fn rates_since(&self, previous: &Self) -> (u64, u64) {
+        pub(crate) fn bytes_since(&self, previous: &Self) -> Option<(u64, u64, f64)> {
             let mut received = 0u64;
             let mut sent = 0u64;
+            let mut matched = false;
             for (interface, &(current_in, current_out)) in &self.octets {
                 if let Some(&(previous_in, previous_out)) = previous.octets.get(interface) {
+                    matched = true;
                     received = received.saturating_add(current_in.saturating_sub(previous_in));
                     sent = sent.saturating_add(current_out.saturating_sub(previous_out));
                 }
             }
             let seconds = self.time.duration_since(previous.time).as_secs_f64();
-            if seconds == 0.0 {
+            (matched && seconds > 0.0).then_some((received, sent, seconds))
+        }
+
+        fn rates_since(&self, previous: &Self) -> (u64, u64) {
+            let Some((received, sent, seconds)) = self.bytes_since(previous) else {
                 return (0, 0);
-            }
+            };
             (
                 bytes(received as f64 / seconds),
                 bytes(sent as f64 / seconds),

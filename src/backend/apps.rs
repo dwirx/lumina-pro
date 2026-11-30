@@ -72,6 +72,35 @@ pub enum LeftoverTarget {
     UserRegistry(String),
 }
 
+impl LeftoverTarget {
+    pub fn location(&self) -> String {
+        match self {
+            Self::Folder(path) => path.display().to_string(),
+            Self::UserRegistry(path) => format!(r"HKCU\{path}"),
+        }
+    }
+
+    pub fn contains(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Folder(parent), Self::Folder(child)) => {
+                let parent = normalize_path(parent);
+                let child = normalize_path(child);
+                child != parent && child.starts_with(parent)
+            }
+            _ => false,
+        }
+    }
+}
+
+fn normalize_path(path: &std::path::Path) -> PathBuf {
+    PathBuf::from(
+        path.to_string_lossy()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_lowercase(),
+    )
+}
+
 #[derive(Clone, Debug)]
 pub struct Leftover {
     pub target: LeftoverTarget,
@@ -80,10 +109,7 @@ pub struct Leftover {
 
 impl Leftover {
     pub fn location(&self) -> String {
-        match &self.target {
-            LeftoverTarget::Folder(path) => path.display().to_string(),
-            LeftoverTarget::UserRegistry(path) => format!(r"HKCU\{path}"),
-        }
+        self.target.location()
     }
 }
 
@@ -108,6 +134,8 @@ pub struct CleanupReport {
     pub skipped: Vec<String>,
 }
 
+#[cfg(windows)]
+pub(crate) use platform::scoop_cleanup_roots;
 #[cfg(windows)]
 pub use platform::{cleanup, refresh, uninstall};
 
@@ -236,9 +264,17 @@ mod platform {
     struct Entry {
         app: InstalledApp,
         uninstaller: Option<Uninstall>,
+        visible: bool,
     }
 
     impl Entry {
+        fn ownership_only(identity: AppIdentity) -> Self {
+            Self {
+                visible: false,
+                ..Self::new(identity, String::new(), None, None, None, None)
+            }
+        }
+
         fn new(
             identity: AppIdentity,
             version: String,
@@ -264,6 +300,7 @@ mod platform {
                     icon,
                 },
                 uninstaller,
+                visible: true,
             }
         }
     }
@@ -408,15 +445,27 @@ mod platform {
                 Err(error) => return Err(error.into()),
             };
             let name = registry_string(&entry, "DisplayName");
-            if name.is_empty()
-                || entry.get_value::<u32, _>("SystemComponent").unwrap_or(0) != 0
-                || !registry_string(&entry, "ParentKeyName").is_empty()
-            {
+            let visible = !name.is_empty()
+                && entry.get_value::<u32, _>("SystemComponent").unwrap_or(0) == 0
+                && registry_string(&entry, "ParentKeyName").is_empty();
+            let install_dir = path_from_registry(&registry_string(&entry, "InstallLocation"));
+            let publisher = registry_string(&entry, "Publisher");
+            let identity = AppIdentity {
+                source,
+                key,
+                name,
+                publisher,
+                install_dir,
+            };
+            if !visible {
+                entries.push(Entry::ownership_only(identity));
                 continue;
             }
-            let install_dir = path_from_registry(&registry_string(&entry, "InstallLocation"));
+            let name = &identity.name;
+            let install_dir = &identity.install_dir;
+            let publisher = &identity.publisher;
             let icon = registered_icon(&registry_string(&entry, "DisplayIcon")).or_else(|| {
-                if !valid_component(&name) {
+                if !valid_component(name) {
                     return None;
                 }
                 let executable = install_dir.as_ref()?.join(format!("{name}.exe"));
@@ -429,13 +478,12 @@ mod platform {
             let uninstaller = if entry.get_value::<u32, _>("NoRemove").unwrap_or(0) == 1 {
                 None
             } else {
-                desktop_uninstaller(&key, &command, is_msi)
+                desktop_uninstaller(&identity.key, &command, is_msi)
             };
-            let publisher = registry_string(&entry, "Publisher");
             let size_folder = install_dir
                 .as_ref()
                 .filter(|path| {
-                    valid_product_component(&name) && allowed_install_dir(path, &name, &publisher)
+                    valid_product_component(name) && allowed_install_dir(path, name, publisher)
                 })
                 .cloned();
             let reported_kib = entry
@@ -444,13 +492,7 @@ mod platform {
                 .map(u64::from)
                 .or_else(|| entry.get_value::<u64, _>("EstimatedSize").ok());
             entries.push(Entry::new(
-                AppIdentity {
-                    source,
-                    key,
-                    name,
-                    publisher,
-                    install_dir,
-                },
+                identity,
                 desktop_version(&entry, is_msi),
                 uninstaller,
                 icon,
@@ -581,6 +623,11 @@ mod platform {
         }
     }
 
+    pub(crate) fn scoop_cleanup_roots() -> [Option<PathBuf>; 2] {
+        let roots = scoop_roots();
+        [roots.user, roots.global]
+    }
+
     fn scoop_apps(
         root: Option<&Path>,
         user_root: Option<&Path>,
@@ -601,11 +648,11 @@ mod platform {
             AppSource::ScoopUser
         };
         let mut entries = Vec::new();
-        for app in dirs.take(4096) {
-            let app = app?;
-            if !app.file_type()?.is_dir() {
-                continue;
+        for (index, app) in dirs.enumerate() {
+            if index >= 4096 {
+                bail!("Scoop app inventory exceeds the supported directory limit");
             }
+            let app = app?;
             let Some(package) = app
                 .file_name()
                 .into_string()
@@ -617,10 +664,29 @@ mod platform {
             if package.eq_ignore_ascii_case("scoop") {
                 continue;
             }
-            let current = app.path().join("current");
-            let Some(active) = scoop_active_version(&app.path(), &current)? else {
+            let path = app.path();
+            let metadata = fs::symlink_metadata(&path)?;
+            let identity = AppIdentity {
+                source,
+                key: package.clone(),
+                name: package.clone(),
+                publisher: String::new(),
+                install_dir: Some(path.clone()),
+            };
+            if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+                entries.push(Entry::ownership_only(identity));
+                continue;
+            }
+            if !metadata.is_dir() {
+                continue;
+            }
+            let Some((active, complete)) = scoop_active_version(&path)? else {
                 continue;
             };
+            if !complete {
+                entries.push(Entry::ownership_only(identity));
+                continue;
+            }
             let manifest =
                 read_json::<serde_json::Value>(&active.join("manifest.json"), 1024 * 1024)
                     .unwrap_or_default();
@@ -641,23 +707,17 @@ mod platform {
             });
             let uninstaller = script.as_ref().map(|script| Uninstall::Scoop {
                 script: script.clone(),
-                package: package.clone(),
+                package,
                 global,
             });
             // Scoop's current junction normally points to a sibling version directory.
-            let size_folder = fs::canonicalize(&active).ok().filter(|path| {
-                fs::canonicalize(app.path())
+            let size_folder = fs::canonicalize(&active).ok().filter(|active_dir| {
+                fs::canonicalize(&path)
                     .ok()
-                    .is_some_and(|root| path.parent() == Some(&root))
+                    .is_some_and(|root| active_dir.parent() == Some(&root))
             });
             entries.push(Entry::new(
-                AppIdentity {
-                    source,
-                    key: package.clone(),
-                    name: package,
-                    publisher: String::new(),
-                    install_dir: Some(app.path()),
-                },
+                identity,
                 version,
                 uninstaller,
                 icon,
@@ -668,21 +728,46 @@ mod platform {
         Ok(entries)
     }
 
-    fn scoop_active_version(app: &Path, current: &Path) -> Result<Option<PathBuf>> {
-        if current.join("install.json").is_file() && current.join("manifest.json").is_file() {
-            return Ok(Some(current.to_path_buf()));
+    fn scoop_active_version(app: &Path) -> Result<Option<(PathBuf, bool)>> {
+        let current = app.join("current");
+        let markers = scoop_marker_count(&current)?;
+        if markers == 2 {
+            return Ok(Some((current, true)));
         }
+        let mut partial = (markers > 0).then_some(current);
         // Scoop can disable its current junction. Retain packages that still have an installed version.
-        for child in fs::read_dir(app)?.take(256) {
+        for (index, child) in fs::read_dir(app)?.enumerate() {
+            if index >= 256 {
+                bail!("Scoop app version inventory exceeds the supported directory limit");
+            }
             let child = child?;
-            if child.file_type()?.is_dir()
-                && child.path().join("install.json").is_file()
-                && child.path().join("manifest.json").is_file()
-            {
-                return Ok(Some(child.path()));
+            if child.file_type()?.is_dir() {
+                let path = child.path();
+                match scoop_marker_count(&path)? {
+                    2 => return Ok(Some((path, true))),
+                    1 if partial.is_none() => partial = Some(path),
+                    _ => {}
+                }
             }
         }
-        Ok(None)
+        Ok(partial.map(|path| (path, false)))
+    }
+
+    fn scoop_marker_count(path: &Path) -> Result<u8> {
+        let mut count = 0;
+        for marker in ["install.json", "manifest.json"] {
+            match fs::metadata(path.join(marker)) {
+                Ok(meta) if meta.is_file() => count += 1,
+                Ok(_) => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(count)
     }
 
     fn desktop_uninstaller(key: &str, command: &str, is_msi: bool) -> Option<Uninstall> {
@@ -857,38 +942,13 @@ mod platform {
                 Vec::new()
             }
         };
-        previous.extend(reviewed.cloned());
-        previous.extend(scoop_orphan_records(roots, &inventory));
-        let mut known: HashMap<_, _> = inventory
-            .entries
-            .iter()
-            .map(|entry| {
-                let app = &entry.app.identity;
-                (identity_key(app), app.clone())
-            })
-            .collect();
-        let mut removed = Vec::new();
-        for app in previous {
-            let key = identity_key(&app);
-            if known.contains_key(&key) {
-                continue;
-            }
-            if !source_complete(app.source, &inventory) {
-                known.insert(key, app);
-            } else if owner_absent(&app, &inventory) {
-                let leftovers = candidates(&app, roots, &inventory);
-                if !leftovers.is_empty() {
-                    known.insert(key, app.clone());
-                    removed.push(RemovedApp {
-                        identity: app,
-                        leftovers,
-                    });
-                }
-            }
+        if let Some(app) = reviewed {
+            previous.retain(|old| identity_key(old) != identity_key(app));
+            previous.push(app.clone());
         }
-        removed.sort_by_cached_key(|group| group.identity.name.to_lowercase());
+        previous.extend(scoop_orphan_records(roots, &inventory));
+        let (mut next, removed) = review_history(&inventory, roots, previous);
         if let Ok(old) = history {
-            let mut next: Vec<_> = known.into_values().collect();
             next.sort_by_cached_key(identity_key);
             if old != next {
                 if let Err(error) = save_history(&next) {
@@ -897,10 +957,52 @@ mod platform {
             }
         }
         AppInventory {
-            installed: inventory.entries.into_iter().map(|item| item.app).collect(),
+            installed: inventory
+                .entries
+                .into_iter()
+                .filter(|entry| entry.visible)
+                .map(|entry| entry.app)
+                .collect(),
             removed,
             notices,
         }
+    }
+
+    fn review_history(
+        inventory: &Inventory,
+        roots: &ScoopRoots,
+        previous: Vec<AppIdentity>,
+    ) -> (Vec<AppIdentity>, Vec<RemovedApp>) {
+        let mut known: HashMap<_, _> = inventory
+            .entries
+            .iter()
+            .map(|entry| {
+                let app = &entry.app.identity;
+                (identity_key(app), app.clone())
+            })
+            .collect();
+        let owners = InstalledOwners::new(inventory, roots);
+        let mut removed = Vec::new();
+        for app in previous {
+            let key = identity_key(&app);
+            if known.contains_key(&key) {
+                continue;
+            }
+            if owner_absent(&app, inventory) {
+                let leftovers = candidates(&app, roots, &owners);
+                if !leftovers.is_empty() {
+                    removed.push(RemovedApp {
+                        identity: app.clone(),
+                        leftovers,
+                    });
+                }
+            }
+            // Data can reappear after a restart or a delayed uninstall. Keep the
+            // app identity even when today's scan has nothing to review.
+            known.insert(key, app);
+        }
+        removed.sort_by_cached_key(|group| group.identity.name.to_lowercase());
+        (known.into_values().collect(), removed)
     }
 
     fn identity_key(app: &AppIdentity) -> (u8, String) {
@@ -949,7 +1051,8 @@ mod platform {
         a.eq_ignore_ascii_case(b)
             && (first.publisher.is_empty()
                 || second.publisher.is_empty()
-                || first.publisher.eq_ignore_ascii_case(&second.publisher))
+                || publisher_name(&first.publisher)
+                    .eq_ignore_ascii_case(publisher_name(&second.publisher)))
     }
 
     fn scoop_orphan_records(roots: &ScoopRoots, inventory: &Inventory) -> Vec<AppIdentity> {
@@ -991,8 +1094,50 @@ mod platform {
         records
     }
 
-    fn candidates(app: &AppIdentity, roots: &ScoopRoots, inventory: &Inventory) -> Vec<Leftover> {
-        let mut items = Vec::new();
+    struct InstalledOwners {
+        folders: HashSet<PathBuf>,
+        names: HashSet<String>,
+        registry: HashSet<String>,
+    }
+
+    impl InstalledOwners {
+        fn new(inventory: &Inventory, roots: &ScoopRoots) -> Self {
+            let mut owners = Self {
+                folders: HashSet::new(),
+                names: HashSet::new(),
+                registry: HashSet::new(),
+            };
+            for entry in &inventory.entries {
+                let app = &entry.app.identity;
+                owners.names.insert(app_name(&app.name).to_lowercase());
+                owners.folders.extend(
+                    app_folders(app, roots)
+                        .into_iter()
+                        .map(|(folder, _)| normalize_path(&folder)),
+                );
+                if let Some(folder) = &app.install_dir {
+                    owners.folders.insert(normalize_path(folder));
+                }
+                if let Some(key) = desktop_registry_path(app) {
+                    owners.registry.insert(key.to_lowercase());
+                }
+            }
+            owners
+        }
+
+        fn claims_folder(&self, folder: &Path) -> bool {
+            let normalized = normalize_path(folder);
+            normalized
+                .file_name()
+                .is_some_and(|leaf| self.names.contains(leaf.to_string_lossy().as_ref()))
+                || self
+                    .folders
+                    .iter()
+                    .any(|owned| normalized.starts_with(owned) || owned.starts_with(&normalized))
+        }
+    }
+
+    fn app_folders(app: &AppIdentity, roots: &ScoopRoots) -> Vec<(PathBuf, &'static str)> {
         let mut folders = Vec::new();
         match app.source {
             AppSource::Store => {
@@ -1035,32 +1180,42 @@ mod platform {
                             folders.push((path.clone(), "Former installation folder"));
                         }
                     }
-                    if valid_product_component(publisher) && !publisher.eq_ignore_ascii_case(name) {
-                        let key = format!(r"Software\{publisher}\{name}");
-                        if registry_owned_key(&key) {
-                            items.push(Leftover {
-                                target: LeftoverTarget::UserRegistry(key),
-                                label: "User registry settings",
-                            });
-                        }
-                    }
                 }
             }
         }
         folders.extend(model_folders(app));
+        folders
+    }
+
+    fn desktop_registry_path(app: &AppIdentity) -> Option<String> {
+        let name = app_name(&app.name);
+        let publisher = publisher_name(&app.publisher);
+        (is_desktop(app.source)
+            && valid_product_component(name)
+            && valid_product_component(publisher)
+            && !publisher.eq_ignore_ascii_case(name))
+        .then(|| format!(r"Software\{publisher}\{name}"))
+    }
+
+    fn candidates(
+        app: &AppIdentity,
+        roots: &ScoopRoots,
+        owners: &InstalledOwners,
+    ) -> Vec<Leftover> {
+        let mut items = Vec::new();
+        if let Some(key) = desktop_registry_path(app) {
+            if !owners.registry.contains(&key.to_lowercase()) && registry_owned_key(&key) {
+                items.push(Leftover {
+                    target: LeftoverTarget::UserRegistry(key),
+                    label: "User registry settings",
+                });
+            }
+        }
         let mut seen = HashSet::new();
-        for (folder, label) in folders {
+        for (folder, label) in app_folders(app, roots) {
             if safe_folder(&folder)
                 && seen.insert(normalize_path(&folder))
-                && !inventory.entries.iter().any(|entry| {
-                    entry
-                        .app
-                        .identity
-                        .install_dir
-                        .as_deref()
-                        .is_some_and(|path| overlaps(path, &folder))
-                        || data_owner_matches(&entry.app.identity, &folder)
-                })
+                && !owners.claims_folder(&folder)
             {
                 items.push(Leftover {
                     target: LeftoverTarget::Folder(folder),
@@ -1070,19 +1225,6 @@ mod platform {
         }
         items.sort_by_cached_key(Leftover::location);
         items
-    }
-
-    fn data_owner_matches(app: &AppIdentity, folder: &Path) -> bool {
-        let name = app_name(&app.name);
-        if folder
-            .file_name()
-            .is_some_and(|leaf| leaf.eq_ignore_ascii_case(name))
-        {
-            return true;
-        }
-        model_folders(app)
-            .iter()
-            .any(|(model, _)| overlaps(model, folder))
     }
 
     fn app_name(name: &str) -> &str {
@@ -1262,39 +1404,63 @@ mod platform {
         if !owner_absent(app, &inventory) {
             bail!("The app is installed or its removal could not be verified. Refresh Apps and review the current results.");
         }
-        let candidates: HashSet<_> = candidates(app, &roots, &inventory)
+        let owners = InstalledOwners::new(&inventory, &roots);
+        let candidates: HashSet<_> = candidates(app, &roots, &owners)
             .into_iter()
             .map(|item| item.target)
             .collect();
         let mut report = CleanupReport::default();
-        let mut folders: Vec<&Path> = Vec::new();
-        let mut handled = HashSet::new();
-        for target in targets.iter().filter(|target| handled.insert(*target)) {
-            if !candidates.contains(target) {
-                report
-                    .skipped
-                    .push("An item changed after preview and was skipped.".into());
-                continue;
-            }
+        for target in cleanup_plan(targets, &candidates, &mut report.skipped) {
             match target {
-                LeftoverTarget::Folder(path) => folders.push(path),
+                LeftoverTarget::Folder(path) => match recycle_folder(path) {
+                    Ok(()) => report.recycled += 1,
+                    Err(error) => report
+                        .skipped
+                        .push(format!("{} · {error:#}", path.display())),
+                },
                 LeftoverTarget::UserRegistry(key) => {
                     if let Err(error) = backup_and_remove_key(key, &mut report) {
-                        report.skipped.push(format!("HKCU\\{key} · {error:#}"));
+                        report
+                            .skipped
+                            .push(format!("{} · {error:#}", target.location()));
                     }
                 }
             }
         }
-        folders.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
-        for folder in folders {
-            match recycle_folder(folder) {
-                Ok(()) => report.recycled += 1,
-                Err(error) => report
-                    .skipped
-                    .push(format!("{} · {error:#}", folder.display())),
+        Ok(report)
+    }
+
+    fn cleanup_plan<'a>(
+        targets: &'a [LeftoverTarget],
+        candidates: &HashSet<LeftoverTarget>,
+        skipped: &mut Vec<String>,
+    ) -> Vec<&'a LeftoverTarget> {
+        let selected: HashSet<_> = targets.iter().collect();
+        let mut handled = HashSet::new();
+        let mut ready = Vec::new();
+        for target in targets.iter().filter(|target| handled.insert(*target)) {
+            if !candidates.contains(target) {
+                skipped.push(format!(
+                    "{} · no longer matches the current scan",
+                    target.location()
+                ));
+            } else if candidates
+                .iter()
+                .any(|child| target.contains(child) && !selected.contains(child))
+            {
+                skipped.push(format!(
+                    "{} · contains a leftover that was not selected",
+                    target.location()
+                ));
+            } else {
+                ready.push(target);
             }
         }
-        Ok(report)
+        ready
+            .iter()
+            .copied()
+            .filter(|target| !ready.iter().any(|parent| parent.contains(target)))
+            .collect()
     }
 
     fn recycle_folder(path: &Path) -> Result<()> {
@@ -1308,25 +1474,37 @@ mod platform {
 
     fn backup_and_remove_key(key: &str, report: &mut CleanupReport) -> Result<()> {
         verify_registry_tree(key)?;
-        let folder = match &report.backup_folder {
-            Some(folder) => folder,
-            None => {
-                let folder = state_directory()?.join("AppBackups").join(unique_name());
-                ensure_directory(&folder)?;
-                report.backup_folder.insert(folder)
-            }
+        let reg = system_directory()?.join("reg.exe");
+        let folder = if let Some(folder) = &report.backup_folder {
+            folder.clone()
+        } else {
+            state_directory()?.join("AppBackups").join(unique_name())
         };
+        ensure_directory(&folder)?;
         let backup = folder.join(format!("{}.reg", unique_name()));
         let registry_path = format!(r"HKCU\{key}");
-        let reg = system_directory()?.join("reg.exe");
-        let export = hidden_command(&reg)
-            .arg("export")
-            .arg(&registry_path)
-            .arg(&backup)
-            .output()?;
-        if !export.status.success() || fs::metadata(&backup).map_or(true, |file| file.len() < 32) {
-            bail!("Registry backup failed");
+        let exported = (|| {
+            let result = hidden_command(&reg)
+                .arg("export")
+                .arg(&registry_path)
+                .arg(&backup)
+                .output()?;
+            if !result.status.success() {
+                bail!("{}", command_error(&result.stderr));
+            }
+            if fs::metadata(&backup)?.len() < 32 {
+                bail!("Windows wrote an incomplete backup");
+            }
+            Ok(())
+        })();
+        if let Err(error) = exported {
+            let _ = fs::remove_file(&backup);
+            if report.backup_folder.is_none() {
+                let _ = fs::remove_dir(&folder);
+            }
+            return Err(error).context("Registry backup failed");
         }
+        report.backup_folder = Some(folder);
         verify_registry_tree(key)?;
         let delete = hidden_command(&reg)
             .arg("delete")
@@ -1361,6 +1539,8 @@ mod platform {
             .context("Local app data is unavailable")
     }
 
+    const MAX_HISTORY_BYTES: u64 = 8 * 1024 * 1024;
+
     fn load_history() -> Result<Vec<AppIdentity>> {
         let path = state_directory()?.join("apps-inventory.json");
         if !path.try_exists()? {
@@ -1369,7 +1549,7 @@ mod platform {
         if !path.parent().is_some_and(safe_folder) || protected(&fs::symlink_metadata(&path)?) {
             bail!("App history is in a protected location");
         }
-        read_json(&path, 8 * 1024 * 1024)
+        read_json(&path, MAX_HISTORY_BYTES)
     }
 
     fn save_history(records: &[AppIdentity]) -> Result<()> {
@@ -1378,6 +1558,9 @@ mod platform {
         let temporary = dir.join(format!("apps-{}.tmp", unique_name()));
         let result = (|| {
             let json = serde_json::to_vec(records)?;
+            if json.len() as u64 > MAX_HISTORY_BYTES {
+                bail!("App history exceeds the supported size");
+            }
             let mut file = File::options()
                 .write(true)
                 .create_new(true)
@@ -1510,6 +1693,14 @@ mod platform {
                 | "applications"
                 | "packages"
                 | "temp"
+                | "cache"
+                | "config"
+                | "data"
+                | "logs"
+                | "local"
+                | "roaming"
+                | "settings"
+                | "shared"
                 | "microsoft corporation"
                 | "system"
                 | "scoop"
@@ -1554,21 +1745,6 @@ mod platform {
                     byte.is_ascii_hexdigit()
                 }
             })
-    }
-
-    fn normalize_path(path: &Path) -> PathBuf {
-        PathBuf::from(
-            path.to_string_lossy()
-                .replace('/', "\\")
-                .trim_end_matches('\\')
-                .to_lowercase(),
-        )
-    }
-
-    fn overlaps(first: &Path, second: &Path) -> bool {
-        let first = normalize_path(first);
-        let second = normalize_path(second);
-        first.starts_with(&second) || second.starts_with(&first)
     }
 
     fn path_from_registry(raw: &str) -> Option<PathBuf> {
@@ -1688,6 +1864,145 @@ mod platform {
     mod tests {
         use super::*;
 
+        fn scoop_fixture() -> (PathBuf, ScoopRoots, AppIdentity) {
+            let root = env::temp_dir().join(format!("lumina-apps-{}", unique_name()));
+            fs::create_dir(&root).unwrap();
+            (
+                root.clone(),
+                ScoopRoots {
+                    user: Some(root),
+                    global: None,
+                },
+                AppIdentity {
+                    source: AppSource::ScoopUser,
+                    key: "example-scoop-app".into(),
+                    name: "example-scoop-app".into(),
+                    publisher: String::new(),
+                    install_dir: None,
+                },
+            )
+        }
+
+        #[test]
+        fn removed_app_stays_tracked_when_its_data_appears_later() {
+            let (root, roots, app) = scoop_fixture();
+            let mut inventory = Inventory::default();
+            inventory.complete.insert(AppSource::ScoopUser);
+            let (tracked, removed) = review_history(&inventory, &roots, vec![app.clone()]);
+            assert_eq!(tracked, vec![app.clone()]);
+            assert!(removed.is_empty());
+
+            let data = root.join("persist").join(&app.key);
+            fs::create_dir_all(&data).unwrap();
+            let (_, removed) = review_history(&inventory, &roots, tracked);
+            assert_eq!(removed.len(), 1);
+            assert_eq!(
+                removed[0].leftovers[0].target,
+                LeftoverTarget::Folder(data.clone())
+            );
+            fs::remove_dir(data).unwrap();
+            fs::remove_dir(root.join("persist")).unwrap();
+            fs::remove_dir(root).unwrap();
+        }
+
+        #[test]
+        fn partial_scoop_metadata_protects_persistence_without_listing_a_broken_app() {
+            let (root, roots, app) = scoop_fixture();
+            let version = root.join("apps").join(&app.key).join("1.0");
+            let data = root.join("persist").join(&app.key);
+            fs::create_dir_all(&version).unwrap();
+            fs::create_dir_all(&data).unwrap();
+            let manifest = version.join("manifest.json");
+            fs::write(&manifest, "{}").unwrap();
+
+            let inventory = Inventory {
+                entries: scoop_apps(Some(&root), Some(&root), false).unwrap(),
+                complete: HashSet::from([AppSource::ScoopUser]),
+                ..Default::default()
+            };
+            assert_eq!(inventory.entries.len(), 1);
+            assert!(!inventory.entries[0].visible);
+            assert!(!owner_absent(&app, &inventory));
+            assert!(scoop_orphan_records(&roots, &inventory).is_empty());
+
+            let install = version.join("install.json");
+            fs::write(&install, "{}").unwrap();
+            let entries = scoop_apps(Some(&root), Some(&root), false).unwrap();
+            assert!(entries[0].visible);
+            assert_eq!(
+                entries[0].app.size_folder,
+                Some(fs::canonicalize(&version).unwrap())
+            );
+            fs::remove_file(install).unwrap();
+            fs::remove_file(manifest).unwrap();
+            for folder in [
+                version,
+                root.join("apps").join(&app.key),
+                root.join("apps"),
+                data,
+                root.join("persist"),
+                root,
+            ] {
+                fs::remove_dir(folder).unwrap();
+            }
+        }
+
+        #[test]
+        fn installed_owner_claims_publisher_folder_even_without_an_install_location() {
+            let roots = ScoopRoots {
+                user: None,
+                global: None,
+            };
+            let app = AppIdentity {
+                source: AppSource::Desktop64,
+                name: "Example Editor (x64)".into(),
+                key: "example-key".into(),
+                publisher: "Example Vendor, Inc.".into(),
+                install_dir: None,
+            };
+            let roaming = known_path("APPDATA").expect("Windows roaming data is available");
+            let inventory = Inventory {
+                entries: vec![Entry::new(app, String::new(), None, None, None, None)],
+                ..Default::default()
+            };
+            let owners = InstalledOwners::new(&inventory, &roots);
+            assert!(owners.claims_folder(&roaming.join("Example Vendor")));
+            assert!(owners.claims_folder(&roaming.join(r"Example Vendor\Example Editor\Profiles")));
+            assert!(!owners.claims_folder(&roaming.join("Different Vendor")));
+            assert!(owners
+                .registry
+                .contains(r"software\example vendor\example editor"));
+        }
+
+        #[test]
+        fn cleanup_plan_protects_unselected_children_and_merges_selected_folders() {
+            let parent = LeftoverTarget::Folder(r"C:\Example\Editor".into());
+            let child = LeftoverTarget::Folder(r"c:\example\editor\Models".into());
+            let sibling = LeftoverTarget::Folder(r"C:\Example\EditorPlus".into());
+            let stale = LeftoverTarget::Folder(r"C:\Example\FormerPath".into());
+            let candidates = HashSet::from([parent.clone(), child.clone(), sibling.clone()]);
+            let mut skipped = Vec::new();
+            let targets = [parent.clone(), sibling.clone(), stale];
+            assert_eq!(
+                cleanup_plan(&targets, &candidates, &mut skipped),
+                vec![&sibling]
+            );
+            assert_eq!(skipped.len(), 2);
+            assert!(skipped[1].contains("FormerPath"));
+
+            let targets = [child.clone(), parent.clone(), parent.clone()];
+            skipped.clear();
+            assert_eq!(
+                cleanup_plan(&targets, &candidates, &mut skipped),
+                vec![&parent]
+            );
+            assert!(skipped.is_empty());
+            assert_eq!(
+                cleanup_plan(std::slice::from_ref(&child), &candidates, &mut skipped),
+                vec![&child]
+            );
+        }
+
         #[test]
         fn registered_icon_preserves_commas_and_signed_resource_indices() {
             assert_eq!(
@@ -1722,7 +2037,12 @@ mod platform {
         fn enumerate_installed_apps_on_windows() {
             let inventory = enumerate(&scoop_roots());
             assert!(!inventory.entries.is_empty(), "{:?}", inventory.notices);
-            let apps: Vec<_> = inventory.entries.iter().map(|entry| &entry.app).collect();
+            let apps: Vec<_> = inventory
+                .entries
+                .iter()
+                .filter(|entry| entry.visible)
+                .map(|entry| &entry.app)
+                .collect();
             eprintln!(
                 "{} versions, {} installer sizes, {} folder candidates",
                 apps.iter().filter(|app| !app.version.is_empty()).count(),
@@ -1734,8 +2054,8 @@ mod platform {
                     .count()
             );
             eprintln!(
-                "Read {} installed app entries from {} complete sources",
-                inventory.entries.len(),
+                "Read {} visible app entries from {} complete sources",
+                apps.len(),
                 inventory.complete.len()
             );
         }

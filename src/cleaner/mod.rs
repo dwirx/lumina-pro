@@ -11,12 +11,16 @@
 
 mod analyze;
 mod cache_catalog;
+mod delivery;
+mod developer;
 mod drives;
 mod mft;
+pub mod project;
 mod scanner;
 mod targets;
 
 pub use analyze::{file_context, find_file_users, is_analyze_recyclable, recycle_analyze_items};
+pub(crate) use cache_catalog::{is_plain_path, is_reparse};
 pub use drives::{
     is_elevated, list_drives, move_to_recycle_bin, open_in_explorer, open_recycle_bin,
     relaunch_as_admin_for_tab,

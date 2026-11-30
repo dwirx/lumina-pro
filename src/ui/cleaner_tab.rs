@@ -27,6 +27,7 @@ pub enum CleanerFeedback {
     Info(String),
     Success(String),
     Error(String),
+    OpenLeftovers,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,6 +122,8 @@ pub struct CleanerTab {
     confirming_clean: bool,
     confirm_single_clean_id: Option<String>,
     last_clean_report: Option<CleanReportBanner>,
+    project_purge_open: bool,
+    project_purge: super::project_purge::ProjectPurge,
 
     // WizTree Pro Analyzer
     pending_initial_scan: Option<PathBuf>,
@@ -154,6 +157,8 @@ impl CleanerTab {
             confirming_clean: false,
             confirm_single_clean_id: None,
             last_clean_report: None,
+            project_purge_open: false,
+            project_purge: super::project_purge::ProjectPurge::default(),
             pending_initial_scan: None,
             choosing_drive: true,
             chosen_root: None,
@@ -182,6 +187,7 @@ impl CleanerTab {
         self.drive_job.is_some()
             || self.junk_scan_job.is_some()
             || self.clean_job.is_some()
+            || (self.project_purge_open && self.project_purge.is_busy())
             || self.wiztree.is_scanning()
     }
 
@@ -210,6 +216,9 @@ impl CleanerTab {
     pub fn refresh_active(&mut self, ctx: &Context) {
         self.start_drive_refresh(ctx);
         match self.sub_view {
+            CleanerSubView::JunkCleaner if self.project_purge_open => {
+                self.project_purge.start_scan(ctx)
+            }
             CleanerSubView::JunkCleaner => {
                 if self.clean_job.is_none() && self.junk_scan_job.is_none() {
                     self.start_junk_scan(ctx);
@@ -530,6 +539,22 @@ impl CleanerTab {
     pub fn ui(&mut self, ui: &mut Ui, ctx: &Context) -> Option<CleanerFeedback> {
         self.ensure_initialized(ctx);
         if self.sub_view == CleanerSubView::JunkCleaner {
+            if self.project_purge_open {
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            !self.project_purge.is_busy(),
+                            egui::Button::new("Back to Clean"),
+                        )
+                        .clicked()
+                    {
+                        self.project_purge_open = false;
+                    }
+                    ui.heading("Project Purge");
+                });
+                self.project_purge.show(ui, self.clean_job.is_none());
+                return None;
+            }
             return self.render_ccleaner_view(ui, ctx);
         }
         if self.choosing_drive {
@@ -1013,14 +1038,12 @@ impl CleanerTab {
     // -----------------------------------------------------------------------
 
     fn render_quick_select(&mut self, ui: &mut Ui, busy: bool) {
-        const PRESETS: [(&str, &[&str]); 6] = [
+        const PRESETS: [(&str, &[&str]); 7] = [
             ("Temp", &["aged-user-temp", "user-temp", "win-temp"]),
             ("Browsers", &["browser-cache", "inet-cache"]),
             ("Apps", &["app-caches", "store-temp-state"]),
-            (
-                "GPU & Dev",
-                &["gpu-shader-cache", "directx-cache", "dev-caches"],
-            ),
+            ("GPU & Dev", &["gpu-shader-cache", "directx-cache"]),
+            ("Developer", &[]),
             ("Recycle Bin", &["recycle-bin"]),
             (
                 "Logs & Dumps",
@@ -1033,7 +1056,9 @@ impl CleanerTab {
                     .categories
                     .iter()
                     .filter(|cat| {
-                        ids.contains(&cat.id.as_str()) && selectable_category(cat, self.is_elevated)
+                        (ids.contains(&cat.id.as_str())
+                            || (label == "Developer" && cat.id.starts_with("dev-")))
+                            && selectable_category(cat, self.is_elevated)
                     })
                     .collect();
                 let bytes = eligible.iter().map(|cat| cat.size_bytes).sum();
@@ -1070,6 +1095,10 @@ impl CleanerTab {
     fn render_clean_tools(&mut self, ui: &mut Ui, ctx: &Context) -> Option<CleanerFeedback> {
         let mut feedback = None;
         ui.menu_button("More", |ui| {
+            if ui.button("Uninstalled App Leftovers…").clicked() {
+                feedback = Some(CleanerFeedback::OpenLeftovers);
+                ui.close_menu();
+            }
             let can_auto = self.clean_job.is_none()
                 && !self.confirming_clean
                 && self.confirm_single_clean_id.is_none()
@@ -1172,6 +1201,34 @@ impl CleanerTab {
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 feedback = self.render_clean_tools(ui, ctx);
+                if ui
+                    .add_enabled(
+                        self.clean_job.is_none()
+                            && !self.confirming_clean
+                            && self.confirm_single_clean_id.is_none(),
+                        egui::Button::new("Project Purge"),
+                    )
+                    .clicked()
+                {
+                    self.project_purge_open = true;
+                }
+                let developer = self.category_filter == "dev-";
+                if ui
+                    .add_enabled(
+                        !self.categories.is_empty()
+                            && self.junk_scan_job.is_none()
+                            && self.clean_job.is_none(),
+                        egui::SelectableLabel::new(developer, "Developer Cleanup"),
+                    )
+                    .on_hover_text("Show package manager, editor and developer tool caches.")
+                    .clicked()
+                {
+                    self.category_filter = if developer {
+                        String::new()
+                    } else {
+                        "dev-".into()
+                    };
+                }
                 if let Some(job) = &self.clean_job {
                     if theme::action_button(
                         ui,

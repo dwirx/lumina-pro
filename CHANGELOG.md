@@ -6,6 +6,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.0-beta.7] - 2026-11-30
+
+### Added
+
+- **Network Monitor** shows live download and upload rates, usage history from one hour to 30 days, and per-process traffic with application icons. View local IP, gateway, DNS, link speed, and proxy settings. Request a public IP and ISP lookup from the Connection card.
+- **Internet speed test** measures HTTPS latency, jitter, download, and upload. Choose Cloudflare, LibreSpeed Prague, or LibreSpeed London. Auto can retry individual measurements on another server and shows which server provided each result.
+- **Developer Cleanup** scans package downloads, IDE caches, and selected logs for pnpm, Yarn, Bun, pip, Go, Cargo, rustup, NuGet, Visual Studio, VS Code, Cursor, JetBrains, Google Cloud CLI, Hex, Haskell Stack, and Opam.
+- **Project Purge** finds build artifacts from supported project manifests. Review matching folders and move the selected artifacts to the Recycle Bin. Git checks protect tracked files when Git is available.
+- **Status process inspector** opens from a process row and shows its parent chain, command line, threads, handles, I/O, and local ports. The context menu can pin a row, copy its name or PID, open its file location, or request a normal close or force quit after confirmation.
+
+### Changed
+
+- Expanded cleanup coverage for browsers, desktop and AI apps, Windows logs and crash dumps, graphics and installer caches, and aged MSI downloads. Delivery Optimization previews completed downloads and uses the Windows cleanup cmdlet when elevated.
+- **Apps Leftovers** rescans when opened and supports path search, Explorer previews, and a confirmation showing selected locations. The cleanup report identifies skipped items and opens the registry backup folder when available.
+
+### Fixed
+
+- Speed tests use native Windows HTTP and proxy settings to resolve startup failures caused by launching `curl.exe`.
+- Network charts distinguish gaps in monitoring from zero traffic. The application traffic table keeps its headers and rate columns aligned as the list updates.
+- Removed apps remain in the inventory history when their leftovers appear later. Cleanup rechecks ownership against installed apps, protects unselected subfolders, and reports partial cleanup separately from complete success.
+
 ## [0.2.0-beta.6] - 2026-11-30
 
 ### Added

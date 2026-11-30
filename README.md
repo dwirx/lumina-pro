@@ -14,6 +14,7 @@ A fast, standalone, native **Windows 10/11 desktop & CLI utility written in Rust
 5. **Live System Status** — CPU, GPU, memory, disk I/O, network traffic, battery, and a searchable process list with a compact tray panel.
 6. **Apps** — Installed apps, their registered uninstallers, and reviewable leftovers.
 7. **Optimize** — Windows shell refresh and maintenance with a preview before changes.
+8. **Network Monitor & Speed Test** — Live traffic, 30-day local history, per-app usage, connection details, and internet speed tests.
 
 > **Ringkasan (Bahasa Indonesia):** Utilitas Windows ringan berbasis Rust (1 file `.exe` portable) untuk mengatur kecerahan banyak layar, volume sistem, pembersihan sampah Drive `C:` ala **CCleaner+**, serta analisis ruang disk super cepat ala **WizTree** lengkap dengan **Direct NTFS `$MFT`**, **Treemap interaktif**, tombol **Open Folder**, dan mode **Administrator 1-klik** — tersedia melalui GUI modern maupun CLI.
 
@@ -30,6 +31,7 @@ A fast, standalone, native **Windows 10/11 desktop & CLI utility written in Rust
   - [5. Live System Status](#5-live-system-status)
   - [6. Apps](#6-apps)
   - [7. Optimize](#7-optimize)
+  - [8. Network Monitor & Speed Test](#8-network-monitor--speed-test)
 - [Administrator Mode & NTFS MFT Turbo](#administrator-mode--ntfs-mft-turbo)
 - [GUI Keyboard Shortcuts](#gui-keyboard-shortcuts)
 - [CLI Reference](#cli-reference)
@@ -106,7 +108,13 @@ Open **Clean** to scan supported locations for the current installation. The cat
 - Check individual categories or use **Select all**. When a search is active, **Select results** changes the matching categories. **Selection** offers optional **Temporary files** and **All available** modes that apply after Analyze. Editing a checkbox switches to **Manual** and carries your choices into the next scan.
 - Expand a category to see its largest file samples and browse its target paths. Use **Dry Run** to check cleanup candidates or choose **Clean Selected** and confirm. The cleaner skips files it cannot open exclusively and rejects junctions and reparse points.
 - Review offline content, developer caches, and the Recycle Bin before confirming. Windows system Temp, crash dumps, and NVIDIA installer packages require administrator rights.
-- **Delivery Optimization…** opens Windows Disk Cleanup without Lumina requesting elevation. Select **Delivery Optimization Files** in the Windows dialog when it is offered, and review the other selections before continuing. The direct PowerShell cache-removal cmdlet requires an elevated session.
+- **Delivery Optimization Cache** previews completed, unpinned downloads and uses the Windows cleanup cmdlet when Lumina is elevated. **More → Delivery Optimization…** opens Windows Disk Cleanup.
+- **Developer Cleanup** filters the checklist to package stores, download caches, IDE indexes and cached extension packages. It includes pnpm, Yarn, Bun, pip, Go, Cargo, rustup, NuGet, Visual Studio, VS Code, Cursor, JetBrains, Google Cloud CLI logs, Hex, Haskell Stack, and Opam.
+- **Old Downloaded MSI Installers** checks known updater staging folders for downloads aged at least 30 days. **Older Scoop AI App Versions** checks supported apps with a verified active version. **More → Uninstalled App Leftovers…** opens the app-specific cleanup list.
+
+#### Project Purge
+
+Open **Clean → Project Purge**, browse to a project or workspace, and choose **Scan**. Review the detected output folders, their paths and sizes, then select the folders to move to the Recycle Bin. Lumina uses project manifests to identify artifacts from JavaScript, Rust, Java, Python, .NET, Elixir, Haskell, and OCaml projects. Git-tracked files are protected when Git for Windows is available, and generic build folders such as JavaScript `dist` must also be ignored by Git.
 
 ### 4. WizTree Pro Disk Analyzer & Treemap
 
@@ -132,7 +140,8 @@ Built for maximum Windows scanning speed and visual clarity:
 - Health shows CPU and memory headroom. Thermal shows the Windows thermal-zone temperature and a supported GPU sensor. Battery capacity and charge state use hardware readings when available.
 
 - Open **Status** with `Ctrl+3` or `--tab status`. The charts update about once per second and show up to 30 samples. Disk shows read and write rates, and Network shows download and upload rates. Readings depend on the available Windows counters and hardware.
-- Search processes by name, PID, or executable path, click a column to sort, and select a process to see its executable, parent process, and uptime when Windows makes those details available.
+- Search processes by name, PID, or path and click a column to sort. Click a process to inspect its parent chain, command line, I/O, ports, and related processes when Windows makes those details available.
+- Right-click a process or use its **⋯** button to pin it for the session, see which process launched it, locate its executable, or copy its name or PID. **Close normally** requests that the process close its open windows. **Force quit** ends the selected process directly. Both actions require confirmation.
 - Left-click the Lumina notification-area icon or choose **Tray panel** in Status to open the live monitor. It shows CPU and GPU activity, memory, free space on the Windows drive, network traffic, disk activity, battery, and the five busiest processes. Select a process for details. Session counters track completed maintenance until Lumina exits. Right-click for **Open Status**, **Keep Screen On**, **Clean Screen**, and **Quit**. The runner animates faster as CPU load rises. Minimizing the main window keeps the tray active.
 - **Keep Screen On** keeps the display awake while Lumina is running. **Clean Screen** opens a dark fullscreen overlay with a quote and a 90-second countdown. Hold **Hold to Exit** for 1.5 seconds, press `Esc`, or use `Alt+F4` to leave early.
 
@@ -142,14 +151,21 @@ Built for maximum Windows scanning speed and visual clarity:
 
 - The installed list shows each app's version and size. Select an app to see whether the size comes from its installer or a background measurement of its installation folder. Measurements skip linked folders. Missing or incomplete measurements appear as unavailable.
 - Review classic Windows installers, current-user Store apps, and Scoop packages. Lumina launches the registered uninstaller after confirmation and checks whether the app still appears in the inventory.
-- Review app-specific folders, AI model directories, and supported registry keys separately. Leftover items start unchecked. Files go to the Recycle Bin and supported registry keys are exported before removal.
-- Previously inventoried apps that later disappear and recognized Scoop persistence folders can be reviewed under **Leftovers**. Coverage depends on app identity and available install records.
+- Open **Leftovers** to rescan previously inventoried apps and recognized Scoop persistence folders. Search by app name or leftover path and preview the folder in Explorer before selecting it.
+- Leftover items start unchecked. Selecting a folder includes its contents, and the confirmation lists the selected paths. Lumina checks the inventory again before cleanup. Folders go to the Recycle Bin, registry keys are exported before removal, and skipped items are listed with their reasons.
 
 ### 7. Optimize
 
 - Preview and select **Restart Start and Search**, **Refresh icons**, or **Flush DNS**. Restart targets the current Windows session.
 - Broken startup detection is scoped to supported current-user Run entries and Startup shortcuts with a verified missing local target. Lumina creates a backup before changing them.
 - SSD retrim is offered for verified SSD volumes at most once every seven days. The read-only Windows image scan is offered every 30 days. These two operations require an elevated session. The intervals start after Lumina successfully completes each task.
+
+### 8. Network Monitor & Speed Test
+
+- Open **Network** with Ctrl+7 or the network launch option. **Live** charts the last 60 seconds at one-second intervals. Usage history has 1-hour, 6-hour, 24-hour, 7-day, and 30-day views. Dark areas mark periods without samples. Lumina records interface totals while it is running and stores longer-term history in Local AppData.
+- Open **Applications** and choose **Start capture** to see Windows TCP and UDP traffic by process. The list shows executable icons, live rates, and traffic totals since capture started. Capture may require administrator rights.
+- **Run test** measures HTTPS latency, jitter, download, and upload using the Windows HTTP stack and Windows proxy settings. Select Cloudflare, LibreSpeed Prague, or LibreSpeed London to compare results from a single server. **Auto** retries unavailable measurements with another server and identifies the source of each result. **Server diagnostics** lists failed attempts. The test uses up to 20 MB of test payload.
+- **Connection** shows local IPv4 and IPv6, DNS, gateway, link speed, and Windows proxy settings. **Look up IP & ISP** requests the public connection details from IPWho.
 
 ## Administrator Mode & NTFS MFT Turbo
 
@@ -176,6 +192,7 @@ Clicking **`Relaunch as Admin`** (in the top status bar, Quick Cleaner banner, o
 | `Ctrl+4` | Global | Open **Apps** |
 | `Ctrl+5` | Global | Open **Optimize** |
 | `Ctrl+6` | Global | Open **Analyze** |
+| `Ctrl+7` | Global | Open **Network** |
 | `Esc` | Compact Status or Clean Screen | Close the compact window or exit fullscreen cleaning mode |
 | `R` | Controls, Clean, Apps, Optimize, or Analyze | Refresh the active view when a text field is unfocused |
 | `Up` / `Right` | Controls tab | Increase brightness by `+5%` |
@@ -202,6 +219,7 @@ win-brightness.exe --tab apps       # Open installed apps
 win-brightness.exe --tab optimize   # Open maintenance preview
 win-brightness.exe --tab analyze    # Open system drive analysis
 win-brightness.exe --tab status     # Open GUI directly on live System Status
+win-brightness.exe --tab network    # Open Network Monitor
 ```
 
 ### Displays & Brightness
@@ -270,7 +288,7 @@ win-brightness.exe --help
 - **Caches-Only Browser & App Rules**: browser and desktop app cleaners strictly target disposable cache/shader/log directories and **never** touch bookmarks, saved passwords, cookies, history, extensions, or user documents.
 - **Nested Path Deduplication**: `dedup_nested_paths()` strips overlapping descendant paths before parallel cleanup to eliminate race conditions and double-counting.
 - **Two-Step Confirmation & Undoable Recycle**: GUI cleanup requires explicit 2-step confirmation (`Clean Selected` -> `Confirm Clean`), and WizTree/preview file removal moves files to the **Windows Recycle Bin** (`IFileOperation` with `FOFX_RECYCLEONDELETE`) rather than permanently erasing them.
-- **100% Offline & Local**: zero telemetry, zero network requests, zero background services.
+- **Local traffic history** stores aggregate interface usage on the device. Speed tests and public IP lookups contact external services when requested.
 
 ---
 

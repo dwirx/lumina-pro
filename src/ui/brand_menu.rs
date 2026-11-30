@@ -23,8 +23,8 @@ use egui::{
 };
 
 use crate::backend::tools::{
-    self, AiCleanSummary, AiToolTarget, CheckSeverity, DoctorAction, DoctorReport, NetworkInfo,
-    SpeedTestPhase, SpeedTestProgress, UpdateCheckResult, APP_VERSION, RELEASES_URL,
+    self, AiCleanSummary, AiToolTarget, CheckSeverity, DoctorAction, DoctorReport, UpdateCheckResult,
+    APP_VERSION, RELEASES_URL,
 };
 use crate::types::{format_bytes, AudioInfo, MonitorInfo};
 use crate::ui::theme;
@@ -37,6 +37,7 @@ pub enum BrandMenuEvent {
     ToggleKeepScreenOn,
     StartCleanScreen,
     ToggleFloatingBar,
+    OpenNetwork,
     DoctorAction(DoctorAction),
     ToastInfo(String),
     ToastSuccess(String),
@@ -46,7 +47,6 @@ pub enum BrandMenuEvent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveModal {
     Settings,
-    NetworkSpeedTest,
     AiToolCleanup,
     Doctor,
     CheckUpdates,
@@ -77,12 +77,6 @@ pub struct BrandMenuState {
     pub desktop_icons_hidden: bool,
     pub launch_at_startup: bool,
     pub external_sync_enabled: bool,
-
-    // Network & Speed Test state
-    net_info: Option<NetworkInfo>,
-    net_info_rx: Option<Receiver<NetworkInfo>>,
-    speed_progress: SpeedTestProgress,
-    speed_rx: Option<Receiver<SpeedTestProgress>>,
 
     // AI Tool Cleanup state
     ai_targets: Vec<AiToolTarget>,
@@ -122,10 +116,6 @@ impl BrandMenuState {
             desktop_icons_hidden: tools::is_desktop_icons_hidden(),
             launch_at_startup: tools::is_launch_at_startup(),
             external_sync_enabled: true,
-            net_info: None,
-            net_info_rx: None,
-            speed_progress: SpeedTestProgress::default(),
-            speed_rx: None,
             ai_targets: Vec::new(),
             ai_selected: HashSet::new(),
             ai_expanded: HashSet::new(),
@@ -155,29 +145,6 @@ impl BrandMenuState {
     }
 
     pub fn poll_background_jobs(&mut self, ctx: &Context) {
-        if let Some(rx) = &self.net_info_rx {
-            if let Ok(info) = rx.try_recv() {
-                self.net_info = Some(info);
-                self.net_info_rx = None;
-                ctx.request_repaint();
-            }
-        }
-        if let Some(rx) = &self.speed_rx {
-            let mut finished = false;
-            while let Ok(progress) = rx.try_recv() {
-                if matches!(
-                    progress.phase,
-                    SpeedTestPhase::Done | SpeedTestPhase::Error(_)
-                ) {
-                    finished = true;
-                }
-                self.speed_progress = progress;
-                ctx.request_repaint();
-            }
-            if finished {
-                self.speed_rx = None;
-            }
-        }
         if let Some(rx) = &self.ai_scan_rx {
             if let Ok(targets) = rx.try_recv() {
                 self.ai_selected = targets
@@ -220,48 +187,6 @@ impl BrandMenuState {
                 ctx.request_repaint();
             }
         }
-    }
-
-    fn start_net_info_fetch(&mut self, ctx: &Context) {
-        if self.net_info_rx.is_some() {
-            return;
-        }
-        let (tx, rx) = mpsc::channel();
-        let ctx = ctx.clone();
-        self.net_info_rx = Some(rx);
-        thread::spawn(move || {
-            let info = tools::fetch_network_info();
-            let _ = tx.send(info);
-            ctx.request_repaint();
-        });
-    }
-
-    fn start_speed_test(&mut self, ctx: &Context) {
-        if self.speed_rx.is_some() {
-            return;
-        }
-        let (tx, rx) = mpsc::channel();
-        let (inner_tx, inner_rx) = mpsc::channel();
-        let ctx_clone = ctx.clone();
-        self.speed_progress = SpeedTestProgress {
-            phase: SpeedTestPhase::Pinging,
-            ..Default::default()
-        };
-        self.speed_rx = Some(rx);
-
-        thread::spawn(move || {
-            tools::run_speed_test(inner_tx);
-        });
-        thread::spawn(move || {
-            while let Ok(p) = inner_rx.recv() {
-                let done = matches!(p.phase, SpeedTestPhase::Done | SpeedTestPhase::Error(_));
-                let _ = tx.send(p);
-                ctx_clone.request_repaint();
-                if done {
-                    break;
-                }
-            }
-        });
     }
 
     fn start_ai_scan(&mut self, ctx: &Context) {
@@ -466,8 +391,7 @@ impl BrandMenuState {
                         // 5. Network & Speed Test
                         if menu_row(ui, MenuIcon::Speedometer, "Network & Speed Test", false, None)
                         {
-                            self.active_modal = Some(ActiveModal::NetworkSpeedTest);
-                            self.start_net_info_fetch(ctx);
+                            events.push(BrandMenuEvent::OpenNetwork);
                             close_menu = true;
                         }
 
@@ -555,7 +479,6 @@ impl BrandMenuState {
 
         let (title, width) = match modal {
             ActiveModal::Settings => ("Settings", 460.0),
-            ActiveModal::NetworkSpeedTest => ("Network & Speed Test", 500.0),
             ActiveModal::AiToolCleanup => ("AI Tool Cleanup", 680.0),
             ActiveModal::Doctor => ("System Doctor", 540.0),
             ActiveModal::CheckUpdates => ("Check for Updates", 450.0),
@@ -587,9 +510,6 @@ impl BrandMenuState {
             .show(ctx, |ui| match modal {
                 ActiveModal::Settings => {
                     self.render_settings_modal(ui, keep_screen_on, floating_bar_open, events);
-                }
-                ActiveModal::NetworkSpeedTest => {
-                    self.render_network_modal(ui, ctx);
                 }
                 ActiveModal::AiToolCleanup => {
                     self.render_ai_cleanup_modal(ui, ctx, events);
@@ -734,134 +654,6 @@ impl BrandMenuState {
                     }
                 });
             }
-        });
-    }
-
-    // -----------------------------------------------------------------------
-    // Modal 2: Network & Speed Test
-    // -----------------------------------------------------------------------
-
-    fn render_network_modal(&mut self, ui: &mut Ui, ctx: &Context) {
-        ui.spacing_mut().item_spacing.y = 10.0;
-
-        // Adapter info card
-        Frame::none()
-            .fill(theme::SURFACE_ALT)
-            .stroke(Stroke::new(1.0_f32, theme::BORDER))
-            .rounding(Rounding::same(10.0))
-            .inner_margin(Margin::same(12.0))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("ACTIVE NETWORK")
-                            .size(10.5)
-                            .strong()
-                            .color(theme::TEXT_MUTED),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if self.net_info_rx.is_some() {
-                            ui.spinner();
-                        } else if ui.small_button("Refresh").clicked() {
-                            self.start_net_info_fetch(ctx);
-                        }
-                    });
-                });
-                ui.add_space(4.0);
-                if let Some(info) = &self.net_info {
-                    egui::Grid::new("net_info_grid")
-                        .num_columns(2)
-                        .spacing([14.0, 4.0])
-                        .show(ui, |ui| {
-                            kv_row(ui, "Adapter", &info.adapter_name);
-                            kv_row(ui, "Local IPv4", &info.ipv4);
-                            kv_row(ui, "Gateway", &info.gateway);
-                            kv_row(ui, "DNS", &info.dns_servers);
-                            kv_row(ui, "Link Speed", &info.link_speed);
-                            if let Some(ip) = &self.speed_progress.public_ip {
-                                kv_row(ui, "Public IP", ip);
-                            }
-                            if let Some(isp) = &self.speed_progress.isp {
-                                let loc = self
-                                    .speed_progress
-                                    .location
-                                    .as_deref()
-                                    .map(|l| format!("{isp} ({l})"))
-                                    .unwrap_or_else(|| isp.clone());
-                                kv_row(ui, "ISP / Edge", &loc);
-                            }
-                        });
-                } else {
-                    ui.label(
-                        RichText::new("Reading Windows network configuration...")
-                            .size(12.0)
-                            .color(theme::TEXT_SECONDARY),
-                    );
-                }
-            });
-
-        // Speed test metrics
-        let p = &self.speed_progress;
-        ui.columns(3, |cols| {
-            metric_tile(
-                &mut cols[0],
-                "PING",
-                p.ping_ms
-                    .map_or_else(|| "—".into(), |v| format!("{v:.0} ms")),
-                p.jitter_ms
-                    .map_or_else(|| "Latency".into(), |j| format!("Jitter {j:.1} ms")),
-                theme::ACCENT_LIGHT,
-            );
-            metric_tile(
-                &mut cols[1],
-                "DOWNLOAD",
-                p.download_mbps
-                    .map_or_else(|| "—".into(), |v| format!("{v:.1} Mbps")),
-                "Cloudflare CDN",
-                theme::CLEANER_ACCENT_LIGHT,
-            );
-            metric_tile(
-                &mut cols[2],
-                "UPLOAD",
-                p.upload_mbps
-                    .map_or_else(|| "—".into(), |v| format!("{v:.1} Mbps")),
-                "Cloudflare CDN",
-                theme::AUDIO_ACCENT_LIGHT,
-            );
-        });
-
-        let running = self.speed_rx.is_some();
-        ui.horizontal(|ui| {
-            let status_text = match &self.speed_progress.phase {
-                SpeedTestPhase::Idle => "Ready to measure latency, download & upload speed.",
-                SpeedTestPhase::Pinging => "Measuring ping & jitter...",
-                SpeedTestPhase::TestingDownload => "Testing download speed (15 MB)...",
-                SpeedTestPhase::TestingUpload => "Testing upload speed (4 MB)...",
-                SpeedTestPhase::Done => "Speed test completed.",
-                SpeedTestPhase::Error(e) => e.as_str(),
-            };
-            let status_color = match &self.speed_progress.phase {
-                SpeedTestPhase::Error(_) => theme::STATUS_ERR,
-                SpeedTestPhase::Done => theme::STATUS_OK,
-                _ => theme::TEXT_SECONDARY,
-            };
-            if running {
-                ui.spinner();
-            }
-            ui.label(RichText::new(status_text).size(12.0).color(status_color));
-
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let btn = ui.add_enabled(
-                    !running,
-                    egui::Button::new(if running {
-                        "Testing..."
-                    } else {
-                        "Run Speed Test"
-                    }),
-                );
-                if btn.clicked() {
-                    self.start_speed_test(ctx);
-                }
-            });
         });
     }
 
@@ -1884,27 +1676,6 @@ fn kv_row(ui: &mut Ui, key: &str, val: &str) {
             .color(theme::TEXT_PRIMARY),
     );
     ui.end_row();
-}
-
-fn metric_tile(ui: &mut Ui, label: &str, value: String, sub: impl Into<String>, color: Color32) {
-    Frame::none()
-        .fill(theme::SURFACE_ALT)
-        .stroke(Stroke::new(1.0_f32, theme::BORDER))
-        .rounding(Rounding::same(10.0))
-        .inner_margin(Margin::symmetric(10.0, 10.0))
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.vertical_centered(|ui| {
-                ui.label(RichText::new(label).size(10.0).strong().color(theme::TEXT_MUTED));
-                ui.add_space(2.0);
-                ui.label(RichText::new(value).size(17.0).strong().color(color));
-                ui.label(
-                    RichText::new(sub.into())
-                        .size(10.5)
-                        .color(theme::TEXT_SECONDARY),
-                );
-            });
-        });
 }
 
 fn draw_menu_icon(painter: &Painter, icon: MenuIcon, c: Pos2, color: Color32) {

@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,6 +19,8 @@ use crate::types::{
 };
 
 const TOP_ITEMS_PER_CATEGORY: usize = 25;
+const DELIVERY_ID: &str = "delivery-optimization";
+const OLD_AI_SCOOP_IDS: [&str; 2] = ["ai-scoop-versions", "ai-global-scoop-versions"];
 
 /// Internal definition of a CCleaner+ cleanup category prior to size/file scanning.
 struct CategorySpec {
@@ -33,15 +35,9 @@ struct CategorySpec {
     requires_admin_hint: bool,
 }
 
-fn env_path(var: &str) -> Option<PathBuf> {
-    let val = env::var_os(var)?;
-    let s = val.to_string_lossy();
-    let trimmed = s.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(normalize_display_path(Path::new(trimmed)))
-    }
+pub(super) fn env_path(var: &str) -> Option<PathBuf> {
+    let path = PathBuf::from(env::var_os(var)?);
+    is_local_absolute(&path).then(|| normalize_display_path(&path))
 }
 
 fn system_root() -> PathBuf {
@@ -162,6 +158,11 @@ fn partition_temp(root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
     entries
         .flatten()
         .map(|entry| entry.path())
+        .filter(|path| {
+            !path.file_name().is_some_and(|name| {
+                name.eq_ignore_ascii_case("WinGet") || name.eq_ignore_ascii_case("SquirrelTemp")
+            })
+        })
         .partition(|path| {
             std::fs::symlink_metadata(path).is_ok_and(|meta| old_temp_file(path, &meta, now))
         })
@@ -187,7 +188,6 @@ fn discover_category_specs() -> Vec<CategorySpec> {
     };
     let win_temp = sys_root.join("Temp");
 
-    // Delivery Optimization is managed by Windows Disk Cleanup separately.
     let wu_download = sys_root.join(r"SoftwareDistribution\Download");
 
     // 5. Thumbnail & Icon Cache (`thumbcache_*.db`, `iconcache_*.db` only!)
@@ -254,6 +254,7 @@ fn discover_category_specs() -> Vec<CategorySpec> {
         sys_root.join(r"Logs\DISM"),
         sys_root.join(r"Logs\WindowsUpdate"),
         sys_root.join("Panther"),
+        sys_root.join(r"Logs\MoSetup"),
         sys_root.join("Debug"),
     ] {
         if is_plain_path(&p) && p.is_dir() {
@@ -360,11 +361,25 @@ fn discover_category_specs() -> Vec<CategorySpec> {
             r"AMD\DxcCache",
             r"AMD\GLCache",
             r"Intel\ShaderCache",
+            r"NVIDIA\OptixCache",
+            r"NVIDIA\VkCache",
+            r"AMD\VkCache",
         ] {
             let p = lad.join(rel);
             if p.is_dir() {
                 gpu_paths.push(p);
             }
+        }
+    }
+    if let Some(profile) = &user_profile {
+        for driver in child_directories(&profile.join(r"AppData\LocalLow\NVIDIA\PerDriverVersion"))
+        {
+            gpu_paths.extend(
+                ["DXCache", "GLCache"]
+                    .iter()
+                    .map(|leaf| driver.join(leaf))
+                    .filter(|path| is_plain_path(path) && path.is_dir()),
+            );
         }
     }
     let prog_nv = prog_data.join(r"NVIDIA Corporation\NV_Cache");
@@ -380,94 +395,27 @@ fn discover_category_specs() -> Vec<CategorySpec> {
             .unwrap_or_else(|| sys_root.clone()),
     );
 
-    // 13. Developer & Package Manager Caches (Advanced)
-    let mut dev_paths = Vec::new();
-    if let Some(lad) = &local_app_data {
-        for rel in [
-            "npm-cache",
-            r"pip\Cache",
-            r"pip\http-v2",
-            r"uv\cache",
-            r"NuGet\v3-cache",
-            r"NuGet\Cache",
-            r"NuGet\http-cache",
-            r"Yarn\Cache",
-            "pnpm-cache",
-            r"pnpm\metadata-cache",
-            "go-build",
-            r"deno\deps",
-            r"deno\npm",
-            r"deno\gen",
-            r"electron\Cache",
-            r"Composer\files",
-            r"chocolatey\cache",
-            "ms-playwright",
-            r"pnpm\dlx",
-            r"node-gyp\Cache",
-        ] {
-            let p = lad.join(rel);
-            if p.is_dir() {
-                dev_paths.push(p);
-            }
-        }
-        // JetBrains IDE caches & logs (IntelliJ, WebStorm, PyCharm, Rider, RustRover, etc.)
-        for jb_dir in child_directories(&lad.join("JetBrains")) {
-            for sub in ["caches", "log", "tmp"] {
-                let p = jb_dir.join(sub);
-                if p.is_dir() {
-                    dev_paths.push(p);
-                }
-            }
-        }
-    }
-    if let Some(ad) = &app_data {
-        let p = ad.join("npm-cache");
-        if p.is_dir() {
-            dev_paths.push(p);
-        }
-    }
-    if let Some(up) = &user_profile {
-        for rel in [
-            r".bun\install\cache",
-            r".npm\_cacache",
-            r"scoop\cache",
-            r".gradle\wrapper\dists",
-            r".cache\puppeteer",
-            r".cache\ms-playwright",
-            r".cache\pip",
-            r".cache\yarn",
-        ] {
-            let p = up.join(rel);
-            if p.is_dir() {
-                dev_paths.push(p);
-            }
-        }
-    }
-    let cargo_home = env_path("CARGO_HOME")
-        .or_else(|| user_profile.as_ref().map(|p| p.join(".cargo")));
-    if let Some(ch) = cargo_home {
-        for rel in [r"registry\cache", r"registry\src"] {
-            let p = ch.join(rel);
-            if p.is_dir() {
-                dev_paths.push(p);
-            }
-        }
-    }
-    let gradle_cache = env_path("GRADLE_USER_HOME")
-        .map(|p| p.join("caches"))
-        .or_else(|| user_profile.as_ref().map(|p| p.join(r".gradle\caches")));
-    if let Some(gc) = gradle_cache {
-        if gc.is_dir() {
-            dev_paths.push(gc);
-        }
-    }
-    let dev_paths = dedup_nested_paths(dev_paths);
-    let dev_open = first_existing_or(
-        &dev_paths,
-        local_app_data
-            .clone()
-            .unwrap_or_else(|| PathBuf::from(r"C:\Users")),
+    let developer = super::developer::discover(
+        local_app_data.as_deref(),
+        app_data.as_deref(),
+        user_profile.as_deref(),
     );
+    let ai = super::cache_catalog::ai_paths(local_app_data.as_deref(), app_data.as_deref());
+    let old_msi = local_app_data.as_ref().map_or_else(Vec::new, |local| {
+        [r"Temp\WinGet", r"Microsoft\WinGet\Temp", "SquirrelTemp"]
+            .iter()
+            .flat_map(|leaf| {
+                let root = local.join(leaf);
+                std::iter::once(root.clone())
+                    .chain(child_directories(&root))
+                    .chain(child_directories(&root).flat_map(|path| child_directories(&path)))
+                    .take(500)
+                    .flat_map(|folder| {
+                        super::developer::old_matching_files(&folder, "msi", 30, false)
+                    })
+            })
+            .collect()
+    });
 
     // 14. Extracted Driver & App Update Installers (C:\AMD, EdgeUpdate, Google Update, WinGet)
     let mut installer_paths = Vec::new();
@@ -478,15 +426,9 @@ fn discover_category_specs() -> Vec<CategorySpec> {
         }
     }
     if let Some(lad) = &local_app_data {
-        for rel in [
-            r"Microsoft\EdgeUpdate\Download",
-            r"Temp\WinGet",
-            r"SquirrelTemp",
-        ] {
-            let p = lad.join(rel);
-            if p.is_dir() {
-                installer_paths.push(p);
-            }
+        let path = lad.join(r"Microsoft\EdgeUpdate\Download");
+        if path.is_dir() {
+            installer_paths.push(path);
         }
     }
     if let Some(pf86) = env_path("ProgramFiles(x86)") {
@@ -499,8 +441,6 @@ fn discover_category_specs() -> Vec<CategorySpec> {
     }
     for rel in [
         r"Microsoft\Diagnosis\ETLLogs",
-        r"Microsoft\Windows Defender\Scans\History\Store",
-        r"Microsoft\Windows Defender\Scans\History\CacheManager",
         r"Microsoft\Search\Data\Temp",
     ] {
         let p = prog_data.join(rel);
@@ -515,7 +455,7 @@ fn discover_category_specs() -> Vec<CategorySpec> {
     let installer_paths = dedup_nested_paths(installer_paths);
     let installer_open = first_existing_or(&installer_paths, prog_data.clone());
 
-    vec![
+    let mut specs = vec![
         // --- Windows System ---
         CategorySpec {
             id: OLD_TEMP_ID,
@@ -564,10 +504,21 @@ fn discover_category_specs() -> Vec<CategorySpec> {
         CategorySpec {
             id: "win-update-cache",
             name: "Windows Update Download Cache",
-            description: "Downloaded Windows Update packages. Use Windows Disk Cleanup for Delivery Optimization files.",
+            description: "Downloaded Windows Update packages.",
             group: CleanGroup::WindowsSystem,
             open_path: nearest_existing_path(wu_download.clone()),
             paths: vec![wu_download],
+            is_advanced: true,
+            is_recycle_bin: false,
+            requires_admin_hint: true,
+        },
+        CategorySpec {
+            id: DELIVERY_ID,
+            name: "Delivery Optimization Cache",
+            description: "Completed, unpinned downloads managed by Windows Delivery Optimization.",
+            group: CleanGroup::WindowsSystem,
+            open_path: PathBuf::new(),
+            paths: Vec::new(),
             is_advanced: true,
             is_recycle_bin: false,
             requires_admin_hint: true,
@@ -686,7 +637,7 @@ fn discover_category_specs() -> Vec<CategorySpec> {
         CategorySpec {
             id: "app-offline-cache",
             name: "App Offline Content & Packages",
-            description: "Offline media, desktop app service worker caches and cached editor extensions. Removing them may require downloading again.",
+            description: "Offline media and desktop app service worker caches. Removing them may require downloading again.",
             group: CleanGroup::BrowsersApps,
             open_path: first_existing_or(&app.review, cache_open.clone()),
             paths: app.review,
@@ -739,18 +690,69 @@ fn discover_category_specs() -> Vec<CategorySpec> {
             is_recycle_bin: false,
             requires_admin_hint: true,
         },
-        CategorySpec {
-            id: "dev-caches",
-            name: "Developer & Package Caches",
-            description: "npm, Yarn, pnpm, Bun, pip, uv, Cargo registry, NuGet, Go build, Deno, and Gradle caches (re-downloaded when needed).",
+    ];
+    for cache in developer {
+        specs.push(CategorySpec {
+            id: cache.id,
+            name: cache.name,
+            description: cache.description,
             group: CleanGroup::GpuDev,
-            open_path: dev_open,
-            paths: dev_paths,
+            open_path: first_existing_or(&cache.paths, cache_open.clone()),
+            paths: cache.paths,
             is_advanced: true,
             is_recycle_bin: false,
             requires_admin_hint: false,
-        },
-    ]
+        });
+    }
+    for (id, name, description, paths) in [
+        (
+            "ai-runtime-cache",
+            "AI Application Cache",
+            "Rebuildable UI and shader caches for supported AI apps.",
+            ai.rebuildable,
+        ),
+        (
+            "ai-version-cache",
+            "Old AI Installer Downloads",
+            "Older cached installer versions for supported AI apps.",
+            ai.review,
+        ),
+        (
+            "old-msi-downloads",
+            "Old Downloaded MSI Installers",
+            "MSI downloads older than 30 days in known updater staging folders.",
+            old_msi,
+        ),
+    ] {
+        specs.push(CategorySpec {
+            id,
+            name,
+            description,
+            group: CleanGroup::BrowsersApps,
+            open_path: first_existing_or(&paths, cache_open.clone()),
+            paths,
+            is_advanced: id != "ai-runtime-cache",
+            is_recycle_bin: false,
+            requires_admin_hint: false,
+        });
+    }
+    for (index, paths) in super::cache_catalog::old_scoop_ai_versions()
+        .into_iter()
+        .enumerate()
+    {
+        specs.push(CategorySpec {
+            id: OLD_AI_SCOOP_IDS[index],
+            name: if index == 0 { "Older Scoop AI App Versions" } else { "Older System-wide Scoop AI App Versions" },
+            description: "Superseded numeric versions of supported Scoop AI tools with a verified current version.",
+            group: CleanGroup::BrowsersApps,
+            open_path: first_existing_or(&paths, cache_open.clone()),
+            paths,
+            is_advanced: true,
+            is_recycle_bin: false,
+            requires_admin_hint: index != 0,
+        });
+    }
+    specs
 }
 
 /// Number of configured product and cache path rules supported by the discovery catalog.
@@ -876,6 +878,9 @@ pub fn scan_clean_categories(cancel: Option<&AtomicBool>) -> Vec<CleanCategory> 
             let (size_bytes, file_count, top_items) =
                 if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                     (0, 0, Vec::new())
+                } else if spec.id == DELIVERY_ID {
+                    let report = super::delivery::delivery_cache(false).unwrap_or_default();
+                    (report.bytes, report.files, Vec::new())
                 } else if spec.is_recycle_bin {
                     let (b, c) = query_recycle_bin();
                     let samples = if b > 0 || c > 0 {
@@ -978,6 +983,45 @@ struct CleanStats {
     skipped_files: u64,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum TargetRule {
+    #[default]
+    Any,
+    OldTemp,
+    CloudLog,
+    DownloadedMsi,
+    AiInstaller,
+    ScoopAiVersion,
+}
+
+impl TargetRule {
+    fn from_category(id: &str) -> Self {
+        match id {
+            OLD_TEMP_ID => Self::OldTemp,
+            "dev-gcloud" => Self::CloudLog,
+            "old-msi-downloads" => Self::DownloadedMsi,
+            "ai-version-cache" => Self::AiInstaller,
+            id if OLD_AI_SCOOP_IDS.contains(&id) => Self::ScoopAiVersion,
+            _ => Self::Any,
+        }
+    }
+
+    fn allows_file(self, path: &Path, meta: &std::fs::Metadata) -> bool {
+        use super::developer::old_file_metadata;
+        match self {
+            Self::Any => true,
+            Self::OldTemp => old_temp_file(path, meta, SystemTime::now()),
+            Self::CloudLog => old_file_metadata(path, meta, "log", 7),
+            Self::DownloadedMsi => old_file_metadata(path, meta, "msi", 30),
+            Self::AiInstaller => {
+                old_file_metadata(path, meta, "nupkg", 30)
+                    && super::cache_catalog::is_unreferenced_ai_installer(path)
+            }
+            Self::ScoopAiVersion => false,
+        }
+    }
+}
+
 impl CleanStats {
     fn skipped() -> Self {
         Self {
@@ -1035,14 +1079,16 @@ pub fn clean_categories(
         };
     }
     let include_recycle = chosen.iter().any(|c| c.is_recycle_bin);
+    let include_delivery = chosen.iter().any(|c| c.id == DELIVERY_ID);
 
-    let mut aged_targets = HashSet::new();
+    let mut rules = HashMap::new();
     let mut target_paths = Vec::new();
     for cat in &chosen {
         if !cat.is_recycle_bin {
             for p in &cat.paths {
-                if cat.id == OLD_TEMP_ID {
-                    aged_targets.insert(p.clone());
+                let rule = TargetRule::from_category(&cat.id);
+                if rule != TargetRule::Any {
+                    rules.insert(p.clone(), rule);
                 }
                 target_paths.push(p.clone());
             }
@@ -1052,12 +1098,38 @@ pub fn clean_categories(
 
     let mut total = target_paths
         .par_iter()
-        .map(|path| clean_target_path(path, dry_run, cancel, aged_targets.contains(path)))
+        .map(|path| {
+            clean_target_path(
+                path,
+                dry_run,
+                cancel,
+                rules.get(path).copied().unwrap_or_default(),
+            )
+        })
         .reduce(CleanStats::default, |mut a, b| {
             a.merge(b);
             a
         });
 
+    if include_delivery && !cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        match super::delivery::delivery_cache(!dry_run) {
+            Ok(report) => {
+                total.freed_bytes = total.freed_bytes.saturating_add(report.bytes);
+                total.deleted_files = total.deleted_files.saturating_add(report.files);
+                total.skipped_files = total.skipped_files.saturating_add(report.skipped);
+                if report.skipped != 0 {
+                    notes.push(format!(
+                        "Windows retained {} Delivery Optimization entries.",
+                        report.skipped
+                    ));
+                }
+            }
+            Err(error) => {
+                total.skipped_files = total.skipped_files.saturating_add(1);
+                notes.push(error.to_string());
+            }
+        }
+    }
     if include_recycle && !cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
         let (freed, removed, skipped, note) = empty_recycle_bin(dry_run);
         total.freed_bytes = total.freed_bytes.saturating_add(freed);
@@ -1096,7 +1168,7 @@ fn clean_target_path(
     path: &Path,
     dry_run: bool,
     cancel: Option<&AtomicBool>,
-    aged_only: bool,
+    rule: TargetRule,
 ) -> CleanStats {
     if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
         return CleanStats::default();
@@ -1107,7 +1179,7 @@ fn clean_target_path(
 
     #[cfg(windows)]
     {
-        windows_clean::clean(path, dry_run, cancel, aged_only)
+        windows_clean::clean(path, dry_run, cancel, rule)
     }
 
     #[cfg(not(windows))]
@@ -1115,7 +1187,7 @@ fn clean_target_path(
         let Ok(meta) = std::fs::symlink_metadata(path) else {
             return CleanStats::default();
         };
-        if !is_plain_path(path) || (aged_only && !old_temp_file(path, &meta, SystemTime::now())) {
+        if !is_plain_path(path) || !rule.allows_file(path, &meta) {
             return CleanStats::skipped();
         }
         if meta.is_dir() {
@@ -1134,11 +1206,11 @@ fn clean_target_path(
 
 #[cfg(windows)]
 mod windows_clean {
-    use super::CleanStats;
+    use super::{CleanStats, TargetRule};
     use std::fs;
     use std::mem::size_of;
     use std::os::windows::ffi::OsStrExt;
-    use std::os::windows::fs::MetadataExt;
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::path::Path;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -1158,7 +1230,7 @@ mod windows_clean {
         path: &Path,
         dry_run: bool,
         cancel: Option<&AtomicBool>,
-        aged_only: bool,
+        rule: TargetRule,
     ) -> CleanStats {
         // Hold parent directories without FILE_SHARE_DELETE so a junction cannot replace a
         // previously checked ancestor between validation and deletion.
@@ -1183,17 +1255,97 @@ mod windows_clean {
             return CleanStats::skipped();
         }
 
-        if aged_only {
-            return clean_file(path, dry_run, true);
+        if rule == TargetRule::ScoopAiVersion {
+            return clean_scoop_version(path, dry_run, cancel);
+        }
+        if rule != TargetRule::Any {
+            return clean_file(path, dry_run, rule);
         }
         if metadata.is_dir() {
-            clean_contents(path, dry_run, cancel)
+            clean_contents(path, dry_run, cancel, false)
         } else {
-            clean_file(path, dry_run, false)
+            clean_file(path, dry_run, TargetRule::Any)
         }
     }
 
-    fn clean_contents(dir: &Path, dry_run: bool, cancel: Option<&AtomicBool>) -> CleanStats {
+    fn clean_scoop_version(path: &Path, dry_run: bool, cancel: Option<&AtomicBool>) -> CleanStats {
+        let Some(app) = path.parent() else {
+            return CleanStats::skipped();
+        };
+        // Keep the active junction stable until the obsolete directory has been cleaned.
+        let Ok(_active) = fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES.0)
+            .share_mode(FILE_SHARE_READ.0)
+            .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0)
+            .open(app.join("current"))
+        else {
+            return CleanStats::skipped();
+        };
+        if !super::super::cache_catalog::is_old_scoop_ai_version(path)
+            || !super::super::cache_catalog::plain_scoop_tree(path)
+        {
+            return CleanStats::skipped();
+        }
+        // Check executable locations before touching files in a superseded installation.
+        use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+        let mut processes = System::new();
+        processes.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            ProcessRefreshKind::nothing().with_exe(UpdateKind::Always),
+        );
+        let root = crate::cleaner::scanner::normalize_display_path(path)
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            + "\\";
+        if processes
+            .processes()
+            .values()
+            .filter_map(|process| process.exe())
+            .any(|exe| {
+                crate::cleaner::scanner::normalize_display_path(exe)
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+                    .starts_with(&root)
+            })
+        {
+            return CleanStats::skipped();
+        }
+        let Some(version_folder) = lock_directory(path) else {
+            return CleanStats::skipped();
+        };
+        let mut stats = clean_contents(path, dry_run, cancel, true);
+        if stats.skipped_files == 0 && !cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            let install = path.join("install.json");
+            if install.is_file() {
+                stats.merge(clean_file(&install, dry_run, TargetRule::Any));
+            }
+            if stats.skipped_files == 0 {
+                stats.merge(clean_file(
+                    &path.join("manifest.json"),
+                    dry_run,
+                    TargetRule::Any,
+                ));
+            }
+            if stats.skipped_files != 0 {
+                return stats;
+            }
+            drop(version_folder);
+            if delete_path(path, true, dry_run, TargetRule::Any).is_some() {
+                stats.deleted_dirs += 1;
+            } else {
+                stats.merge(CleanStats::skipped());
+            }
+        }
+        stats
+    }
+
+    fn clean_contents(
+        dir: &Path,
+        dry_run: bool,
+        cancel: Option<&AtomicBool>,
+        keep_scoop_metadata: bool,
+    ) -> CleanStats {
         let Some(_directory) = lock_directory(dir) else {
             return CleanStats::skipped();
         };
@@ -1212,6 +1364,13 @@ mod windows_clean {
                 stats.merge(CleanStats::skipped());
                 continue;
             };
+            if keep_scoop_metadata
+                && ["install.json", "manifest.json"]
+                    .iter()
+                    .any(|name| entry.file_name().eq_ignore_ascii_case(name))
+            {
+                continue;
+            }
             let Ok(meta) = entry.metadata() else {
                 stats.merge(CleanStats::skipped());
                 continue;
@@ -1223,26 +1382,26 @@ mod windows_clean {
 
             let path = entry.path();
             if meta.is_dir() {
-                let child = clean_contents(&path, dry_run, cancel);
+                let child = clean_contents(&path, dry_run, cancel, false);
                 let can_remove = child.skipped_files == 0
                     && !cancel.is_some_and(|flag| flag.load(Ordering::Relaxed));
                 stats.merge(child);
                 if can_remove {
-                    if delete_path(&path, true, dry_run, false).is_some() {
+                    if delete_path(&path, true, dry_run, TargetRule::Any).is_some() {
                         stats.deleted_dirs = stats.deleted_dirs.saturating_add(1);
                     } else {
                         stats.merge(CleanStats::skipped());
                     }
                 }
             } else {
-                stats.merge(clean_file(&path, dry_run, false));
+                stats.merge(clean_file(&path, dry_run, TargetRule::Any));
             }
         }
         stats
     }
 
-    fn clean_file(path: &Path, dry_run: bool, aged_only: bool) -> CleanStats {
-        delete_path(path, false, dry_run, aged_only).map_or_else(CleanStats::skipped, |bytes| {
+    fn clean_file(path: &Path, dry_run: bool, rule: TargetRule) -> CleanStats {
+        delete_path(path, false, dry_run, rule).map_or_else(CleanStats::skipped, |bytes| {
             CleanStats {
                 freed_bytes: bytes,
                 deleted_files: 1,
@@ -1299,7 +1458,12 @@ mod windows_clean {
         (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0).then_some((handle, info))
     }
 
-    fn delete_path(path: &Path, is_directory: bool, dry_run: bool, aged_only: bool) -> Option<u64> {
+    fn delete_path(
+        path: &Path,
+        is_directory: bool,
+        dry_run: bool,
+        rule: TargetRule,
+    ) -> Option<u64> {
         // Exclusive open also skips files in use by apps that allow shared deletion.
         let (handle, info) = open_path(path, DELETE.0 | FILE_READ_ATTRIBUTES.0, FILE_SHARE_NONE)?;
         if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0) != is_directory {
@@ -1307,9 +1471,7 @@ mod windows_clean {
         }
 
         let handle = fs::File::from(handle);
-        if aged_only
-            && !super::old_temp_file(path, &handle.metadata().ok()?, std::time::SystemTime::now())
-        {
+        if rule != TargetRule::Any && !rule.allows_file(path, &handle.metadata().ok()?) {
             return None;
         }
         if !dry_run {
@@ -1456,7 +1618,8 @@ mod tests {
         assert!(eligible.contains(&root.join("old.TMP")));
         let locked = std::fs::File::open(root.join("old.TMP")).unwrap();
         assert_eq!(
-            clean_target_path(&root.join("old.TMP"), false, None, true).skipped_files,
+            clean_target_path(&root.join("old.TMP"), false, None, TargetRule::OldTemp)
+                .skipped_files,
             1
         );
         drop(locked);
@@ -1466,23 +1629,62 @@ mod tests {
         std::fs::create_dir(&replaced).unwrap();
         std::fs::write(replaced.join("keep"), b"data").unwrap();
         assert_eq!(
-            clean_target_path(&replaced, false, None, true).skipped_files,
+            clean_target_path(&replaced, false, None, TargetRule::OldTemp).skipped_files,
             1
         );
         assert_eq!(
-            clean_target_path(&root.join("changed.tmp"), false, None, true).skipped_files,
+            clean_target_path(&root.join("changed.tmp"), false, None, TargetRule::OldTemp)
+                .skipped_files,
             1
         );
         assert_eq!(
-            clean_target_path(&root.join("old.TMP"), true, None, true).deleted_files,
+            clean_target_path(&root.join("old.TMP"), true, None, TargetRule::OldTemp).deleted_files,
             1
         );
         assert_eq!(
-            clean_target_path(&root.join("old.TMP"), false, None, true).deleted_files,
+            clean_target_path(&root.join("old.TMP"), false, None, TargetRule::OldTemp)
+                .deleted_files,
             1
         );
         assert!(replaced.join("keep").exists() && root.join("fresh.tmp").exists());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn scoop_cleanup_preserves_active_version_and_unrelated_data() {
+        let root = make_temp_dir("scoop-ai");
+        let app = root.join("cursor");
+        let old = app.join("1.2.3");
+        let active = app.join("1.2.4");
+        for (version, path) in [("1.2.3", &old), ("1.2.4", &active)] {
+            fs::create_dir_all(path).unwrap();
+            fs::write(
+                path.join("manifest.json"),
+                format!(r#"{{"version":"{version}"}}"#),
+            )
+            .unwrap();
+            fs::write(path.join("install.json"), b"{}").unwrap();
+            fs::write(path.join("app.txt"), b"package files").unwrap();
+        }
+        let current = app.join("current");
+        make_junction(&current, &active);
+        assert!(crate::cleaner::cache_catalog::is_old_scoop_ai_version(&old));
+        assert_eq!(
+            clean_target_path(&old, true, None, TargetRule::ScoopAiVersion).deleted_files,
+            3
+        );
+        assert!(old.join("app.txt").exists());
+        let protected = clean_target_path(&active, false, None, TargetRule::ScoopAiVersion);
+        assert_eq!(protected.skipped_files, 1);
+        let cleaned = clean_target_path(&old, false, None, TargetRule::ScoopAiVersion);
+        assert_eq!(cleaned.deleted_files, 3);
+        assert_eq!(cleaned.deleted_dirs, 1);
+        assert!(
+            !old.exists() && active.join("app.txt").exists() && current.join("app.txt").exists()
+        );
+        fs::remove_dir(&current).unwrap();
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(windows)]
@@ -1504,7 +1706,7 @@ mod tests {
             .open(&locked)
             .unwrap();
 
-        let preview = clean_target_path(&root, true, None, false);
+        let preview = clean_target_path(&root, true, None, TargetRule::Any);
         assert_eq!(
             (
                 preview.freed_bytes,
@@ -1515,7 +1717,7 @@ mod tests {
         );
         assert!(free.exists());
 
-        let result = clean_target_path(&root, false, None, false);
+        let result = clean_target_path(&root, false, None, TargetRule::Any);
         assert_eq!(
             (
                 result.freed_bytes,
@@ -1545,7 +1747,7 @@ mod tests {
 
         let redirected_cache = junction.join("Cache");
         assert!(!is_plain_path(&redirected_cache));
-        let result = clean_target_path(&redirected_cache, false, None, false);
+        let result = clean_target_path(&redirected_cache, false, None, TargetRule::Any);
         assert_eq!((result.deleted_files, result.skipped_files), (0, 1));
         assert!(important.exists());
 
@@ -1583,8 +1785,25 @@ mod tests {
         assert_eq!(browser.review, vec![offline_browser]);
 
         let desktop = desktop_paths(Some(&local), Some(&roaming));
-        assert_eq!(desktop.rebuildable, vec![editor_cache]);
-        assert_eq!(desktop.review, vec![editor_extensions, spotify_media]);
+        assert!(desktop.rebuildable.is_empty());
+        assert_eq!(desktop.review, vec![spotify_media]);
+        let developer = super::super::developer::discover(Some(&local), Some(&roaming), None);
+        assert_eq!(
+            developer
+                .iter()
+                .find(|category| category.id == "dev-vscode")
+                .unwrap()
+                .paths,
+            vec![editor_cache]
+        );
+        assert_eq!(
+            developer
+                .iter()
+                .find(|category| category.id == "dev-plugins")
+                .unwrap()
+                .paths,
+            vec![editor_extensions]
+        );
         assert!(supported_cache_locations() > 200);
 
         fs::remove_dir_all(&root).unwrap();

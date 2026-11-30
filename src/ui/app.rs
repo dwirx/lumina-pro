@@ -30,16 +30,18 @@ enum ActiveTab {
     Optimize,
     Analyze,
     Status,
+    Network,
 }
 
 impl ActiveTab {
-    const NAVIGATION: [(Self, &str, f32); 6] = [
+    const NAVIGATION: [(Self, &str, f32); 7] = [
         (Self::Controls, "Controls", 85.0),
         (Self::DiskCleaner, "Clean", 67.0),
         (Self::Apps, "Apps", 63.0),
         (Self::Optimize, "Optimize", 88.0),
         (Self::Analyze, "Analyze", 79.0),
         (Self::Status, "Status", 71.0),
+        (Self::Network, "Network", 85.0),
     ];
 
     fn palette(self) -> (Color32, Color32, Color32) {
@@ -54,7 +56,7 @@ impl ActiveTab {
                 theme::CLEANER_BORDER,
                 theme::CLEANER_ACCENT_LIGHT,
             ),
-            Self::Apps | Self::Status => (
+            Self::Apps | Self::Status | Self::Network => (
                 theme::AUDIO_SOFT_BG,
                 theme::AUDIO_BORDER,
                 theme::AUDIO_ACCENT_LIGHT,
@@ -70,6 +72,7 @@ impl ActiveTab {
             Self::Optimize => theme::draw_refresh_icon(painter, center, 5.5, color, 0.0),
             Self::Analyze => theme::draw_file_icon(painter, center, 13.0, color),
             Self::Status => draw_status_icon(painter, center, color),
+            Self::Network => super::network_tab::draw_network_icon(painter, center, color),
         }
     }
 }
@@ -440,6 +443,7 @@ pub struct BrightnessApp {
     apps_tab: AppsTab,
     optimize_tab: OptimizeTab,
     status_tab: StatusTab,
+    network_tab: super::network_tab::NetworkTab,
     monitors: Vec<MonitorInfo>,
     audio: Option<AudioInfo>,
     monitor_revisions: HashMap<String, u64>,
@@ -487,6 +491,11 @@ impl BrightnessApp {
         }
         let mut cleaner_tab = CleanerTab::new();
         cleaner_tab.set_initial_view(initial_sub_view, initial_scan_path);
+        let network_applications = chosen_tab.is_some_and(|value| {
+            value
+                .trim()
+                .eq_ignore_ascii_case(super::network_tab::APPLICATIONS_TAB_ARG)
+        });
 
         Self {
             active_tab,
@@ -494,6 +503,7 @@ impl BrightnessApp {
             cleaner_tab,
             apps_tab,
             optimize_tab: OptimizeTab::default(),
+            network_tab: super::network_tab::NetworkTab::new(ctx.clone(), network_applications),
             status_tab: StatusTab::new(ctx),
             monitors,
             audio,
@@ -533,11 +543,15 @@ impl BrightnessApp {
         });
     }
 
-    fn apply_cleaner_feedback(&mut self, feedback: CleanerFeedback) {
+    fn apply_cleaner_feedback(&mut self, ctx: &egui::Context, feedback: CleanerFeedback) {
         match feedback {
             CleanerFeedback::Info(msg) => self.show_toast(msg, ToastKind::Info),
             CleanerFeedback::Success(msg) => self.show_toast(msg, ToastKind::Success),
             CleanerFeedback::Error(msg) => self.show_toast(msg, ToastKind::Error),
+            CleanerFeedback::OpenLeftovers => {
+                self.apps_tab.open_leftovers(ctx);
+                self.activate_tab(ActiveTab::Apps);
+            }
         }
     }
 
@@ -862,6 +876,7 @@ impl BrightnessApp {
             ActiveTab::Apps => self.apps_tab.refresh(ctx),
             ActiveTab::Optimize => self.optimize_tab.refresh(ctx),
             ActiveTab::Status => {}
+            ActiveTab::Network => self.network_tab.refresh(ctx),
         }
     }
 
@@ -901,6 +916,8 @@ impl BrightnessApp {
                     switch_tab = Some(ActiveTab::Optimize);
                 } else if i.key_pressed(Key::Num6) {
                     switch_tab = Some(ActiveTab::Analyze);
+                } else if i.key_pressed(Key::Num7) {
+                    switch_tab = Some(ActiveTab::Network);
                 }
                 return;
             }
@@ -956,7 +973,7 @@ impl BrightnessApp {
                         do_up_folder = true;
                     }
                 }
-                ActiveTab::Apps | ActiveTab::Optimize | ActiveTab::Status => {}
+                ActiveTab::Apps | ActiveTab::Optimize | ActiveTab::Status | ActiveTab::Network => {}
             }
         });
 
@@ -991,7 +1008,7 @@ impl BrightnessApp {
         let refresh_busy = match self.active_tab {
             ActiveTab::Controls => Some(self.is_refreshing),
             ActiveTab::DiskCleaner | ActiveTab::Analyze => Some(self.cleaner_tab.is_busy()),
-            ActiveTab::Apps | ActiveTab::Optimize | ActiveTab::Status => None,
+            ActiveTab::Apps | ActiveTab::Optimize | ActiveTab::Status | ActiveTab::Network => None,
         };
         TopBottomPanel::top("header_panel")
             .frame(
@@ -1033,12 +1050,14 @@ impl BrightnessApp {
                     if brand_resp.clicked() {
                         self.brand_menu.toggle_menu();
                     }
-                    ui.label(
-                        RichText::new("Lumina Pro")
-                            .size(15.0)
-                            .strong()
-                            .color(theme::TEXT_PRIMARY),
-                    );
+                    if ui.available_width() >= 715.0 {
+                        ui.label(
+                            RichText::new("Lumina Pro")
+                                .size(15.0)
+                                .strong()
+                                .color(theme::TEXT_PRIMARY),
+                        );
+                    }
                     ui.add_space(4.0);
                     Frame::none()
                         .fill(theme::SURFACE_ALT)
@@ -1776,6 +1795,10 @@ impl BrightnessApp {
                                         "Live sampling every second · Select a process for details",
                                         "Click a column to sort. Use Ctrl+1, Ctrl+2 or Ctrl+3 to switch tabs.",
                                     ),
+                                    ActiveTab::Network => (
+                                        "Traffic history is recorded while Lumina is running",
+                                        "Ctrl+7 opens Network. R refreshes local connection details.",
+                                    ),
                                 };
                                 ui.add(
                                     egui::Label::new(
@@ -1841,7 +1864,7 @@ impl eframe::App for BrightnessApp {
         self.poll_worker_events();
         self.handle_shortcuts(ctx);
         if let Some(feedback) = self.cleaner_tab.poll_jobs(ctx) {
-            self.apply_cleaner_feedback(feedback);
+            self.apply_cleaner_feedback(ctx, feedback);
         }
         if self.status_tab.poll_tray(ctx) {
             self.active_tab = ActiveTab::Status;
@@ -1849,6 +1872,10 @@ impl eframe::App for BrightnessApp {
         let status_visible = self.active_tab == ActiveTab::Status
             && ctx.input(|input| input.viewport().minimized != Some(true));
         self.status_tab.update(status_visible);
+        self.network_tab.set_visible(
+            self.active_tab == ActiveTab::Network
+                && ctx.input(|input| input.viewport().minimized != Some(true)),
+        );
         self.any_slider_dragging = false;
 
         self.render_header(ctx);
@@ -1967,16 +1994,19 @@ impl eframe::App for BrightnessApp {
                 }
                 ActiveTab::DiskCleaner | ActiveTab::Analyze => {
                     if let Some(feedback) = self.cleaner_tab.ui(ui, ctx) {
-                        self.apply_cleaner_feedback(feedback);
+                        self.apply_cleaner_feedback(ui.ctx(), feedback);
                     }
-                    self.active_tab = match self.cleaner_tab.view() {
-                        CleanerSubView::JunkCleaner => ActiveTab::DiskCleaner,
-                        CleanerSubView::DiskExplorer => ActiveTab::Analyze,
-                    };
+                    if matches!(self.active_tab, ActiveTab::DiskCleaner | ActiveTab::Analyze) {
+                        self.active_tab = match self.cleaner_tab.view() {
+                            CleanerSubView::JunkCleaner => ActiveTab::DiskCleaner,
+                            CleanerSubView::DiskExplorer => ActiveTab::Analyze,
+                        };
+                    }
                 }
                 ActiveTab::Apps => self.apps_tab.show(ui),
                 ActiveTab::Optimize => self.optimize_tab.show(ui),
                 ActiveTab::Status => self.status_tab.show(ui),
+                ActiveTab::Network => self.network_tab.show(ui),
             });
 
         if self.status_tab.render_auxiliary(ctx) {
@@ -2012,6 +2042,10 @@ impl eframe::App for BrightnessApp {
                 BrandMenuEvent::ToggleFloatingBar => {
                     self.status_tab.toggle_floating_bar(ctx);
                 }
+                BrandMenuEvent::OpenNetwork => {
+                    self.network_tab.open_overview();
+                    self.activate_tab(ActiveTab::Network);
+                }
                 BrandMenuEvent::DoctorAction(action) => match action {
                     DoctorAction::OpenClean => self.activate_tab(ActiveTab::DiskCleaner),
                     DoctorAction::OpenOptimize => self.activate_tab(ActiveTab::Optimize),
@@ -2028,6 +2062,7 @@ impl eframe::App for BrightnessApp {
                             ActiveTab::Optimize => "optimize",
                             ActiveTab::Analyze => "analyze",
                             ActiveTab::Status => "status",
+                            ActiveTab::Network => "network",
                         };
                         match crate::cleaner::relaunch_as_admin_for_tab(Some(tab_arg)) {
                             Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
@@ -2082,6 +2117,10 @@ fn parse_initial_tab(raw: Option<&str>) -> (ActiveTab, CleanerSubView, Option<Pa
 
     if val.eq_ignore_ascii_case("status") {
         (ActiveTab::Status, CleanerSubView::JunkCleaner, None)
+    } else if val.eq_ignore_ascii_case("network")
+        || val.eq_ignore_ascii_case(super::network_tab::APPLICATIONS_TAB_ARG)
+    {
+        (ActiveTab::Network, CleanerSubView::JunkCleaner, None)
     } else if val.eq_ignore_ascii_case("apps") || val.eq_ignore_ascii_case("startup") {
         (ActiveTab::Apps, CleanerSubView::JunkCleaner, None)
     } else if val.eq_ignore_ascii_case("optimize") {
@@ -2291,6 +2330,8 @@ mod tests {
             ("Apps", ActiveTab::Apps),
             ("Optimize", ActiveTab::Optimize),
             ("Analyze", ActiveTab::Analyze),
+            ("Network", ActiveTab::Network),
+            ("Network:Applications", ActiveTab::Network),
         ] {
             assert_eq!(parse_initial_tab(Some(name)).0, tab);
         }

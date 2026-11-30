@@ -13,9 +13,13 @@ pub mod apps;
 pub mod audio;
 pub mod ddcci;
 pub mod gamma;
+pub mod network;
 pub mod optimize;
+pub mod process_inspection;
+pub mod speed_test;
 pub mod status;
 pub mod tools;
+mod windows_http;
 pub mod wmi;
 
 pub use audio::AudioManager;

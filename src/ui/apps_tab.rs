@@ -31,7 +31,7 @@ enum Completed {
         AppIdentity,
         Result<(AppInventory, UninstallOutcome), String>,
     ),
-    Cleanup(Result<(AppInventory, CleanupReport), String>),
+    Cleanup(AppInventory, Result<CleanupReport, String>),
 }
 
 struct SizeWorker {
@@ -55,6 +55,7 @@ pub struct AppsTab {
     largest_first: bool,
     sizes: Option<SizeWorker>,
     search: String,
+    leftovers_search: String,
     startup_search: String,
     current: Option<AppIdentity>,
     selected: HashSet<LeftoverTarget>,
@@ -69,6 +70,16 @@ pub struct AppsTab {
 impl AppsTab {
     pub fn open_startup(&mut self) {
         self.startup_open = true;
+    }
+
+    pub fn open_leftovers(&mut self, ctx: &Context) {
+        self.startup_open = false;
+        if self.view != View::Leftovers {
+            self.view = View::Leftovers;
+            self.current = None;
+            self.selected.clear();
+        }
+        self.refresh(ctx);
     }
     fn set_inventory(&mut self, inventory: AppInventory, ctx: &Context) {
         self.sizes = None;
@@ -215,10 +226,14 @@ impl AppsTab {
                     .clicked()
                     && (self.view != view || self.startup_open)
                 {
-                    self.startup_open = false;
-                    self.view = view;
-                    self.current = None;
-                    self.selected.clear();
+                    if view == View::Leftovers {
+                        self.open_leftovers(ui.ctx());
+                    } else {
+                        self.startup_open = false;
+                        self.view = view;
+                        self.current = None;
+                        self.selected.clear();
+                    }
                 }
             }
             if ui.selectable_label(self.startup_open, "Startup").clicked() {
@@ -234,12 +249,16 @@ impl AppsTab {
                 ui.add(
                     egui::TextEdit::singleline(if self.startup_open {
                         &mut self.startup_search
+                    } else if self.view == View::Leftovers {
+                        &mut self.leftovers_search
                     } else {
                         &mut self.search
                     })
                     .desired_width(ui.available_width().clamp(60.0, 170.0))
                     .hint_text(if self.startup_open {
                         "Find a startup entry"
+                    } else if self.view == View::Leftovers {
+                        "Find an app or path"
                     } else {
                         "Find an app"
                     }),
@@ -249,7 +268,8 @@ impl AppsTab {
         ui.add_space(8.0);
     }
 
-    fn feedback(&self, ui: &mut Ui) {
+    fn feedback(&mut self, ui: &mut Ui) {
+        let mut open_backup = None;
         if self.worker.is_some() {
             ui.horizontal(|ui| {
                 ui.spinner();
@@ -268,11 +288,13 @@ impl AppsTab {
         }
         if let Some(report) = &self.cleanup_report {
             if let Some(folder) = &report.backup_folder {
-                ui.add(
-                    egui::Label::new(format!("Registry backups · {}", folder.display()))
-                        .wrap()
-                        .selectable(true),
-                );
+                if ui
+                    .button("Open registry backups")
+                    .on_hover_text(folder.display().to_string())
+                    .clicked()
+                {
+                    open_backup = Some(folder.clone());
+                }
             }
             if !report.skipped.is_empty() {
                 ui.collapsing(format!("Skipped ({})", report.skipped.len()), |ui| {
@@ -284,51 +306,72 @@ impl AppsTab {
                 });
             }
         }
+        if let Some(folder) = open_backup {
+            self.open_location(&folder);
+        }
+    }
+
+    fn open_location(&mut self, path: &std::path::Path) {
+        if let Err(error) = crate::cleaner::open_in_explorer(path) {
+            self.message = Some((error.to_string(), theme::STATUS_ERR));
+        }
     }
 
     fn app_list(&mut self, ui: &mut Ui) {
         if self.view == View::Installed {
             ui.checkbox(&mut self.largest_first, "Largest first");
         }
-        let query = self.search.trim().to_lowercase();
-        let matches = |(app, entry): &(&AppIdentity, Option<&InstalledApp>)| {
+        let query = match self.view {
+            View::Installed => &self.search,
+            View::Leftovers => &self.leftovers_search,
+        }
+        .trim()
+        .to_lowercase();
+        let matches = |app: &AppIdentity| {
             query.is_empty()
                 || app.name.to_lowercase().contains(&query)
                 || app.publisher.to_lowercase().contains(&query)
                 || app.source.label().to_lowercase().contains(&query)
-                || entry.is_some_and(|entry| entry.version.to_lowercase().contains(&query))
         };
         let mut apps: Vec<_> = match self.view {
             View::Installed => self
                 .inventory
                 .installed
                 .iter()
-                .map(|app| (&app.identity, Some(app)))
-                .filter(matches)
+                .filter(|app| matches(&app.identity) || app.version.to_lowercase().contains(&query))
+                .map(|app| (&app.identity, Some(app), None))
                 .collect(),
             View::Leftovers => self
                 .inventory
                 .removed
                 .iter()
-                .map(|app| (&app.identity, None))
-                .filter(matches)
+                .filter(|app| {
+                    matches(&app.identity)
+                        || app
+                            .leftovers
+                            .iter()
+                            .any(|item| item.location().to_lowercase().contains(&query))
+                })
+                .map(|app| (&app.identity, None, Some(app.leftovers.len())))
                 .collect(),
         };
         if self.view == View::Installed && self.largest_first {
-            apps.sort_by_cached_key(|(_, entry)| {
+            apps.sort_by_cached_key(|(_, entry, _)| {
                 std::cmp::Reverse(entry.and_then(|app| match app.size {
                     AppSize::Reported(bytes) | AppSize::Folder(bytes) => Some(bytes),
                     _ => None,
                 }))
             });
         }
-        if apps.is_empty() && self.worker.is_none() {
-            ui.label(if !query.is_empty() {
+        if apps.is_empty() {
+            ui.label(if self.worker.is_some() {
+                "Scanning…"
+            } else if !query.is_empty() {
                 "No matching apps."
             } else if self.view == View::Installed {
                 "No installed apps were found."
             } else {
-                "No leftovers found. Refresh after removing an app to check again."
+                "No leftovers found for tracked apps. Refresh Apps after uninstalling a program."
             });
             return;
         }
@@ -336,9 +379,15 @@ impl AppsTab {
             .id_salt(("apps_list", self.view == View::Leftovers))
             .auto_shrink([false, false])
             .show_rows(ui, 44.0, apps.len(), |ui, range| {
-                for &(app, entry) in &apps[range] {
+                for &(app, entry, leftover_count) in &apps[range] {
                     let selected = self.current.as_ref() == Some(app);
-                    if app_row(ui, app, entry, selected) {
+                    if ui
+                        .push_id((app.source, &app.key), |ui| {
+                            app_row(ui, app, entry, leftover_count, selected)
+                        })
+                        .inner
+                        && !selected
+                    {
                         self.current = Some(app.clone());
                         self.selected.clear();
                     }
@@ -396,15 +445,18 @@ impl AppsTab {
                 else {
                     return;
                 };
-                let result = leftover_details(ui, entry, &mut self.selected, self.worker.is_none());
-                if result {
-                    let targets = entry
-                        .leftovers
-                        .iter()
-                        .filter(|item| self.selected.contains(&item.target))
-                        .map(|item| item.target.clone())
-                        .collect();
-                    self.confirmation = Some(Action::Cleanup(app.clone(), targets));
+                match leftover_details(ui, entry, &mut self.selected, self.worker.is_none()) {
+                    Some(LeftoverAction::Review) => {
+                        let targets = entry
+                            .leftovers
+                            .iter()
+                            .filter(|item| self.selected.contains(&item.target))
+                            .map(|item| item.target.clone())
+                            .collect();
+                        self.confirmation = Some(Action::Cleanup(app.clone(), targets));
+                    }
+                    Some(LeftoverAction::Open(path)) => self.open_location(&path),
+                    None => {}
                 }
             }
         }
@@ -452,9 +504,14 @@ impl AppsTab {
                         }
                         Action::Cleanup(_, selected) => {
                             ui.label(format!(
-                                "{} selected items. Folders go to the Recycle Bin. Selected registry keys are backed up before removal.",
+                                "{} selected items. Folders and their contents go to the Recycle Bin. Registry keys are backed up before removal.",
                                 selected.len()
                             ));
+                            ScrollArea::vertical().max_height(145.0).show(ui, |ui| {
+                                for target in selected {
+                                    ui.add(egui::Label::new(RichText::new(target.location()).small()).wrap());
+                                }
+                            });
                         }
                     }
                     ui.add_space(8.0);
@@ -479,9 +536,8 @@ impl AppsTab {
                 }
                 Action::Cleanup(app, targets) => {
                     self.run(ctx, "Cleaning selected leftovers", move || {
-                        Completed::Cleanup(
-                            apps::cleanup(&app, &targets).map(|report| (apps::refresh(), report)),
-                        )
+                        let result = apps::cleanup(&app, &targets);
+                        Completed::Cleanup(apps::refresh(), result)
                     })
                 }
             }
@@ -535,10 +591,12 @@ impl AppsTab {
             Completed::Uninstall(app, Ok((inventory, outcome))) => {
                 let has_leftovers = inventory.removed.iter().any(|group| group.identity == app);
                 if has_leftovers
+                    && outcome == UninstallOutcome::Removed
                     && self.view == View::Installed
                     && self.current.as_ref() == Some(&app)
                 {
                     self.view = View::Leftovers;
+                    self.leftovers_search.clear();
                 }
                 let (detail, color) = match outcome {
                     UninstallOutcome::Removed if has_leftovers => ("Removed. Leftovers are available for review.", theme::STATUS_OK),
@@ -550,23 +608,19 @@ impl AppsTab {
                 self.set_inventory(inventory, ctx);
                 self.message = Some((format!("{} · {detail}", app.name), color));
             }
-            Completed::Cleanup(Ok((inventory, report))) => {
+            Completed::Cleanup(inventory, result) => {
                 self.selected.clear();
-                self.message = Some((
-                    format!(
-                        "{} folders recycled · {} registry keys removed",
-                        report.recycled, report.registry_removed
-                    ),
-                    theme::STATUS_OK,
-                ));
                 self.set_inventory(inventory, ctx);
-                self.cleanup_report = Some(report);
+                match result {
+                    Ok(report) => {
+                        self.message = Some(cleanup_feedback(&report));
+                        self.cleanup_report = Some(report);
+                    }
+                    Err(error) => self.message = Some((error, theme::STATUS_ERR)),
+                }
             }
             Completed::Uninstall(app, Err(error)) => {
                 self.message = Some((format!("{} · {error}", app.name), theme::STATUS_ERR));
-            }
-            Completed::Cleanup(Err(error)) => {
-                self.message = Some((error, theme::STATUS_ERR));
             }
         }
         if let Some(current) = &self.current {
@@ -599,6 +653,31 @@ impl AppsTab {
     }
 }
 
+fn cleanup_feedback(report: &CleanupReport) -> (String, egui::Color32) {
+    let processed = report.recycled + report.registry_removed;
+    let skipped = report.skipped.len();
+    if processed == 0 {
+        let message = if skipped == 0 {
+            "No items were removed.".into()
+        } else {
+            format!("No items were removed · {skipped} skipped")
+        };
+        return (message, theme::STATUS_ERR);
+    }
+    let summary = format!(
+        "{} folders recycled · {} registry keys removed",
+        report.recycled, report.registry_removed
+    );
+    if skipped == 0 {
+        (summary, theme::STATUS_OK)
+    } else {
+        (
+            format!("{summary} · {skipped} skipped"),
+            theme::ACCENT_LIGHT,
+        )
+    }
+}
+
 fn size_label(size: AppSize) -> String {
     match size {
         AppSize::Reported(bytes) | AppSize::Folder(bytes) => crate::types::format_bytes(bytes),
@@ -615,11 +694,24 @@ fn version_label(entry: &InstalledApp) -> &str {
     }
 }
 
-fn app_row(ui: &mut Ui, app: &AppIdentity, entry: Option<&InstalledApp>, selected: bool) -> bool {
-    let subtitle = entry.map_or_else(
-        || app.source.label().to_owned(),
-        |e| format!("{} · Version {}", app.source.label(), version_label(e)),
-    );
+fn app_row(
+    ui: &mut Ui,
+    app: &AppIdentity,
+    entry: Option<&InstalledApp>,
+    leftover_count: Option<usize>,
+    selected: bool,
+) -> bool {
+    let source = app.source.label();
+    let subtitle = if let Some(entry) = entry {
+        format!("{source} · Version {}", version_label(entry))
+    } else if let Some(count) = leftover_count {
+        format!(
+            "{source} · {count} {}",
+            if count == 1 { "item" } else { "items" }
+        )
+    } else {
+        source.to_owned()
+    };
     let size = entry.map(|e| size_label(e.size));
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 44.0), egui::Sense::click());
@@ -688,7 +780,7 @@ fn info_card(ui: &mut Ui, app: &AppIdentity, entry: Option<&InstalledApp>) {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 super::app_icons::show(ui, 34.0, &app.name, entry.and_then(|e| e.icon.as_ref()));
-                ui.heading(&app.name);
+                ui.add(egui::Label::new(RichText::new(&app.name).heading()).wrap());
             });
             let mut details = app.source.label().to_owned();
             if !app.publisher.is_empty() {details.push_str(" · ");details.push_str(&app.publisher);}
@@ -720,45 +812,122 @@ fn info_card(ui: &mut Ui, app: &AppIdentity, entry: Option<&InstalledApp>) {
     ui.add_space(8.0);
 }
 
+enum LeftoverAction {
+    Review,
+    Open(std::path::PathBuf),
+}
+
+fn update_leftover_selection(
+    selected: &mut HashSet<LeftoverTarget>,
+    app: &RemovedApp,
+    target: &LeftoverTarget,
+    checked: bool,
+) {
+    if checked {
+        selected.extend(
+            app.leftovers
+                .iter()
+                .map(|item| &item.target)
+                .filter(|other| *other == target || target.contains(other))
+                .cloned(),
+        );
+    } else {
+        selected
+            .retain(|other| other != target && !other.contains(target) && !target.contains(other));
+    }
+}
+
 fn leftover_details(
     ui: &mut Ui,
     app: &RemovedApp,
     selected: &mut HashSet<LeftoverTarget>,
     ready: bool,
-) -> bool {
+) -> Option<LeftoverAction> {
     info_card(ui, &app.identity, None);
-    ui.label("Select items to remove. Review folders for settings, downloads, and AI models you want to keep.");
+    ui.label(RichText::new(format!("Leftover items ({})", app.leftovers.len())).strong());
+    ui.label(
+        RichText::new("Selecting a folder includes its contents.").color(theme::TEXT_SECONDARY),
+    );
     ui.add_space(4.0);
-    let height = (ui.available_height() - 38.0).max(66.0);
+    let height = (ui.available_height() - 54.0).max(0.0);
+    let mut action = None;
     ScrollArea::vertical()
-        .id_salt("app_leftovers")
+        .id_salt(("app_leftovers", app.identity.source, &app.identity.key))
+        .auto_shrink([false, true])
         .max_height(height)
         .show(ui, |ui| {
             for item in &app.leftovers {
-                let mut checked = selected.contains(&item.target);
-                if ui
-                    .add_enabled(ready, egui::Checkbox::new(&mut checked, item.label))
-                    .changed()
-                {
-                    if checked {
-                        selected.insert(item.target.clone());
-                    } else {
-                        selected.remove(&item.target);
-                    }
-                }
-                ui.add(
-                    egui::Label::new(RichText::new(item.location()).color(theme::TEXT_SECONDARY))
-                        .wrap()
-                        .selectable(true),
-                );
-                ui.add_space(4.0);
+                ui.push_id(&item.target, |ui| {
+                    let mut checked = selected.contains(&item.target);
+                    let location = item.location();
+                    Frame::none()
+                        .fill(if checked {
+                            theme::CLEANER_SOFT_BG
+                        } else {
+                            theme::CARD_BG
+                        })
+                        .stroke(egui::Stroke::new(
+                            1.0,
+                            if checked {
+                                theme::CLEANER_BORDER
+                            } else {
+                                theme::BORDER
+                            },
+                        ))
+                        .rounding(6.0)
+                        .inner_margin(Margin::same(8.0))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal_wrapped(|ui| {
+                                if ui
+                                    .add_enabled(
+                                        ready,
+                                        egui::Checkbox::new(&mut checked, item.label),
+                                    )
+                                    .changed()
+                                {
+                                    update_leftover_selection(selected, app, &item.target, checked);
+                                }
+                                if let LeftoverTarget::Folder(path) = &item.target {
+                                    if ui.small_button("Open folder").clicked() {
+                                        action = Some(LeftoverAction::Open(path.clone()));
+                                    }
+                                }
+                                if ui.small_button("Copy path").clicked() {
+                                    ui.ctx().copy_text(location.clone());
+                                }
+                            });
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(location).small().color(theme::TEXT_SECONDARY),
+                                )
+                                .wrap()
+                                .selectable(true),
+                            );
+                        });
+                });
             }
         });
-    ui.add_enabled(
-        ready && !selected.is_empty(),
-        Button::new("Clean selected…"),
-    )
-    .clicked()
+    ui.separator();
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new(format!("{} selected", selected.len())).strong());
+        if ui
+            .add_enabled(ready && !selected.is_empty(), Button::new("Clear"))
+            .clicked()
+        {
+            selected.clear();
+        }
+        if ui
+            .add_enabled(
+                ready && !selected.is_empty(),
+                Button::new("Review cleanup…"),
+            )
+            .clicked()
+        {
+            action = Some(LeftoverAction::Review);
+        }
+    });
+    action
 }
 
 #[cfg(test)]
@@ -821,6 +990,86 @@ mod uninstall_tests {
             assert_eq!(tab.view == View::Leftovers, selected == target);
             assert_eq!(tab.current, Some(selected));
             assert!(tab.message.unwrap().0.starts_with(&target.name));
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn leftover_selection_tracks_nested_items_and_feedback_reports_partial_cleanup() {
+        let parent = LeftoverTarget::Folder(r"C:\Data\Example Editor".into());
+        let models = LeftoverTarget::Folder(r"C:\Data\Example Editor\Models".into());
+        let profiles = LeftoverTarget::Folder(r"C:\Data\Example Editor\Profiles".into());
+        let app = RemovedApp {
+            identity: identity("Example Editor"),
+            leftovers: [&parent, &models, &profiles]
+                .into_iter()
+                .map(|target| apps::Leftover {
+                    target: target.clone(),
+                    label: "App data",
+                })
+                .collect(),
+        };
+        let mut selection = HashSet::new();
+        update_leftover_selection(&mut selection, &app, &parent, true);
+        assert_eq!(selection.len(), 3);
+        update_leftover_selection(&mut selection, &app, &models, false);
+        assert_eq!(selection, HashSet::from([profiles]));
+
+        let mut report = CleanupReport {
+            skipped: vec!["Folder changed".into()],
+            ..Default::default()
+        };
+        assert_eq!(cleanup_feedback(&report).1, theme::STATUS_ERR);
+        report.recycled = 1;
+        let (message, color) = cleanup_feedback(&report);
+        assert_eq!(color, theme::ACCENT_LIGHT);
+        assert!(message.contains("1 skipped"));
+    }
+
+    #[test]
+    fn leftover_paths_and_review_fit_the_details_pane() {
+        let context = Context::default();
+        theme::apply_theme(&context);
+        let app = RemovedApp {
+            identity: identity("Example editor with a long display name"),
+            leftovers: (0..12)
+                .map(|index| apps::Leftover {
+                    target: LeftoverTarget::Folder(std::path::PathBuf::from(format!(
+                        r"C:\Users\Example\AppData\Roaming\ExampleEditor\VeryLongCacheDirectoryNameThatShouldWrapInsteadOfOverflowing\Entry{index}"
+                    ))),
+                    label: "Former installation folder",
+                })
+                .collect(),
+        };
+        for width in [320.0, 430.0, 600.0] {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 380.0));
+            let output = context.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let max = ui.max_rect();
+                        let mut selection = HashSet::from([app.leftovers[0].target.clone()]);
+                        leftover_details(ui, &app, &mut selection, true);
+                        assert!(
+                            ui.min_rect().right() <= max.right() + 1.0,
+                            "{:?}",
+                            ui.min_rect()
+                        );
+                        assert!(
+                            ui.min_rect().bottom() <= max.bottom() + 1.0,
+                            "{:?}",
+                            ui.min_rect()
+                        );
+                    });
+                },
+            );
+            assert!(output.shapes.iter().any(|shape| match &shape.shape {
+                egui::Shape::Text(text) => text.galley.text() == "Review cleanup…",
+                _ => false,
+            }));
         }
     }
 }

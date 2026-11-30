@@ -1,18 +1,16 @@
 //! System utility backends for the Lumina Pro brand menu:
 //! - Desktop Icons visibility query & instant toggle (`SHELLDLL_DefView`)
 //! - Launch at Windows Startup (`HKCU\...\Run`)
-//! - Network Adapter Info & Real Speed Test (Ping / Download / Upload)
+//! - Network adapter, proxy and public connection details
 //! - AI Tool Cleanup scanner & safe cache cleaner
 //! - System Doctor multi-point health diagnostics
 //! - GitHub Releases Update Checker & URL launcher
 
 use std::fs;
-use std::io::Write;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::Ordering;
-use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 use crate::types::{format_bytes, AudioInfo, ControlMethod, MonitorInfo};
@@ -216,49 +214,37 @@ pub fn open_url(_url: &str) -> Result<(), String> {
 pub struct NetworkInfo {
     pub adapter_name: String,
     pub ipv4: String,
+    pub ipv6: String,
     pub gateway: String,
     pub dns_servers: String,
     pub link_speed: String,
+    pub proxy: String,
 }
 
-#[derive(Debug, Clone)]
-pub enum SpeedTestPhase {
-    Idle,
-    Pinging,
-    TestingDownload,
-    TestingUpload,
-    Done,
-    Error(String),
+pub(crate) fn hidden_command(program: &str) -> Command {
+    hidden_program(Path::new(program))
 }
 
-#[derive(Debug, Clone)]
-pub struct SpeedTestProgress {
-    pub phase: SpeedTestPhase,
-    pub ping_ms: Option<f64>,
-    pub jitter_ms: Option<f64>,
-    pub download_mbps: Option<f64>,
-    pub upload_mbps: Option<f64>,
-    pub public_ip: Option<String>,
-    pub isp: Option<String>,
-    pub location: Option<String>,
-}
-
-impl Default for SpeedTestProgress {
-    fn default() -> Self {
-        Self {
-            phase: SpeedTestPhase::Idle,
-            ping_ms: None,
-            jitter_ms: None,
-            download_mbps: None,
-            upload_mbps: None,
-            public_ip: None,
-            isp: None,
-            location: None,
-        }
-    }
-}
-
-fn hidden_command(program: &str) -> Command {
+pub(crate) fn hidden_program(program: &Path) -> Command {
+    #[cfg(windows)]
+    let resolved = {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+        use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
+        let system_program = match program.to_str() {
+            Some("powershell" | "powershell.exe") => Some(r"WindowsPowerShell\v1.0\powershell.exe"),
+            Some("curl.exe") => Some("curl.exe"),
+            _ => None,
+        };
+        system_program.and_then(|relative| {
+            let mut buffer = [0u16; 1024];
+            let length = unsafe { GetSystemDirectoryW(Some(&mut buffer)) } as usize;
+            (length > 0 && length < buffer.len())
+                .then(|| PathBuf::from(OsString::from_wide(&buffer[..length])).join(relative))
+        })
+    };
+    #[cfg(windows)]
+    let program = resolved.as_deref().unwrap_or(program);
     let mut cmd = Command::new(program);
     #[cfg(windows)]
     {
@@ -267,58 +253,212 @@ fn hidden_command(program: &str) -> Command {
     cmd
 }
 
-/// Queries active Windows network adapter configuration (interface, IPv4, gateway, DNS, link speed).
+/// Queries the active adapter and configured Windows proxy without contacting a remote service.
 pub fn fetch_network_info() -> NetworkInfo {
     let script = r#"
-$cfg = Get-NetIPConfiguration | Where-Object { $_.IPv4DefaultGateway -ne $null -and $_.NetAdapter.Status -eq 'Up' } | Select-Object -First 1
-if (-not $cfg) { $cfg = Get-NetIPConfiguration | Select-Object -First 1 }
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+$active = @(Get-NetIPConfiguration | Where-Object { $_.NetAdapter.Status -eq 'Up' })
+$cfg = $active | Where-Object { $_.IPv4DefaultGateway -or $_.IPv6DefaultGateway } | Select-Object -First 1
+if (-not $cfg) { $cfg = $active | Select-Object -First 1 }
 if ($cfg) {
-  $obj = [PSCustomObject]@{
+  [PSCustomObject]@{
     adapter = $cfg.InterfaceAlias
-    ipv4 = ($cfg.IPv4Address | Select-Object -First 1 -ExpandProperty IPAddress)
-    gateway = ($cfg.IPv4DefaultGateway | Select-Object -First 1 -ExpandProperty NextHop)
-    dns = (($cfg.DNSServer | Where-Object { $_.AddressFamily -eq 2 } | Select-Object -ExpandProperty ServerAddresses) -join ', ')
+    ipv4 = ($cfg.IPv4Address.IPAddress -join ', ')
+    ipv6 = ($cfg.IPv6Address.IPAddress -join ', ')
+    gateway = ((@($cfg.IPv4DefaultGateway.NextHop) + @($cfg.IPv6DefaultGateway.NextHop)) | Where-Object { $_ }) -join ', '
+    dns = ($cfg.DNSServer.ServerAddresses -join ', ')
     speed = $cfg.NetAdapter.LinkSpeed
-  }
-  $obj | ConvertTo-Json -Compress
+  } | ConvertTo-Json -Compress
 }
 "#;
-
-    let mut info = NetworkInfo {
-        adapter_name: "Unknown".into(),
-        ipv4: "—".into(),
-        gateway: "—".into(),
-        dns_servers: "—".into(),
-        link_speed: "—".into(),
+    let read = hidden_command("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .output();
+    let values = read
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| serde_json::from_slice::<serde_json::Value>(&output.stdout).ok());
+    let field = |name| {
+        values
+            .as_ref()
+            .and_then(|values| values.get(name))
+            .and_then(|value| value.as_str())
+            .filter(|value| !value.is_empty())
+            .unwrap_or("—")
+            .to_string()
     };
+    NetworkInfo {
+        adapter_name: field("adapter"),
+        ipv4: field("ipv4"),
+        ipv6: field("ipv6"),
+        gateway: field("gateway"),
+        dns_servers: field("dns"),
+        link_speed: field("speed"),
+        proxy: proxy_summary(),
+    }
+}
 
-    if let Ok(output) = hidden_command("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script])
-        .output()
+fn proxy_summary() -> String {
+    let environment = [
+        "HTTPS_PROXY",
+        "HTTP_PROXY",
+        "ALL_PROXY",
+        "https_proxy",
+        "http_proxy",
+        "all_proxy",
+    ]
+    .iter()
+    .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()));
+    let mut details = Vec::new();
+    #[cfg(windows)]
     {
-        if output.status.success() {
-            let text = String::from_utf8_lossy(&output.stdout);
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(text.trim()) {
-                if let Some(s) = val.get("adapter").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-                    info.adapter_name = s.to_owned();
+        use windows::core::PWSTR;
+        use windows::Win32::Foundation::{GlobalFree, HGLOBAL};
+        use windows::Win32::Networking::WinHttp::{
+            WinHttpGetDefaultProxyConfiguration, WinHttpGetIEProxyConfigForCurrentUser,
+            WINHTTP_ACCESS_TYPE_NAMED_PROXY, WINHTTP_CURRENT_USER_IE_PROXY_CONFIG,
+            WINHTTP_PROXY_INFO,
+        };
+
+        fn configured_proxy(value: PWSTR) -> Option<String> {
+            if value.is_null() {
+                return None;
+            }
+            let value = unsafe { value.to_string() }.ok()?;
+            if value.trim().is_empty() {
+                return None;
+            }
+            Some(format!("Manual proxy{}", proxy_hosts(&value)))
+        }
+        unsafe {
+            let mut user = WINHTTP_CURRENT_USER_IE_PROXY_CONFIG::default();
+            if WinHttpGetIEProxyConfigForCurrentUser(&mut user).is_ok() {
+                let mut modes = Vec::new();
+                if let Some(manual) = configured_proxy(user.lpszProxy) {
+                    modes.push(manual);
                 }
-                if let Some(s) = val.get("ipv4").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-                    info.ipv4 = s.to_owned();
+                if !user.lpszAutoConfigUrl.is_null() {
+                    modes.push("Setup script (PAC)".into());
                 }
-                if let Some(s) = val.get("gateway").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-                    info.gateway = s.to_owned();
+                if user.fAutoDetect.as_bool() {
+                    modes.push("Automatic discovery".into());
                 }
-                if let Some(s) = val.get("dns").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-                    info.dns_servers = s.to_owned();
+                details.push(format!(
+                    "Windows user: {}",
+                    if modes.is_empty() {
+                        "Direct".into()
+                    } else {
+                        modes.join(", ")
+                    }
+                ));
+            } else {
+                details.push("Windows user: unavailable".into());
+            }
+            for value in [user.lpszProxy, user.lpszProxyBypass, user.lpszAutoConfigUrl] {
+                if !value.is_null() {
+                    let _ = GlobalFree(HGLOBAL(value.0.cast()));
                 }
-                if let Some(s) = val.get("speed").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-                    info.link_speed = s.to_owned();
+            }
+
+            let mut system = WINHTTP_PROXY_INFO::default();
+            if WinHttpGetDefaultProxyConfiguration(&mut system).is_ok() {
+                let mode = if system.dwAccessType == WINHTTP_ACCESS_TYPE_NAMED_PROXY {
+                    configured_proxy(system.lpszProxy).unwrap_or_else(|| "Manual proxy".into())
+                } else {
+                    "Direct".into()
+                };
+                details.push(format!("WinHTTP default: {mode}"));
+            } else {
+                details.push("WinHTTP default: unavailable".into());
+            }
+            for value in [system.lpszProxy, system.lpszProxyBypass] {
+                if !value.is_null() {
+                    let _ = GlobalFree(HGLOBAL(value.0.cast()));
                 }
             }
         }
     }
+    if environment {
+        details.push("HTTP proxy environment variables set".into());
+    }
+    details.join(" · ")
+}
 
-    info
+fn proxy_hosts(value: &str) -> String {
+    let hosts: Vec<_> = value
+        .split(|character: char| character == ';' || character.is_ascii_whitespace())
+        .filter_map(|entry| {
+            let server = entry.split_once('=').map_or(entry, |(_, server)| server);
+            let server = server
+                .split_once("://")
+                .map_or(server, |(_, server)| server);
+            let server = server.rsplit('@').next()?.split(['/', '?', '#']).next()?;
+            (!server.is_empty()
+                && server.len() <= 100
+                && server
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b".-_:[]".contains(&byte)))
+            .then_some(server)
+        })
+        .take(3)
+        .collect();
+    if hosts.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", hosts.join(", "))
+    }
+}
+
+pub struct PublicNetwork {
+    pub ip: String,
+    pub isp: Option<String>,
+    pub location: Option<String>,
+}
+
+pub fn lookup_public_network() -> Result<PublicNetwork, String> {
+    use super::windows_http::{Client, Request};
+    let client = Client::new().map_err(|error| format!("Public IP lookup: {error}"))?;
+    let output = client.request(
+        Request {
+            host: "ipwho.is",
+            path: "/?fields=success,ip,connection.isp,city,country",
+            upload: None,
+            limit: 16 * 1024,
+            collect: true,
+            timeout: Duration::from_secs(6),
+        },
+        &std::sync::atomic::AtomicBool::new(false),
+    ).map_err(|error| format!("Public IP lookup: {error}"))?;
+    let parse = || {
+        if output.timed_out {
+            return None;
+        }
+        let data: serde_json::Value = serde_json::from_slice(&output.body).ok()?;
+        if data["success"].as_bool() != Some(true) {
+            return None;
+        }
+        let ip = data["ip"]
+            .as_str()?
+            .parse::<std::net::IpAddr>()
+            .ok()?
+            .to_string();
+        let value = |field: &serde_json::Value| {
+            field
+                .as_str()
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+        };
+        let location: Vec<_> = [value(&data["city"]), value(&data["country"])]
+            .into_iter()
+            .flatten()
+            .collect();
+        Some(PublicNetwork {
+            ip,
+            isp: value(&data["connection"]["isp"]),
+            location: (!location.is_empty()).then(|| location.join(", ")),
+        })
+    };
+    parse().ok_or_else(|| "Public IP and ISP lookup is unavailable.".into())
 }
 
 fn measure_tcp_ping() -> Option<(f64, f64)> {
@@ -349,137 +489,6 @@ fn measure_tcp_ping() -> Option<(f64, f64)> {
         0.0
     };
     Some((avg, jitter))
-}
-
-/// Runs a multi-stage real internet speed test (Ping/Jitter, Public IP/ISP, Download Mbps, Upload Mbps).
-pub fn run_speed_test(tx: Sender<SpeedTestProgress>) {
-    let mut state = SpeedTestProgress {
-        phase: SpeedTestPhase::Pinging,
-        ..Default::default()
-    };
-    let _ = tx.send(state.clone());
-
-    // 1. Latency & jitter via TCP handshake
-    if let Some((ping, jitter)) = measure_tcp_ping() {
-        state.ping_ms = Some(ping);
-        state.jitter_ms = Some(jitter);
-    } else {
-        state.phase = SpeedTestPhase::Error("No internet connection detected (ping failed)".into());
-        let _ = tx.send(state);
-        return;
-    }
-
-    // Fetch public IP / ISP metadata from Cloudflare speed endpoint
-    if let Ok(out) = hidden_command("curl.exe")
-        .args(["-s", "--max-time", "5", "https://speed.cloudflare.com/meta"])
-        .output()
-    {
-        if out.status.success() {
-            if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
-                state.public_ip = json.get("clientIp").and_then(|v| v.as_str()).map(str::to_owned);
-                state.isp = json
-                    .get("asOrganization")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_owned);
-                let city = json.get("city").and_then(|v| v.as_str()).unwrap_or("");
-                let country = json.get("country").and_then(|v| v.as_str()).unwrap_or("");
-                if !city.is_empty() || !country.is_empty() {
-                    state.location = Some(if !city.is_empty() && !country.is_empty() {
-                        format!("{city}, {country}")
-                    } else {
-                        format!("{city}{country}")
-                    });
-                }
-            }
-        }
-    }
-
-    // 2. Download test (15 MB payload from Cloudflare speed CDN)
-    state.phase = SpeedTestPhase::TestingDownload;
-    let _ = tx.send(state.clone());
-
-    let dl_out = hidden_command("curl.exe")
-        .args([
-            "-s",
-            "-o",
-            "NUL",
-            "--max-time",
-            "12",
-            "-w",
-            "%{speed_download}",
-            "https://speed.cloudflare.com/__down?bytes=15000000",
-        ])
-        .output();
-
-    match dl_out {
-        Ok(out) if out.status.success() => {
-            let text = String::from_utf8_lossy(&out.stdout);
-            if let Ok(bytes_per_sec) = text.trim().parse::<f64>() {
-                if bytes_per_sec > 0.0 {
-                    state.download_mbps = Some((bytes_per_sec * 8.0) / 1_000_000.0);
-                }
-            }
-        }
-        Ok(out) => {
-            let err = String::from_utf8_lossy(&out.stderr);
-            state.phase = SpeedTestPhase::Error(format!("Download test failed: {}", err.trim()));
-            let _ = tx.send(state);
-            return;
-        }
-        Err(e) => {
-            state.phase = SpeedTestPhase::Error(format!("Could not run curl.exe: {e}"));
-            let _ = tx.send(state);
-            return;
-        }
-    }
-
-    // 3. Upload test (4 MB payload to Cloudflare speed CDN)
-    state.phase = SpeedTestPhase::TestingUpload;
-    let _ = tx.send(state.clone());
-
-    let upload_res = hidden_command("curl.exe")
-        .args([
-            "-s",
-            "-o",
-            "NUL",
-            "--max-time",
-            "12",
-            "-X",
-            "POST",
-            "--data-binary",
-            "@-",
-            "-w",
-            "%{speed_upload}",
-            "https://speed.cloudflare.com/__up",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn();
-
-    if let Ok(mut child) = upload_res {
-        if let Some(mut stdin) = child.stdin.take() {
-            let chunk = vec![0u8; 64 * 1024];
-            for _ in 0..64 {
-                if stdin.write_all(&chunk).is_err() {
-                    break;
-                }
-            }
-        }
-        if let Ok(out) = child.wait_with_output() {
-            if out.status.success() {
-                let text = String::from_utf8_lossy(&out.stdout);
-                if let Ok(bytes_per_sec) = text.trim().parse::<f64>() {
-                    if bytes_per_sec > 0.0 {
-                        state.upload_mbps = Some((bytes_per_sec * 8.0) / 1_000_000.0);
-                    }
-                }
-            }
-        }
-    }
-
-    state.phase = SpeedTestPhase::Done;
-    let _ = tx.send(state);
 }
 
 // ---------------------------------------------------------------------------
@@ -541,6 +550,9 @@ fn dir_stats(path: &Path) -> (u64, u64) {
 }
 
 fn dir_stats_with_samples(path: &Path, max_samples: usize) -> (u64, u64, Vec<AiFileSample>) {
+    if !crate::cleaner::is_plain_path(path) {
+        return (0, 0, Vec::new());
+    }
     let mut bytes = 0u64;
     let mut files = 0u64;
     let mut samples: Vec<AiFileSample> = Vec::new();
@@ -571,7 +583,7 @@ fn dir_stats_with_samples(path: &Path, max_samples: usize) -> (u64, u64, Vec<AiF
         let Ok(meta) = fs::symlink_metadata(&dir) else {
             continue;
         };
-        if meta.file_type().is_symlink() {
+        if crate::cleaner::is_reparse(&meta) {
             continue;
         }
         if meta.is_file() {
@@ -589,7 +601,7 @@ fn dir_stats_with_samples(path: &Path, max_samples: usize) -> (u64, u64, Vec<AiF
             let Ok(m) = fs::symlink_metadata(&p) else {
                 continue;
             };
-            if m.file_type().is_symlink() {
+            if crate::cleaner::is_reparse(&m) {
                 continue;
             }
             if m.is_dir() {
@@ -606,7 +618,10 @@ fn dir_stats_with_samples(path: &Path, max_samples: usize) -> (u64, u64, Vec<AiF
 }
 
 fn collect_existing(candidates: Vec<PathBuf>) -> Vec<PathBuf> {
-    candidates.into_iter().filter(|p| p.exists()).collect()
+    candidates
+        .into_iter()
+        .filter(|path| crate::cleaner::is_plain_path(path))
+        .collect()
 }
 
 fn electron_ai_caches(base: &Path, include_vsix: bool) -> Vec<PathBuf> {
@@ -907,77 +922,41 @@ pub fn scan_ai_tools() -> Vec<AiToolTarget> {
     targets
 }
 
-fn clean_path_contents(root: &Path, dry_run: bool, summary: &mut AiCleanSummary) {
-    let Ok(entries) = fs::read_dir(root) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let p = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&p) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() {
-            summary.skipped_items += 1;
-            continue;
-        }
-        if meta.is_dir() {
-            clean_path_contents(&p, dry_run, summary);
-            if !dry_run && fs::remove_dir(&p).is_err() {
-                summary.skipped_items += 1;
-            }
-        } else if meta.is_file() {
-            let len = meta.len();
-            if dry_run || fs::remove_file(&p).is_ok() {
-                summary.freed_bytes = summary.freed_bytes.saturating_add(len);
-                summary.removed_files = summary.removed_files.saturating_add(1);
-            } else {
-                summary.skipped_items += 1;
-            }
-        }
-    }
-}
-
-/// Safely cleans (or simulates via `dry_run`) the selected AI tool cache directories and partial files.
+/// Cleans selected AI targets through the same handle-based engine used by Clean.
 pub fn clean_ai_tools(
     targets: &[AiToolTarget],
     selected_ids: &[String],
     dry_run: bool,
 ) -> AiCleanSummary {
-    let start = Instant::now();
-    let mut summary = AiCleanSummary {
+    let categories: Vec<_> = targets
+        .iter()
+        .filter(|target| selected_ids.contains(&target.id))
+        .map(|target| crate::types::CleanCategory {
+            id: target.id.clone(),
+            name: target.name.clone(),
+            description: target.description.clone(),
+            group: crate::types::CleanGroup::BrowsersApps,
+            open_path: PathBuf::new(),
+            paths: target.paths.clone(),
+            size_bytes: target.bytes,
+            file_count: target.files,
+            top_items: Vec::new(),
+            is_advanced: !target.default_selected,
+            is_recycle_bin: false,
+            requires_admin_hint: false,
+        })
+        .collect();
+    let result = crate::cleaner::clean_categories(&categories, selected_ids, dry_run, None);
+    if !dry_run && result.freed_bytes > 0 {
+        crate::backend::activity::CLEANED_BYTES.fetch_add(result.freed_bytes, Ordering::Relaxed);
+    }
+    AiCleanSummary {
+        freed_bytes: result.freed_bytes,
+        removed_files: result.deleted_files,
+        skipped_items: result.skipped_files,
+        duration_ms: result.duration_ms,
         dry_run,
-        ..Default::default()
-    };
-    for target in targets {
-        if !selected_ids.iter().any(|id| id == &target.id) {
-            continue;
-        }
-        for path in &target.paths {
-            let Ok(meta) = fs::symlink_metadata(path) else {
-                continue;
-            };
-            if meta.file_type().is_symlink() {
-                summary.skipped_items += 1;
-                continue;
-            }
-            if meta.is_dir() {
-                clean_path_contents(path, dry_run, &mut summary);
-            } else if meta.is_file() {
-                let len = meta.len();
-                if dry_run || fs::remove_file(path).is_ok() {
-                    summary.freed_bytes = summary.freed_bytes.saturating_add(len);
-                    summary.removed_files = summary.removed_files.saturating_add(1);
-                } else {
-                    summary.skipped_items += 1;
-                }
-            }
-        }
     }
-    summary.duration_ms = start.elapsed().as_millis() as u64;
-    if !dry_run && summary.freed_bytes > 0 {
-        crate::backend::activity::CLEANED_BYTES.fetch_add(summary.freed_bytes, Ordering::Relaxed);
-    }
-    summary
 }
 
 // ---------------------------------------------------------------------------

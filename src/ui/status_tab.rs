@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -9,6 +9,7 @@ use egui::{
     ViewportId, WidgetInfo, WidgetType, WindowLevel,
 };
 
+use crate::backend::process_inspection::{self as process_backend, ProcessKey};
 use crate::backend::status::{ProcessStats, StatusSampler, StatusSnapshot};
 use crate::types::format_bytes;
 
@@ -20,6 +21,11 @@ mod tray_panel;
 
 #[path = "clean_screen.rs"]
 mod clean_screen;
+
+#[path = "process_inspector.rs"]
+mod process_inspector;
+
+use process_inspector::{ProcessAction, ProcessInspector};
 
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 const HISTORY_LENGTH: usize = 30;
@@ -157,7 +163,8 @@ pub struct StatusTab {
     process_query: String,
     sort_column: ProcessColumn,
     descending: bool,
-    selected_process: Option<(u32, Option<u64>)>,
+    process_inspector: ProcessInspector,
+    pinned_processes: HashSet<ProcessKey>,
     compact: Option<ViewportBuilder>,
     floating_bar: bool,
     clean_screen: Option<clean_screen::Session>,
@@ -184,7 +191,8 @@ impl StatusTab {
             process_query: String::new(),
             sort_column: ProcessColumn::Cpu,
             descending: true,
-            selected_process: None,
+            process_inspector: ProcessInspector::default(),
+            pinned_processes: HashSet::new(),
             compact: None,
             floating_bar: false,
             clean_screen: None,
@@ -300,6 +308,17 @@ impl StatusTab {
                 sampled_mode,
                 SamplingMode::Dashboard | SamplingMode::Compact
             );
+            if self.processes_ready
+                && !snapshot.processes.is_empty()
+                && !self.pinned_processes.is_empty()
+            {
+                self.pinned_processes.retain(|id| {
+                    snapshot
+                        .processes
+                        .iter()
+                        .any(|process| process_backend::key(process) == *id)
+                });
+            }
             if self.history.len() == HISTORY_LENGTH {
                 self.history.pop_front();
             }
@@ -322,6 +341,18 @@ impl StatusTab {
     }
 
     pub fn show(&mut self, ui: &mut Ui) {
+        ui.add_enabled_ui(!self.process_inspector.modal_open(), |ui| {
+            self.show_dashboard(ui);
+        });
+        let processes = self
+            .snapshot
+            .as_ref()
+            .filter(|_| self.processes_ready)
+            .map(|sample| sample.processes.as_slice());
+        self.process_inspector.show(ui.ctx(), processes);
+    }
+
+    fn show_dashboard(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
             ui.heading("System status");
             self.show_freshness(ui);
@@ -359,7 +390,6 @@ impl StatusTab {
 
         ui.add_space(6.0);
         self.show_processes(ui);
-        self.show_process_details(ui.ctx());
     }
 
     fn overview_card(&self, ui: &mut Ui, index: usize, width: f32) {
@@ -632,7 +662,17 @@ impl StatusTab {
             });
         });
 
-        let widths = [(ui.available_width() - 281.0).max(120.0), 80.0, 104.0, 65.0];
+        if let Some((message, color)) = &self.process_inspector.notice {
+            ui.label(RichText::new(message).color(*color));
+        }
+        let row_height = 24.0;
+        let action_width = 24.0;
+        let gap = ui.spacing().item_spacing.x;
+        let scrollbar = ui.spacing().scroll.allocated_width();
+        let mut widths = [0.0, 80.0, 104.0, 65.0];
+        let name_width =
+            ui.available_width() - widths.iter().sum::<f32>() - action_width - 4.0 * gap - scrollbar;
+        widths[0] = name_width.max(120.0);
         ui.horizontal(|ui| {
             for ((column, label), width) in ProcessColumn::ALL.into_iter().zip(widths) {
                 let selected = self.sort_column == column;
@@ -690,6 +730,13 @@ impl StatusTab {
             return;
         }
         processes.sort_unstable_by(|left, right| {
+            let pin_order = self
+                .pinned_processes
+                .contains(&process_backend::key(right))
+                .cmp(&self.pinned_processes.contains(&process_backend::key(left)));
+            if !pin_order.is_eq() {
+                return pin_order;
+            }
             let order = match self.sort_column {
                 ProcessColumn::Name => left.name.cmp(&right.name),
                 ProcessColumn::Cpu => match (left.cpu_percent, right.cpu_percent) {
@@ -709,87 +756,54 @@ impl StatusTab {
             order.then_with(|| left.pid.cmp(&right.pid))
         });
 
+        let mut picked = None;
         ScrollArea::vertical()
             .id_salt("status_processes")
             .auto_shrink([false, false])
-            .show_rows(ui, 24.0, processes.len(), |ui, range| {
+            .show_rows(ui, row_height, processes.len(), |ui, range| {
                 for process in &processes[range] {
-                    let identity = (process.pid, process.started_at);
+                    let identity = process_backend::key(process);
+                    let pinned = self.pinned_processes.contains(&identity);
                     ui.push_id(identity, |ui| {
-                        if process_row(ui, process, widths, self.selected_process == Some(identity))
-                        {
-                            self.selected_process = Some(identity);
-                        }
+                        ui.horizontal(|ui| {
+                            let row = process_row(
+                                ui,
+                                process,
+                                widths,
+                                self.process_inspector.selected() == Some(identity),
+                                pinned,
+                            );
+                            if row.clicked() {
+                                picked = Some((*process, ProcessAction::Inspect));
+                            }
+                            row.context_menu(|ui| {
+                                if let Some(action) = process_inspector::menu(ui, process, pinned) {
+                                    picked = Some((*process, action));
+                                }
+                            });
+                            ui.allocate_ui(Vec2::new(action_width, row_height), |ui| {
+                                ui.spacing_mut().interact_size.x = action_width;
+                                ui.menu_button("⋯", |ui| {
+                                    if let Some(action) = process_inspector::menu(ui, process, pinned) {
+                                        picked = Some((*process, action));
+                                    }
+                                })
+                                .response
+                                .on_hover_text("Process actions");
+                            });
+                        });
                     });
                 }
             });
-    }
-
-    fn show_process_details(&mut self, ctx: &Context) {
-        let Some((pid, started_at)) = self.selected_process else {
-            return;
-        };
-        let mut open = true;
-        egui::Window::new("Process details")
-            .resizable(false)
-            .default_width(410.0)
-            .open(&mut open)
-            .show(ctx, |ui| {
-                Frame::none()
-                    .inner_margin(Margin::same(14.0))
-                    .show(ui, |ui| {
-                        if !self.processes_ready {
-                            ui.label("Waiting for process data…");
-                            return;
-                        }
-                        let processes = self
-                            .snapshot
-                            .as_ref()
-                            .map(|sample| sample.processes.as_slice())
-                            .unwrap_or_default();
-                        let Some(process) = processes
-                            .iter()
-                            .find(|process| process.pid == pid && process.started_at == started_at)
-                        else {
-                            ui.label(format!("Process {pid} is no longer in the list."));
-                            return;
-                        };
-                        ui.horizontal(|ui| {
-                            let icon = process.executable.as_ref().map(|path| {
-                                crate::backend::apps::IconSource::File(path.clone(), 0)
-                            });
-                            super::app_icons::show(ui, 32.0, &process.name, icon.as_ref());
-                            ui.heading(&process.name);
-                        });
-                        ui.label(format!(
-                            "PID {}  ·  CPU {}  ·  Memory {}",
-                            process.pid,
-                            percent(process.cpu_percent),
-                            format_bytes(process.memory_bytes)
-                        ));
-                        ui.separator();
-                        ui.label(RichText::new("Parent process").strong());
-                        ui.label(parent_label(process, processes));
-                        ui.label(RichText::new("Executable").strong());
-                        if let Some(path) = &process.executable {
-                            if ui.small_button("Copy path").clicked() {
-                                ui.ctx().copy_text(path.display().to_string());
-                            }
-                            ui.add(
-                                egui::Label::new(path.display().to_string())
-                                    .wrap()
-                                    .selectable(true),
-                            );
-                        } else {
-                            ui.label("Unavailable");
-                        }
-                        if let Some(age) = process.started_at.and_then(process_age) {
-                            ui.label(format!("Running for {age}"));
-                        }
-                    });
-            });
-        if !open {
-            self.selected_process = None;
+        if let Some((process, action)) = picked {
+            if matches!(action, ProcessAction::Pin) {
+                let identity = process_backend::key(process);
+                if !self.pinned_processes.remove(&identity) {
+                    self.pinned_processes.insert(identity);
+                }
+            } else {
+                self.process_inspector.handle(ui.ctx(), process.clone(), action);
+            }
         }
     }
 
@@ -1058,7 +1072,13 @@ fn floating_bar_id() -> ViewportId {
     ViewportId::from_hash_of("status_floating_bar")
 }
 
-fn process_row(ui: &mut Ui, process: &ProcessStats, widths: [f32; 4], selected: bool) -> bool {
+fn process_row(
+    ui: &mut Ui,
+    process: &ProcessStats,
+    widths: [f32; 4],
+    selected: bool,
+    pinned: bool,
+) -> egui::Response {
     let gap = ui.spacing().item_spacing.x;
     let width = widths.iter().sum::<f32>() + 3.0 * gap;
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 24.0), Sense::click());
@@ -1086,6 +1106,9 @@ fn process_row(ui: &mut Ui, process: &ProcessStats, widths: [f32; 4], selected: 
     };
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, Rounding::same(5.0), fill);
+    if pinned {
+        painter.circle_filled(Pos2::new(rect.left() + 4.0, rect.center().y), 2.0, STATUS_ACCENT);
+    }
 
     let icon = process
         .executable
@@ -1137,7 +1160,11 @@ fn process_row(ui: &mut Ui, process: &ProcessStats, widths: [f32; 4], selected: 
         left += width + gap;
     }
 
-    response.on_hover_text(&process.name).clicked()
+    response.on_hover_text(if pinned {
+        format!("{} · Pinned", process.name)
+    } else {
+        process.name.clone()
+    })
 }
 
 #[cfg(windows)]
@@ -1303,23 +1330,6 @@ fn metric_text(sample: Option<&StatusSnapshot>, index: usize) -> (String, String
     }
 }
 
-fn parent_label(process: &ProcessStats, processes: &[ProcessStats]) -> String {
-    let Some(pid) = process.parent_pid else {
-        return "Unavailable".into();
-    };
-    let parent = processes.iter().find(|parent| {
-        parent.pid == pid
-            && match (parent.started_at, process.started_at) {
-                (Some(parent), Some(child)) => parent <= child,
-                _ => false,
-            }
-    });
-    parent.map_or_else(
-        || format!("PID {pid} · details unavailable"),
-        |parent| format!("{} (PID {pid})", parent.name),
-    )
-}
-
 fn process_age(started_at: u64) -> Option<String> {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
     let elapsed = now.checked_sub(started_at)?;
@@ -1350,8 +1360,18 @@ mod layout_tests {
             network_up_per_sec: Some(234_567_890),
             system_drive: Some((70_000_000_000, 251_000_000_000)),
             display_adapter: "Discrete laptop graphics adapter".into(),
+            processes: vec![ProcessStats {
+                pid: 10_111,
+                parent_pid: None,
+                name: "a_sample_process_with_a_long_executable_name.exe".into(),
+                cpu_percent: Some(27.0),
+                memory_bytes: 2_345_678_901,
+                executable: None,
+                started_at: Some(1),
+            }],
             ..Default::default()
         });
+        tab.processes_ready = true;
         for width in [720.0, 900.0, 1200.0] {
             let screen = egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 650.0));
             let _ = ctx.run(
@@ -1372,5 +1392,91 @@ mod layout_tests {
                 },
             );
         }
+    }
+
+    #[test]
+    fn process_rows_open_details_and_context_menu() {
+        use egui::{Event, FullOutput, Modifiers, PointerButton, Shape};
+
+        fn text_center(output: &FullOutput, label: &str) -> Option<Pos2> {
+            output.shapes.iter().find_map(|shape| match &shape.shape {
+                Shape::Text(text) if text.galley.text() == label => {
+                    Some(text.pos + text.galley.rect.center().to_vec2())
+                }
+                _ => None,
+            })
+        }
+
+        let ctx = Context::default();
+        theme::apply_theme(&ctx);
+        let mut tab = StatusTab::with_tray(ctx.clone(), None);
+        tab.processes_ready = true;
+        tab.snapshot = Some(StatusSnapshot {
+            processes: vec![ProcessStats {
+                pid: 123_456,
+                parent_pid: None,
+                name: "sample_process.exe".into(),
+                cpu_percent: Some(20.0),
+                memory_bytes: 12_345_678,
+                executable: None,
+                started_at: Some(1),
+            }],
+            ..Default::default()
+        });
+        let screen = egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(720.0, 560.0));
+        let mut render = |events| {
+            ctx.run(
+                egui::RawInput {
+                    events,
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().show(ctx, |ui| tab.show(ui));
+                },
+            )
+        };
+        let pos = text_center(&render(Vec::new()), "sample_process.exe").unwrap();
+        let button = |pos, button, pressed| Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        render(vec![
+            Event::PointerMoved(pos),
+            button(pos, PointerButton::Secondary, true),
+        ]);
+        render(vec![button(pos, PointerButton::Secondary, false)]);
+        let menu = render(Vec::new());
+        let pin = text_center(&menu, "Pin row").expect("right-click opens process actions");
+        render(vec![
+            Event::PointerMoved(pin),
+            button(pin, PointerButton::Primary, true),
+        ]);
+        render(vec![button(pin, PointerButton::Primary, false)]);
+        let pos = text_center(
+            &render(vec![Event::PointerMoved(pos)]),
+            "sample_process.exe",
+        )
+        .unwrap();
+        render(vec![
+            Event::PointerMoved(pos),
+            button(pos, PointerButton::Primary, true),
+        ]);
+        render(vec![button(pos, PointerButton::Primary, false)]);
+        let modal = (0..4).map(|_| render(Vec::new())).last().unwrap();
+        assert!(tab.pinned_processes.contains(&(123_456, Some(1))));
+        assert_eq!(tab.process_inspector.selected(), Some((123_456, Some(1))));
+        let labels: Vec<_> = modal
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                Shape::Text(text) => Some(text.galley.text()),
+                _ => None,
+            })
+            .collect();
+        assert!(labels.contains(&"Parent chain"), "{labels:?}");
+        assert!(labels.contains(&"Copy summary"), "{labels:?}");
     }
 }
