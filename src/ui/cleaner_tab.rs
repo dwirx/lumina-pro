@@ -19,6 +19,9 @@ use crate::ui::theme::{self, ActionStyle};
 use crate::ui::treemap::is_safe_to_recycle;
 use crate::ui::wiztree_view::{render_wiztree_view, WizTreeFeedback, WizTreeViewState};
 
+#[path = "system_cleanup_panel.rs"]
+mod system_cleanup_panel;
+
 // ---------------------------------------------------------------------------
 // Public Types
 // ---------------------------------------------------------------------------
@@ -124,6 +127,9 @@ pub struct CleanerTab {
     last_clean_report: Option<CleanReportBanner>,
     project_purge_open: bool,
     project_purge: super::project_purge::ProjectPurge,
+    system_cleanup_open: bool,
+    system_cleanup: system_cleanup_panel::SystemCleanup,
+    system_volume: Option<String>,
 
     // WizTree Pro Analyzer
     pending_initial_scan: Option<PathBuf>,
@@ -159,6 +165,9 @@ impl CleanerTab {
             last_clean_report: None,
             project_purge_open: false,
             project_purge: super::project_purge::ProjectPurge::default(),
+            system_cleanup_open: false,
+            system_cleanup: system_cleanup_panel::SystemCleanup::default(),
+            system_volume: cleaner::system_volume(),
             pending_initial_scan: None,
             choosing_drive: true,
             chosen_root: None,
@@ -179,6 +188,10 @@ impl CleanerTab {
         self.sub_view = view;
     }
 
+    pub(crate) fn open_system_cleanup(&mut self) {
+        self.system_cleanup_open = true;
+    }
+
     pub fn view(&self) -> CleanerSubView {
         self.sub_view
     }
@@ -187,6 +200,7 @@ impl CleanerTab {
         self.drive_job.is_some()
             || self.junk_scan_job.is_some()
             || self.clean_job.is_some()
+            || self.system_cleanup.busy()
             || (self.project_purge_open && self.project_purge.is_busy())
             || self.wiztree.is_scanning()
     }
@@ -197,7 +211,7 @@ impl CleanerTab {
             self.start_drive_refresh(ctx);
         }
         match self.sub_view {
-            CleanerSubView::JunkCleaner if !self.clean_opened => {
+            CleanerSubView::JunkCleaner if !self.clean_opened && !self.system_cleanup_open => {
                 self.clean_opened = true;
                 self.start_junk_scan(ctx);
             }
@@ -216,6 +230,7 @@ impl CleanerTab {
     pub fn refresh_active(&mut self, ctx: &Context) {
         self.start_drive_refresh(ctx);
         match self.sub_view {
+            CleanerSubView::JunkCleaner if self.system_cleanup_open => {}
             CleanerSubView::JunkCleaner if self.project_purge_open => {
                 self.project_purge.start_scan(ctx)
             }
@@ -261,6 +276,9 @@ impl CleanerTab {
     }
 
     fn start_junk_scan_internal(&mut self, ctx: &Context, purpose: ScanPurpose) {
+        if self.system_cleanup.busy() {
+            return;
+        }
         if let Some(prev) = self.junk_scan_job.take() {
             prev.cancel.store(true, Ordering::Relaxed);
         }
@@ -295,7 +313,7 @@ impl CleanerTab {
         selected_ids: Vec<String>,
         dry_run: bool,
     ) -> Option<CleanerFeedback> {
-        if self.clean_job.is_some() || selected_ids.is_empty() {
+        if self.clean_job.is_some() || self.system_cleanup.busy() || selected_ids.is_empty() {
             return None;
         }
         self.confirming_clean = false;
@@ -343,6 +361,7 @@ impl CleanerTab {
 
     fn trigger_relaunch_as_admin(&self, ctx: &Context) -> CleanerFeedback {
         let tab = match self.sub_view {
+            CleanerSubView::JunkCleaner if self.system_cleanup_open => "system-cleanup",
             CleanerSubView::JunkCleaner => "cleaner",
             CleanerSubView::DiskExplorer => "wiztree",
         };
@@ -382,11 +401,18 @@ impl CleanerTab {
     pub fn poll_jobs(&mut self, ctx: &Context) -> Option<CleanerFeedback> {
         let mut feedback: Option<CleanerFeedback> = None;
 
+        if self.system_cleanup.poll() == Some(cleaner::system_cleanup::Action::Cleanup) {
+            self.start_drive_refresh(ctx);
+            if self.clean_opened {
+                self.start_junk_scan_internal(ctx, ScanPurpose::AfterClean);
+            }
+        }
         if let Some(next) = self.next_auto_clean {
             let remaining = next.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 if self.clean_job.is_none()
                     && self.junk_scan_job.is_none()
+                    && !self.system_cleanup_open
                     && !self.confirming_clean
                     && self.confirm_single_clean_id.is_none()
                 {
@@ -496,16 +522,17 @@ impl CleanerTab {
                     let cancelled = job.cancel.load(Ordering::Relaxed);
                     self.clean_job = None;
                     let summary = format_clean_summary(&result, was_dry_run);
+                    let complete = result.deleted_files > 0 && result.skipped_files == 0 && result.notes.is_empty();
                     self.last_clean_report = Some(CleanReportBanner {
                         result,
                         dry_run: was_dry_run,
                     });
                     feedback = Some(if cancelled {
                         CleanerFeedback::Info(format!("Stopped · {summary}"))
-                    } else if was_dry_run {
-                        CleanerFeedback::Info(summary)
-                    } else {
+                    } else if !was_dry_run && complete {
                         CleanerFeedback::Success(summary)
+                    } else {
+                        CleanerFeedback::Info(summary)
                     });
                     if !was_dry_run {
                         self.start_drive_refresh(ctx);
@@ -539,6 +566,17 @@ impl CleanerTab {
     pub fn ui(&mut self, ui: &mut Ui, ctx: &Context) -> Option<CleanerFeedback> {
         self.ensure_initialized(ctx);
         if self.sub_view == CleanerSubView::JunkCleaner {
+            if self.system_cleanup_open {
+                let available = self.clean_job.is_none() && self.junk_scan_job.is_none() && !self.project_purge.is_busy();
+                return match self.system_cleanup.show(ui, self.is_elevated, available) {
+                    Some(system_cleanup_panel::Navigation::Back) => {
+                        self.system_cleanup_open = false;
+                        None
+                    }
+                    Some(system_cleanup_panel::Navigation::Elevate) => Some(self.trigger_relaunch_as_admin(ctx)),
+                    None => None,
+                };
+            }
             if self.project_purge_open {
                 ui.horizontal(|ui| {
                     if ui
@@ -563,19 +601,12 @@ impl CleanerTab {
 
         let feedback = self.render_admin_status_bar(ui, ctx);
         ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            if ui
-                .add_enabled(!self.wiztree.is_scanning(), egui::Button::new("All drives"))
-                .clicked()
-            {
-                self.choosing_drive = true;
-                self.start_drive_refresh(ctx);
-            }
-            ui.label(self.wiztree.target_root().display().to_string());
-        });
-        ui.add_space(7.0);
 
         let outcome = render_wiztree_view(ui, ctx, &mut self.wiztree);
+        if outcome.choose_drive {
+            self.choosing_drive = true;
+            self.start_drive_refresh(ctx);
+        }
         if outcome.drives_changed {
             self.start_drive_refresh(ctx);
         }
@@ -1129,7 +1160,7 @@ impl CleanerTab {
                 .on_hover_text("Open Windows Disk Cleanup to manage Delivery Optimization files.")
                 .clicked()
             {
-                feedback = Some(match cleaner::open_delivery_cleanup() {
+                feedback = Some(match cleaner::open_windows_disk_cleanup() {
                     Ok(()) => CleanerFeedback::Info("In Windows Disk Cleanup, select Delivery Optimization Files and review the other selections.".into()),
                     Err(error) => CleanerFeedback::Error(error.to_string()),
                 });
@@ -1155,14 +1186,6 @@ impl CleanerTab {
                 ui.small(format!("{} supported cache locations", cleaner::supported_cache_locations()));
                 if let Some(ms) = self.last_scan_ms {
                     ui.small(format!("Last scan took {ms} ms"));
-                }
-                if let Some(drive) = self.drives.iter().find(|d| d.root.eq_ignore_ascii_case(r"C:\")) {
-                    ui.small(format!("C: free  {}", format_bytes(drive.free_bytes)));
-                    if drive.total_bytes > 0 {
-                        let used = drive.total_bytes.saturating_sub(drive.free_bytes) as f32 / drive.total_bytes as f32;
-                        ui.add(egui::ProgressBar::new(used).desired_width(200.0)
-                            .fill(theme::drive_usage_color(used * 100.0)).show_percentage());
-                    }
                 }
             });
         });
@@ -1362,6 +1385,56 @@ impl CleanerTab {
         });
     }
 
+    fn render_storage_summary(&mut self, ui: &mut Ui) {
+        let root = self.system_volume.as_deref().unwrap_or(r"C:\");
+        let drive = self.drives.iter().find(|drive| drive.root.eq_ignore_ascii_case(root));
+        let selected = !self.selected_ids.is_empty();
+        let (estimates, unassigned) = cleaner::volume_estimates(self.categories.iter()
+            .filter(|category| !selected || self.selected_ids.contains(&category.id)));
+        let title = root.trim_end_matches('\\');
+        let mut open_system = false;
+        Frame::none().fill(theme::SURFACE_ALT).rounding(7.0)
+            .inner_margin(Margin::symmetric(8.0, 4.0)).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong(format!("{title} storage"));
+                    if let Some(drive) = drive {
+                        ui.label(format!("{} free of {}", format_bytes(drive.free_bytes), format_bytes(drive.total_bytes)));
+                    }
+                    if self.has_scanned_once {
+                        let bytes = estimates.get(root).copied().unwrap_or(0);
+                        ui.colored_label(theme::CLEANER_ACCENT_LIGHT, format!("{} {} on {title}", format_bytes(bytes), if selected { "selected" } else { "found" }))
+                            .on_hover_text("Estimated logical size. Categories can overlap. Free space gained depends on the files and Windows storage.");
+                        ui.menu_button("By drive", |ui| {
+                            ui.strong(if selected { "Selected estimates" } else { "Scan estimates" });
+                            for (root, bytes) in &estimates {
+                                ui.label(format!("{root} · {}", format_bytes(*bytes)));
+                            }
+                            if unassigned > 0 {
+                                ui.label(format!("Drive not determined · {}", format_bytes(unassigned)))
+                                    .on_hover_text("Includes the all-drive Recycle Bin and Windows-managed caches without a known drive.");
+                            }
+                            if estimates.is_empty() && unassigned == 0 {
+                                ui.weak("No estimated bytes");
+                            }
+                        });
+                    }
+                    open_system = ui.button("System Cleanup").clicked();
+                    if self.is_elevated {
+                        ui.small("Administrator active");
+                    }
+                });
+                if let Some(drive) = drive.filter(|drive| drive.total_bytes > 0) {
+                    let used = (1.0 - drive.free_bytes as f32 / drive.total_bytes as f32).clamp(0.0, 1.0);
+                    ui.add(egui::ProgressBar::new(used).desired_height(4.0)
+                        .fill(theme::drive_usage_color(used * 100.0)))
+                        .on_hover_text(format!("{:.0}% used on {title}", used * 100.0));
+                }
+            });
+        if open_system {
+            self.system_cleanup_open = true;
+        }
+    }
+
     fn render_clean_report(&mut self, ui: &mut Ui) {
         let Some(report) = &self.last_clean_report else {
             return;
@@ -1395,6 +1468,11 @@ impl CleanerTab {
                                 format_count(report.result.deleted_dirs),
                                 report.result.duration_ms
                             ));
+                            if let Some(change) = &report.result.system_space {
+                                ui.label(format!("Free before · {}", format_bytes(change.before)));
+                                ui.label(format!("Free after · {}", format_bytes(change.after)));
+                                ui.label(format!("Observed change · {}", change.free_space_change()));
+                            }
                             for note in &report.result.notes {
                                 ui.label(note);
                             }
@@ -1426,6 +1504,7 @@ impl CleanerTab {
                 feedback = self.render_clean_header(ui, ctx, total_reclaimable);
                 let is_scanning = self.junk_scan_job.is_some();
                 let busy = is_scanning || self.clean_job.is_some();
+                self.render_storage_summary(ui);
 
                 if !self.categories.is_empty() {
                     ui.add_space(4.0);
@@ -1612,8 +1691,8 @@ impl CleanerTab {
                                                         toggle_category_expanded(&mut self.expanded_categories, &cat.id);
                                                     }
                                                     for (text, width, color) in [
-                                                        (format_bytes(cat.size_bytes), SIZE_WIDTH, theme::TEXT_PRIMARY),
-                                                        (format!("{} files", format_count(cat.file_count)), FILES_WIDTH, theme::TEXT_SECONDARY),
+                                                        (if cat.scan_note.is_some() { "—".to_owned() } else { format_bytes(cat.size_bytes) }, SIZE_WIDTH, theme::TEXT_PRIMARY),
+                                                        (if cat.scan_note.is_some() { "Unavailable".into() } else { format!("{} files", format_count(cat.file_count)) }, FILES_WIDTH, theme::TEXT_SECONDARY),
                                                     ] {
                                                         ui.allocate_ui_with_layout(Vec2::new(width, 22.0),
                                                             Layout::right_to_left(Align::Center), |ui| {
@@ -1644,6 +1723,16 @@ impl CleanerTab {
                                                     );
                                                     ui.horizontal_wrapped(|ui| {
                                                         ui.small(format!("{} files · {} estimated", format_count(cat.file_count), format_bytes(cat.size_bytes)));
+                                                        if let Some(note) = &cat.scan_note {
+                                                            ui.colored_label(theme::ACCENT_LIGHT, note);
+                                                        }
+                                                        if !cat.volume_bytes.is_empty() {
+                                                            ui.horizontal_wrapped(|ui| {
+                                                                for (root, bytes) in &cat.volume_bytes {
+                                                                    ui.small(format!("{root} · {}", format_bytes(*bytes)));
+                                                                }
+                                                            });
+                                                        }
                                                         if ui.small_button("Open in Explorer").clicked() {
                                                             open_target = Some((cat.is_recycle_bin, cat.open_path.clone()));
                                                         }
@@ -2043,11 +2132,11 @@ fn has_targets(cat: &CleanCategory) -> bool {
 }
 
 fn has_category_details(cat: &CleanCategory) -> bool {
-    cat.is_recycle_bin || !cat.paths.is_empty() || !cat.top_items.is_empty()
+    cat.is_recycle_bin || cat.scan_note.is_some() || !cat.paths.is_empty() || !cat.top_items.is_empty()
 }
 
 fn category_matches(cat: &CleanCategory, query: &str, hide_empty: bool) -> bool {
-    (!hide_empty || has_targets(cat))
+    (!hide_empty || has_targets(cat) || cat.scan_note.is_some())
         && (query.is_empty()
             || [&cat.name, &cat.description, &cat.id]
                 .iter()
@@ -2188,7 +2277,7 @@ fn format_clean_summary(result: &CleanExecutionResult, dry_run: bool) -> String 
     let mut parts = vec![
         format!(
             "{} {}",
-            if dry_run { "Estimated" } else { "Freed" },
+            if dry_run { "Estimated" } else { "Data removed" },
             format_bytes(result.freed_bytes)
         ),
         format!(
@@ -2245,6 +2334,8 @@ mod tests {
             paths: vec![PathBuf::from(r"C:\Temp")],
             size_bytes,
             file_count,
+            volume_bytes: Vec::new(),
+            scan_note: None,
             top_items: vec![CleanFileSample {
                 name: "big.tmp".to_owned(),
                 path: PathBuf::from(r"C:\Temp\big.tmp"),
@@ -2611,10 +2702,27 @@ mod tests {
             skipped_files: 3,
             duration_ms: 800,
             notes: Vec::new(),
+            system_space: None,
         };
         let summary = format_clean_summary(&res, false);
         assert!(summary.is_ascii());
-        assert_eq!(summary, "Freed 2.00 MB | 1,234 files removed | 3 skipped");
+        assert_eq!(summary, "Data removed 2.00 MB | 1,234 files removed | 3 skipped");
+    }
+
+    #[test]
+    fn storage_estimates_separate_selected_drive_bytes_from_unassigned_totals() {
+        let mut browser = sample_cat("browser-cache", CleanGroup::BrowsersApps, 100, 10, false);
+        browser.volume_bytes = vec![(r"C:\".into(), 60), (r"D:\".into(), 40)];
+        let mut unavailable = sample_cat("delivery", CleanGroup::WindowsSystem, 0, 0, true);
+        unavailable.scan_note = Some("Windows did not report a size".into());
+        let recycle = sample_cat("recycle-bin", CleanGroup::WindowsSystem, 300, 10, true);
+        let (drives, unassigned) = cleaner::volume_estimates([&browser, &unavailable, &recycle]);
+        assert_eq!(drives.get(r"C:\"), Some(&60));
+        assert_eq!(drives.get(r"D:\"), Some(&40));
+        assert_eq!(unassigned, 300);
+        assert_eq!(cleaner::volume_estimates([&browser]).1, 0);
+        assert!(category_matches(&unavailable, "", true));
+        assert!(!selectable_category(&unavailable, true));
     }
 
     #[test]

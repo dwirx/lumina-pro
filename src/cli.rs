@@ -348,7 +348,7 @@ pub struct CliArgs {
     )]
     pub open: Option<String>,
 
-    /// Launch a GUI tab (controls, clean, apps, optimize, analyze, status, or network)
+    /// Launch a GUI tab (controls, clean, system-cleanup, apps, optimize, analyze, status, or network)
     #[arg(long, value_name = "TAB")]
     pub tab: Option<String>,
 }
@@ -768,6 +768,21 @@ fn handle_clean_scan<W: Write>(categories: &[CleanCategory], out: &mut W) -> Res
         format_bytes(total_bytes),
         total_files
     )?;
+    let (volumes, unassigned) = crate::cleaner::volume_estimates(categories);
+    if !volumes.is_empty() || unassigned > 0 {
+        writeln!(out, "Estimated by drive (categories may overlap):")?;
+        for (root, bytes) in volumes {
+            writeln!(out, "  {root}: {}", format_bytes(bytes))?;
+        }
+        if unassigned > 0 {
+            writeln!(out, "  Drive not determined: {}", format_bytes(unassigned))?;
+        }
+    }
+    for category in categories {
+        if let Some(note) = &category.scan_note {
+            writeln!(out, "  Scan note for {}: {note}", category.id)?;
+        }
+    }
     writeln!(
         out,
         "Tip: run `--clean-details <category-id>` to inspect largest files in a category."
@@ -804,6 +819,12 @@ fn handle_clean_details<W: Write>(
     )?;
     if !cat.open_path.as_os_str().is_empty() {
         writeln!(out, "  Location:    {}", cat.open_path.display())?;
+    }
+    for (root, bytes) in &cat.volume_bytes {
+        writeln!(out, "  {root} estimate: {}", format_bytes(*bytes))?;
+    }
+    if let Some(note) = &cat.scan_note {
+        writeln!(out, "  Scan note: {note}")?;
     }
 
     if cat.top_items.is_empty() {
@@ -871,7 +892,7 @@ fn handle_clean_run<C: CleanerBackend, W: Write>(
     writeln!(
         out,
         "  {}: {}  |  Files: {}  |  Dirs: {}  |  Skipped: {}",
-        if dry_run { "Estimated" } else { "Freed" },
+        if dry_run { "Estimated" } else { "Data removed" },
         format_bytes(res.freed_bytes),
         res.deleted_files,
         res.deleted_dirs,
@@ -879,6 +900,10 @@ fn handle_clean_run<C: CleanerBackend, W: Write>(
     )?;
     for note in &res.notes {
         writeln!(out, "  Note: {note}")?;
+    }
+    if let Some(change) = &res.system_space {
+        writeln!(out, "  {} free: {} -> {} (observed change {})", change.root,
+            format_bytes(change.before), format_bytes(change.after), change.free_space_change())?;
     }
     Ok(())
 }
@@ -1428,6 +1453,8 @@ mod tests {
                         paths: vec![PathBuf::from(r"C:\Users\test\AppData\Local\Temp")],
                         size_bytes: 512 * 1024 * 1024,
                         file_count: 120,
+                        volume_bytes: Vec::new(),
+                        scan_note: None,
                         top_items: vec![
                             CleanFileSample {
                                 name: "installer_bundle.tmp".into(),
@@ -1459,6 +1486,8 @@ mod tests {
                         paths: vec![PathBuf::from(r"C:\Users\test\.cargo")],
                         size_bytes: 2 * 1024u64.pow(3),
                         file_count: 900,
+                        volume_bytes: Vec::new(),
+                        scan_note: None,
                         top_items: vec![],
                         is_advanced: true,
                         is_recycle_bin: false,
@@ -1508,6 +1537,7 @@ mod tests {
                 skipped_files: 1,
                 duration_ms: 42,
                 notes: vec![],
+                system_space: None,
             }
         }
 

@@ -147,6 +147,10 @@ impl DiskTree {
         entries
     }
 
+    pub(crate) fn has_directory(&self, dir: &Path) -> bool {
+        self.find_dir_index(&normalize_display_path(dir)).is_some()
+    }
+
     /// Returns up to `limit` non-zero direct entries of `dir` sorted descending by `size_bytes`,
     /// ready for squarified treemap rendering.
     pub fn treemap_entries(&self, dir: &Path, limit: usize) -> Vec<DiskEntry> {

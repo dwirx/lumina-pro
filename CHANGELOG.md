@@ -6,6 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.0-beta.9] - 2026-11-30
+
+### Added
+
+- **System Cleanup** analyzes the Windows component store (WinSxS) through DISM. Review Windows’ recommendations, confirm Administrator cleanup, and see the servicing report and any restart requirement. Disk Cleanup opens on the Windows drive for additional options.
+- **Cleanup estimates by drive** distinguish the Windows drive, other drives, and Windows-managed data with an unknown location. Reports show observed free space before and after cleanup alongside the logical size of the removed files.
+
+### Changed
+
+- **Analyze** opens folder contents with one click from the drive treemap or sidebar. Browse by size, review modification dates, and navigate with breadcrumbs or Up. Open the smaller-items group for the entries summarized on the map.
+- Folder results and largest files have right-click actions for Explorer, copying paths, and reviewing a move to the Recycle Bin.
+
+### Fixed
+
+- Rescanning retains the open folder when it still exists. An interrupted scan worker now ends with an error message.
+- Cleanup previews distinguish unavailable Recycle Bin and Delivery Optimization counts from empty results. Delivery Optimization loads the Windows PowerShell executable and module from the Windows system directory.
+
 ## [0.2.0-beta.8] - 2026-11-30
 
 ### Added

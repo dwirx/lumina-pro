@@ -139,6 +139,45 @@ pub fn list_drives() -> Vec<DriveInfo> {
     Vec::new()
 }
 
+#[cfg(windows)]
+pub(super) fn windows_system_directory() -> Result<PathBuf, CleanerError> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
+
+    let mut buffer = vec![0; 32_768];
+    let len = unsafe { GetSystemDirectoryW(Some(&mut buffer)) } as usize;
+    if len == 0 || len >= buffer.len() {
+        return Err(CleanerError::Io("Windows system directory is unavailable.".into()));
+    }
+    Ok(PathBuf::from(OsString::from_wide(&buffer[..len])))
+}
+
+pub(super) fn volume_root(path: &Path) -> Option<String> {
+    use std::path::{Component, Prefix};
+
+    if path.has_root() {
+        if let Some(Component::Prefix(prefix)) = path.components().next() {
+            if let Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) = prefix.kind() {
+                return Some(format!("{}:\\", char::from(letter).to_ascii_uppercase()));
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn system_volume() -> Option<String> {
+    #[cfg(windows)]
+    {
+        let system = windows_system_directory().ok()?;
+        volume_root(&system)
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 /// Fast single-drive free-space lookup (e.g. `"C:\\"`), used to report refreshed free space
 /// immediately after cleanup.
 #[cfg(windows)]

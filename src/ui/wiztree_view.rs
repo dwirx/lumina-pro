@@ -4,6 +4,7 @@
 //! featuring:
 //! - Top toolbar with target drive, Scan/Cancel, `NTFS MFT Turbo` vs `Win32 Parallel` engine
 //!   badge, 1-click `Enable Turbo MFT (Admin)` prompt when non-admin, and live telemetry.
+//! - Drive overview with a clickable treemap and ranked folder contents.
 //! - 3 WizTree views: **Tree View** (instant breadcrumb drill-down + folder filter),
 //!   **File View** (instant drive-wide largest files search supporting substring & `*.ext`),
 //!   and **File Types** (extension breakdown that jumps into filtered File View on click).
@@ -13,7 +14,7 @@
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -32,6 +33,11 @@ use crate::types::{
 use crate::ui::theme::{self, ActionStyle};
 use crate::ui::treemap::{self, file_category_color, TreemapAction, TreemapFilter, TreemapItem};
 
+#[path = "analyze_workspace.rs"]
+mod workspace;
+
+use workspace::{render_map_workspace, RootView};
+
 // ---------------------------------------------------------------------------
 // Public Feedback & Outcome Contracts (Embedded by `cleaner_tab.rs`)
 // ---------------------------------------------------------------------------
@@ -48,6 +54,7 @@ pub struct WizTreeOutcome {
     pub feedback: Option<WizTreeFeedback>,
     pub relaunch_as_admin: bool,
     pub drives_changed: bool,
+    pub choose_drive: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,6 +86,8 @@ pub struct WizTreeViewState {
     active_tab: WizTreeSubTab,
     show_treemap: bool,
     map_first: bool,
+    root_view: RootView,
+    select_items: bool,
 
     // Tree View navigation & filter
     current_dir: PathBuf,
@@ -121,6 +130,8 @@ impl WizTreeViewState {
             active_tab: WizTreeSubTab::TreeView,
             show_treemap: true,
             map_first: true,
+            root_view: RootView::Map,
+            select_items: false,
             current_dir: default_root,
             tree_filter: String::new(),
             cached_children_dir: None,
@@ -164,7 +175,7 @@ impl WizTreeViewState {
         }
         self.analyze_tools.reset();
         self.cancel_scan();
-        if self.target_root != root {
+        if !paths_match_case_insensitive(&self.target_root, &root) {
             self.disk_tree = None;
             self.selected_path = None;
             self.cached_children.clear();
@@ -174,9 +185,12 @@ impl WizTreeViewState {
             self.active_category_filter = None;
             self.tree_filter.clear();
             self.file_query.clear();
+            self.current_dir = root.clone();
+            self.root_view = RootView::Map;
+            self.active_tab = WizTreeSubTab::TreeView;
+            self.select_items = false;
         }
         self.target_root = root.clone();
-        self.current_dir = root.clone();
         self.cached_children_dir = None;
         self.confirm_recycle_path = None;
 
@@ -212,11 +226,12 @@ impl WizTreeViewState {
 
     /// Navigates up one directory level when Tree View is active (wired to Backspace).
     pub fn navigate_up(&mut self) {
-        if self.active_tab != WizTreeSubTab::TreeView {
+        if self.active_tab != WizTreeSubTab::TreeView && !self.map_first {
             return;
         }
         if let Some(tree) = &self.disk_tree {
             if let Some(parent) = parent_within_root(&self.current_dir, tree.root()) {
+                self.active_tab = WizTreeSubTab::TreeView;
                 self.set_current_dir(parent);
             }
         }
@@ -226,7 +241,17 @@ impl WizTreeViewState {
     pub fn poll_scan(&mut self, ctx: &Context) -> Option<WizTreeFeedback> {
         let mut feedback = None;
         if let Some(job) = &self.scan_job {
-            if let Ok(res) = job.rx.try_recv() {
+            let res = match job.rx.try_recv() {
+                Ok(result) => Some(result),
+                Err(TryRecvError::Disconnected) => {
+                    self.scan_job = None;
+                    return Some(WizTreeFeedback::Error(
+                        "Disk scan stopped before returning results. Scan again to retry.".into(),
+                    ));
+                }
+                Err(TryRecvError::Empty) => None,
+            };
+            if let Some(res) = res {
                 let scanned_root = job.root.clone();
                 self.scan_job = None;
                 match res {
@@ -241,7 +266,13 @@ impl WizTreeViewState {
                             format_duration_ms(tree.duration_ms()),
                             format_count(fps)
                         );
-                        self.current_dir = tree.root().to_path_buf();
+                        self.current_dir = self
+                            .current_dir
+                            .ancestors()
+                            .take_while(|path| is_path_within_root(path, tree.root()))
+                            .find(|path| tree.has_directory(path))
+                            .unwrap_or(tree.root())
+                            .to_path_buf();
                         self.tree_generation = self.tree_generation.wrapping_add(1).max(1);
                         self.cached_children_dir = None;
                         self.cached_file_key = (String::new(), None, 0);
@@ -274,6 +305,7 @@ impl WizTreeViewState {
     pub(crate) fn set_current_dir(&mut self, dir: PathBuf) {
         if self.current_dir != dir {
             self.current_dir = dir;
+            self.root_view = RootView::Map;
             self.cached_children_dir = None;
             self.selected_path = None;
             self.confirm_recycle_path = None;
@@ -323,8 +355,8 @@ impl WizTreeViewState {
     }
 
     fn is_recycled(&self, path: &Path) -> bool {
-        path.ancestors()
-            .any(|ancestor| self.recycled_paths.contains(ancestor))
+        !self.recycled_paths.is_empty()
+            && path.ancestors().any(|ancestor| self.recycled_paths.contains(ancestor))
     }
 }
 
@@ -391,6 +423,17 @@ pub fn render_wiztree_view(
                     moved.len()
                 )));
                 state.recycled_paths.extend(moved);
+                if state.is_recycled(&state.current_dir) {
+                    if let Some(root) = state.disk_tree.as_ref().map(|tree| tree.root()) {
+                        let dir = state.current_dir
+                            .ancestors()
+                            .take_while(|path| is_path_within_root(path, root))
+                            .find(|path| !state.is_recycled(path))
+                            .unwrap_or(root)
+                            .to_path_buf();
+                        state.set_current_dir(dir);
+                    }
+                }
                 if state
                     .selected_path
                     .as_ref()
@@ -457,6 +500,15 @@ fn render_top_toolbar(
 
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
+        if ui
+            .add_enabled(
+                !is_scanning && !state.analyze_tools.busy(),
+                egui::Button::new("All drives"),
+            )
+            .clicked()
+        {
+            outcome.choose_drive = true;
+        }
 
         // Scan / Cancel button
         if is_scanning {
@@ -465,7 +517,7 @@ fn render_top_toolbar(
                 "Cancel",
                 Vec2::new(68.0, 26.0),
                 ActionStyle::AmberSubtle,
-                true,
+                !state.analyze_tools.busy(),
             )
             .clicked()
             {
@@ -1788,224 +1840,6 @@ fn render_file_types_view(ui: &mut Ui, state: &mut WizTreeViewState, area_height
 // Section 4: Bottom Split Interactive Squarified Treemap
 // ---------------------------------------------------------------------------
 
-fn render_map_workspace(
-    ui: &mut Ui,
-    ctx: &Context,
-    state: &mut WizTreeViewState,
-    outcome: &mut WizTreeOutcome,
-) {
-    let h = (ui.available_height() - 48.0).clamp(195.0, 640.0);
-    ui.horizontal(|ui| {
-        if let Some(tree) = &state.disk_tree {
-            if state.active_tab == WizTreeSubTab::FileView {
-                ui.strong("Largest files");
-                ui.add(egui::Label::new(tree.root().display().to_string()).truncate());
-            } else {
-                let crumbs = build_breadcrumbs(&state.current_dir, tree.root());
-                let mut destination = None;
-                let ancestors = &crumbs[..crumbs.len() - 1];
-                if ui
-                    .add_enabled(!ancestors.is_empty(), egui::Button::new("Up"))
-                    .clicked()
-                {
-                    destination = ancestors.last().map(|(_, path)| path.clone());
-                }
-                if !ancestors.is_empty() {
-                    ui.menu_button("Ancestors", |ui| {
-                        for (label, path) in ancestors {
-                            if ui
-                                .button(label)
-                                .on_hover_text(path.display().to_string())
-                                .clicked()
-                            {
-                                destination = Some(path.clone());
-                                ui.close_menu();
-                            }
-                        }
-                    });
-                }
-                ui.add(
-                    egui::Label::new(RichText::new(&crumbs.last().unwrap().0).strong()).truncate(),
-                )
-                .on_hover_text(state.current_dir.display().to_string());
-                if let Some(path) = destination {
-                    state.set_current_dir(path);
-                }
-            }
-        }
-    });
-    ui.horizontal_top(|ui| {
-        let side = (ui.available_width() * 0.27).clamp(155.0, 260.0);
-        ui.allocate_ui_with_layout(
-            egui::vec2(side, h),
-            egui::Layout::top_down(Align::Min),
-            |ui| {
-                ui.set_width(side);
-                ui.horizontal(|ui| {
-                    ui.selectable_value(
-                        &mut state.active_tab,
-                        WizTreeSubTab::TreeView,
-                        "This folder",
-                    );
-                    ui.selectable_value(
-                        &mut state.active_tab,
-                        WizTreeSubTab::FileView,
-                        "Largest files",
-                    );
-                });
-                if state.active_tab == WizTreeSubTab::FileTypes {
-                    state.active_tab = WizTreeSubTab::TreeView;
-                }
-                let count_size =
-                    |(count, size): (usize, u64), bytes| (count + 1, size.saturating_add(bytes));
-                let (listed_count, listed_bytes) = if state.active_tab == WizTreeSubTab::TreeView {
-                    state.ensure_children_cache();
-                    state
-                        .cached_children
-                        .iter()
-                        .filter(|item| !state.is_recycled(&item.path))
-                        .map(|item| item.size_bytes)
-                        .take(300)
-                        .fold((0, 0), count_size)
-                } else {
-                    state.ensure_file_search_cache();
-                    state
-                        .cached_file_results
-                        .iter()
-                        .filter(|item| !state.is_recycled(&item.path))
-                        .map(|item| item.size_bytes)
-                        .take(300)
-                        .fold((0, 0), count_size)
-                };
-                ui.label(
-                    RichText::new(format!(
-                        "{} listed · {}",
-                        listed_count,
-                        format_bytes(listed_bytes)
-                    ))
-                    .small()
-                    .color(theme::TEXT_SECONDARY),
-                );
-                let mut pick = None;
-                egui::ScrollArea::vertical()
-                    .id_salt(("map_sidebar", &state.current_dir, state.active_tab as u8))
-                    .max_height(ui.available_height().min(h - 30.0))
-                    .show(ui, |ui| {
-                        let mut row = |name: &str, path: &Path, bytes: u64, dir: bool| {
-                            let (rect, resp) = ui.allocate_exact_size(
-                                egui::vec2(ui.available_width(), 42.0),
-                                Sense::click(),
-                            );
-                            let selected = state.selected_path.as_deref() == Some(path);
-                            let highlight = if ui.is_rect_visible(rect) {
-                                ui.ctx().animate_bool(
-                                    ui.make_persistent_id(("map_highlight", path)),
-                                    selected || resp.hovered() || resp.has_focus(),
-                                )
-                            } else {
-                                0.0
-                            };
-                            if highlight > 0.0 {
-                                ui.painter().rect_filled(
-                                    rect,
-                                    5.0,
-                                    if selected {
-                                        theme::CLEANER_SOFT_BG
-                                    } else {
-                                        theme::SURFACE_ALT
-                                    }
-                                    .gamma_multiply(highlight),
-                                );
-                            }
-                            resp.widget_info(|| {
-                                egui::WidgetInfo::selected(
-                                    egui::WidgetType::SelectableLabel,
-                                    true,
-                                    selected,
-                                    name,
-                                )
-                            });
-                            let center = egui::pos2(rect.left() + 14.0, rect.center().y);
-                            if dir {
-                                theme::draw_folder_icon(
-                                    ui.painter(),
-                                    center,
-                                    15.0,
-                                    theme::CLEANER_ACCENT_LIGHT,
-                                );
-                                ui.painter().text(
-                                    egui::pos2(rect.right() - 8.0, center.y),
-                                    Align2::RIGHT_CENTER,
-                                    ">",
-                                    FontId::proportional(17.0),
-                                    theme::TEXT_MUTED,
-                                );
-                            } else {
-                                theme::draw_file_icon(
-                                    ui.painter(),
-                                    center,
-                                    14.0,
-                                    theme::TEXT_SECONDARY,
-                                );
-                            }
-                            let text_rect = egui::Rect::from_min_max(
-                                egui::pos2(rect.left() + 28.0, rect.top()),
-                                egui::pos2(rect.right() - 20.0, rect.bottom()),
-                            );
-                            let mut labels =
-                                ui.new_child(egui::UiBuilder::new().max_rect(text_rect).layout(
-                                    Layout::top_down(Align::Min).with_main_align(Align::Center),
-                                ));
-                            labels.spacing_mut().item_spacing.y = 0.0;
-                            labels.add(
-                                egui::Label::new(RichText::new(name).strong())
-                                    .truncate()
-                                    .selectable(false)
-                                    .sense(Sense::hover()),
-                            );
-                            labels.label(
-                                RichText::new(format_bytes(bytes))
-                                    .small()
-                                    .color(theme::TEXT_SECONDARY),
-                            );
-                            if resp.on_hover_text(path.display().to_string()).clicked() {
-                                pick = Some((path.to_owned(), dir));
-                            }
-                        };
-                        if state.active_tab == WizTreeSubTab::TreeView {
-                            for item in state
-                                .cached_children
-                                .iter()
-                                .filter(|it| !state.is_recycled(&it.path))
-                                .take(300)
-                            {
-                                row(&item.name, &item.path, item.size_bytes, item.is_dir);
-                            }
-                        } else {
-                            for item in state
-                                .cached_file_results
-                                .iter()
-                                .filter(|it| !state.is_recycled(&it.path))
-                                .take(300)
-                            {
-                                row(&item.name, &item.path, item.size_bytes, false);
-                            }
-                        }
-                    });
-                if let Some((path, dir)) = pick {
-                    if dir {
-                        state.set_current_dir(path);
-                    } else {
-                        state.selected_path = Some(path);
-                    }
-                }
-            },
-        );
-        ui.separator();
-        ui.vertical(|ui| render_bottom_treemap(ui, ctx, state, h - 30.0, outcome));
-    });
-}
-
 fn render_bottom_treemap(
     ui: &mut Ui,
     ctx: &Context,
@@ -2314,38 +2148,143 @@ mod tests {
 
     #[test]
     fn disk_map_fits_supported_window_widths() {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("src")
-            .join("ui");
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
         let tree = cleaner::scan_disk_tree(&root, Default::default(), Default::default()).unwrap();
         let mut state = WizTreeViewState::new();
-        state.current_dir.clone_from(&root);
-        state.target_root = root;
+        state.target_root.clone_from(&root);
         state.disk_tree = Some(tree);
         let ctx = Context::default();
-        for width in [720.0, 900.0, 1200.0] {
-            for tab in [WizTreeSubTab::TreeView, WizTreeSubTab::FileView] {
+        theme::apply_theme(&ctx);
+        for width in [720.0, 900.0, 1200.0, 1920.0] {
+            for (tab, dir) in [
+                (WizTreeSubTab::TreeView, root.clone()),
+                (WizTreeSubTab::TreeView, root.join("ui")),
+                (WizTreeSubTab::FileView, root.clone()),
+            ] {
                 state.active_tab = tab;
+                state.set_current_dir(dir);
                 let input = egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
-                        egui::vec2(width, 650.0),
+                        egui::vec2(width, 560.0),
                     )),
                     ..Default::default()
                 };
                 let _ = ctx.run(input, |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
                         let available = ui.available_width();
+                        let bottom = ui.max_rect().bottom();
                         render_map_workspace(ui, ctx, &mut state, &mut WizTreeOutcome::default());
                         assert!(
                             ui.min_rect().width() <= available + 1.0,
                             "map exceeds {width}: {:?}",
                             ui.min_rect()
                         );
+                        assert!(ui.min_rect().bottom() <= bottom + 1.0, "workspace exceeds vertical bounds");
                     });
                 });
             }
         }
+    }
+
+    #[test]
+    fn clicking_a_drive_tile_opens_the_folder_and_up_returns_to_the_map() {
+        use egui::{Event, FullOutput, Modifiers, PointerButton, Pos2, RawInput, Rect, Shape};
+
+        fn frame(ctx: &Context, state: &mut WizTreeViewState, events: Vec<Event>) -> FullOutput {
+            ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 620.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        render_map_workspace(ui, ctx, state, &mut WizTreeOutcome::default());
+                    });
+                },
+            )
+        }
+
+        fn label(output: &FullOutput, label: &str, min_x: f32) -> Pos2 {
+            output.shapes.iter().find_map(|shape| match &shape.shape {
+                Shape::Text(text) if text.galley.text() == label && text.pos.x > min_x => {
+                    Some(text.pos + text.galley.rect.center().to_vec2())
+                }
+                _ => None,
+            }).unwrap_or_else(|| panic!("Missing visible label {label:?}"))
+        }
+
+        fn click(ctx: &Context, state: &mut WizTreeViewState, pos: Pos2, button: PointerButton) -> FullOutput {
+            let event = |pressed| Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE };
+            frame(ctx, state, vec![Event::PointerMoved(pos), event(true)]);
+            frame(ctx, state, vec![event(false)]);
+            frame(ctx, state, Vec::new())
+        }
+
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+        let tree = cleaner::scan_disk_tree(&root, Default::default(), Default::default()).unwrap();
+        let mut state = WizTreeViewState::new();
+        state.current_dir.clone_from(&root);
+        state.target_root.clone_from(&root);
+        state.disk_tree = Some(tree);
+        let ctx = Context::default();
+        theme::apply_theme(&ctx);
+        frame(&ctx, &mut state, Vec::new());
+        let output = frame(&ctx, &mut state, Vec::new());
+        let tile = label(&output, "ui", 320.0);
+        let folder = click(&ctx, &mut state, tile, PointerButton::Primary);
+        assert_eq!(state.current_dir, root.join("ui"));
+        label(&folder, "Folder contents", 200.0);
+        label(&folder, "Latest change", 200.0);
+
+        let row = label(&folder, "wiztree_view.rs", 200.0);
+        let menu = click(&ctx, &mut state, row, PointerButton::Secondary);
+        label(&menu, "Copy path", 0.0);
+        assert_eq!(state.current_dir, root.join("ui"));
+        frame(&ctx, &mut state, vec![Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }]);
+        let output = frame(&ctx, &mut state, Vec::new());
+        let up = label(&output, "‹ Up", 0.0);
+        let map = click(&ctx, &mut state, up, PointerButton::Primary);
+        assert_eq!(state.current_dir, root);
+        label(&map, "ui", 320.0);
+    }
+
+    #[test]
+    fn rescan_keeps_the_current_folder_and_a_disconnected_scan_ends() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut state = WizTreeViewState::new();
+        state.target_root.clone_from(&root);
+        state.current_dir = root.join("ui");
+        let (tx, rx) = mpsc::channel();
+        let tree = cleaner::scan_disk_tree(&root, Default::default(), Default::default()).unwrap();
+        tx.send(Ok(tree)).unwrap();
+        state.scan_job = Some(DiskScanJob {
+            root: root.clone(),
+            progress: Default::default(),
+            cancel: Default::default(),
+            rx,
+        });
+        let ctx = Context::default();
+        assert!(matches!(state.poll_scan(&ctx), Some(WizTreeFeedback::Success(_))));
+        assert_eq!(state.current_dir, root.join("ui"));
+        let (tx, rx) = mpsc::channel();
+        drop(tx);
+        state.scan_job = Some(DiskScanJob {
+            root,
+            progress: Default::default(),
+            cancel: Default::default(),
+            rx,
+        });
+        assert!(matches!(state.poll_scan(&ctx), Some(WizTreeFeedback::Error(_))));
+        assert!(!state.is_scanning());
+        assert!(state.has_tree());
     }
 
     #[test]

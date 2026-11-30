@@ -173,6 +173,10 @@ pub struct CleanCategory {
     pub size_bytes: u64,
     /// Total number of files discovered during scan.
     pub file_count: u64,
+    /// Estimated logical bytes by drive root. Native caches without a known drive stay unassigned.
+    pub volume_bytes: Vec<(String, u64)>,
+    /// Scanner limitation or error specific to this category.
+    pub scan_note: Option<String>,
     /// Largest files/subfolders inside this category for inline preview before cleaning.
     pub top_items: Vec<CleanFileSample>,
     /// `false` = Safe (checked by default); `true` = Advanced / Developer cache (unchecked by default).
@@ -192,6 +196,24 @@ pub struct CleanExecutionResult {
     pub skipped_files: u64,
     pub duration_ms: u64,
     pub notes: Vec<String>,
+    pub system_space: Option<VolumeSpaceChange>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VolumeSpaceChange {
+    pub root: String,
+    pub before: u64,
+    pub after: u64,
+}
+
+impl VolumeSpaceChange {
+    pub fn free_space_change(&self) -> String {
+        match self.after.cmp(&self.before) {
+            std::cmp::Ordering::Greater => format!("+{}", format_bytes(self.after - self.before)),
+            std::cmp::Ordering::Less => format!("−{}", format_bytes(self.before - self.after)),
+            std::cmp::Ordering::Equal => format_bytes(0),
+        }
+    }
 }
 
 /// High-level file category used for WizTree-style color coding and extension breakdowns.

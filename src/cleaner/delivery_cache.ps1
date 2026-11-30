@@ -1,4 +1,5 @@
 $ErrorActionPreference = 'Stop'
+Import-Module (Join-Path $PSHOME 'Modules\DeliveryOptimization\DeliveryOptimization.psd1')
 $cache = @(Get-DeliveryOptimizationStatus | Where-Object {
     $_.FileId -and $_.IsPinned -eq $false -and $_.FileSizeInCache -gt 0 -and
     $_.Status -in @('Complete', 'Caching')

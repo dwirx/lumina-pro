@@ -491,6 +491,9 @@ impl BrightnessApp {
         }
         let mut cleaner_tab = CleanerTab::new();
         cleaner_tab.set_initial_view(initial_sub_view, initial_scan_path);
+        if chosen_tab.is_some_and(|tab| tab.trim().eq_ignore_ascii_case("system-cleanup")) {
+            cleaner_tab.open_system_cleanup();
+        }
         let network_applications = chosen_tab.is_some_and(|value| {
             value
                 .trim()
@@ -2125,7 +2128,10 @@ fn parse_initial_tab(raw: Option<&str>) -> (ActiveTab, CleanerSubView, Option<Pa
         (ActiveTab::Apps, CleanerSubView::JunkCleaner, None)
     } else if val.eq_ignore_ascii_case("optimize") {
         (ActiveTab::Optimize, CleanerSubView::JunkCleaner, None)
-    } else if val.eq_ignore_ascii_case("cleaner") || val.eq_ignore_ascii_case("clean") {
+    } else if val.eq_ignore_ascii_case("cleaner")
+        || val.eq_ignore_ascii_case("clean")
+        || val.eq_ignore_ascii_case("system-cleanup")
+    {
         (ActiveTab::DiskCleaner, CleanerSubView::JunkCleaner, None)
     } else if val.eq_ignore_ascii_case("explorer")
         || val.eq_ignore_ascii_case("wiztree")
@@ -2327,6 +2333,7 @@ mod tests {
     fn parse_initial_tab_supports_workspaces_and_legacy_aliases() {
         for (name, tab) in [
             ("Clean", ActiveTab::DiskCleaner),
+            ("System-Cleanup", ActiveTab::DiskCleaner),
             ("Apps", ActiveTab::Apps),
             ("Optimize", ActiveTab::Optimize),
             ("Analyze", ActiveTab::Analyze),

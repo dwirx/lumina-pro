@@ -9,9 +9,17 @@ pub(super) struct CacheReport {
 
 #[cfg(windows)]
 pub(super) fn delivery_cache(clean: bool) -> Result<CacheReport, CleanerError> {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+
+    let powershell =
+        super::drives::windows_system_directory()?.join(r"WindowsPowerShell\v1.0\powershell.exe");
     let action = if clean { "$true" } else { "$false" };
     let script = format!("$clean = {action}\n{}", include_str!("delivery_cache.ps1"));
-    let output = crate::backend::tools::hidden_command("powershell.exe")
+    let output = Command::new(powershell)
+        .creation_flags(CREATE_NO_WINDOW.0)
+        .stdin(Stdio::null())
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])
         .output()
         .map_err(|error| CleanerError::Io(format!("Delivery Optimization: {error}")))?;

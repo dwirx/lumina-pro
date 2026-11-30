@@ -940,6 +940,8 @@ pub fn clean_ai_tools(
             paths: target.paths.clone(),
             size_bytes: target.bytes,
             file_count: target.files,
+            volume_bytes: Vec::new(),
+            scan_note: None,
             top_items: Vec::new(),
             is_advanced: !target.default_selected,
             is_recycle_bin: false,

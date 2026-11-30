@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,12 +10,12 @@ use crate::cleaner::cache_catalog::{
     browser_paths, child_directories, desktop_paths, is_local_absolute, is_plain_path,
     supported_locations,
 };
-use crate::cleaner::drives::{drive_free_bytes, is_elevated};
+use crate::cleaner::drives::{drive_free_bytes, is_elevated, system_volume, volume_root};
 use crate::cleaner::scanner::{
     find_matching_files, merge_top_samples, normalize_display_path, scan_path_stats_with_samples,
 };
 use crate::types::{
-    format_bytes, CleanCategory, CleanExecutionResult, CleanFileSample, CleanGroup, CleanerError,
+    CleanCategory, CleanExecutionResult, CleanFileSample, CleanGroup, CleanerError, VolumeSpaceChange,
 };
 
 const TOP_ITEMS_PER_CATEGORY: usize = 25;
@@ -41,9 +41,14 @@ pub(super) fn env_path(var: &str) -> Option<PathBuf> {
 }
 
 fn system_root() -> PathBuf {
-    env_path("SystemRoot")
-        .or_else(|| env_path("WINDIR"))
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+    #[cfg(windows)]
+    if let Some(root) = super::drives::windows_system_directory()
+        .ok()
+        .and_then(|system| system.parent().map(Path::to_path_buf))
+    {
+        return root;
+    }
+    PathBuf::from(r"C:\Windows")
 }
 
 fn program_data() -> PathBuf {
@@ -493,7 +498,7 @@ fn discover_category_specs() -> Vec<CategorySpec> {
         CategorySpec {
             id: "recycle-bin",
             name: "Recycle Bin",
-            description: "Files in the Windows Recycle Bin. Emptying the bin permanently removes them.",
+            description: "Files in the Windows Recycle Bin across all drives. Emptying the bin permanently removes them.",
             group: CleanGroup::WindowsSystem,
             open_path: PathBuf::from("shell:RecycleBinFolder"),
             paths: Vec::new(),
@@ -760,33 +765,15 @@ pub fn supported_cache_locations() -> usize {
     supported_locations()
 }
 
-/// Open Microsoft's Delivery Optimization cleanup workflow without requesting elevation.
+/// Open Windows Disk Cleanup on the Windows drive.
 #[cfg(windows)]
-pub fn open_delivery_cleanup() -> Result<(), CleanerError> {
-    use std::ffi::OsString;
-    use std::os::windows::ffi::OsStringExt;
-    use std::path::{Component, Prefix};
+pub fn open_windows_disk_cleanup() -> Result<(), CleanerError> {
     use std::process::Command;
-    use windows::Win32::System::Com::CoTaskMemFree;
-    use windows::Win32::UI::Shell::{FOLDERID_System, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
 
-    let system = unsafe {
-        let wide =
-            SHGetKnownFolderPath(&FOLDERID_System, KF_FLAG_DEFAULT, None).map_err(|error| {
-                CleanerError::Io(format!(
-                    "Could not resolve the Windows system folder: {error}"
-                ))
-            })?;
-        let path = PathBuf::from(OsString::from_wide(wide.as_wide()));
-        CoTaskMemFree(Some(wide.0.cast()));
-        path
-    };
-
+    let system = super::drives::windows_system_directory()?;
     let mut command = Command::new(system.join("cleanmgr.exe"));
-    if let Some(Component::Prefix(prefix)) = system.components().next() {
-        if let Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) = prefix.kind() {
-            command.arg("/d").arg(char::from(letter).to_string());
-        }
+    if let Some(root) = volume_root(&system) {
+        command.arg("/d").arg(&root[..1]);
     }
     command
         .spawn()
@@ -795,7 +782,7 @@ pub fn open_delivery_cleanup() -> Result<(), CleanerError> {
 }
 
 #[cfg(not(windows))]
-pub fn open_delivery_cleanup() -> Result<(), CleanerError> {
+pub fn open_windows_disk_cleanup() -> Result<(), CleanerError> {
     Err(CleanerError::Io(
         "Disk Cleanup is available on Windows.".into(),
     ))
@@ -803,7 +790,7 @@ pub fn open_delivery_cleanup() -> Result<(), CleanerError> {
 
 /// Queries total Recycle Bin size (bytes) and item count via `SHQueryRecycleBinW`.
 #[cfg(windows)]
-fn query_recycle_bin() -> (u64, u64) {
+fn query_recycle_bin() -> Result<(u64, u64), CleanerError> {
     use windows::core::PCWSTR;
     use windows::Win32::UI::Shell::{SHQueryRecycleBinW, SHQUERYRBINFO};
 
@@ -813,16 +800,14 @@ fn query_recycle_bin() -> (u64, u64) {
         i64NumItems: 0,
     };
 
-    if unsafe { SHQueryRecycleBinW(PCWSTR::null(), &mut info) }.is_ok() {
-        (info.i64Size.max(0) as u64, info.i64NumItems.max(0) as u64)
-    } else {
-        (0, 0)
-    }
+    unsafe { SHQueryRecycleBinW(PCWSTR::null(), &mut info) }
+        .map_err(|error| CleanerError::Io(format!("Could not read the Recycle Bin: {error}")))?;
+    Ok((info.i64Size.max(0) as u64, info.i64NumItems.max(0) as u64))
 }
 
 #[cfg(not(windows))]
-fn query_recycle_bin() -> (u64, u64) {
-    (0, 0)
+fn query_recycle_bin() -> Result<(u64, u64), CleanerError> {
+    Ok((0, 0))
 }
 
 /// Empties the Windows Recycle Bin silently via `SHEmptyRecycleBinW`.
@@ -834,7 +819,10 @@ fn empty_recycle_bin(dry_run: bool) -> (u64, u64, u64, Option<String>) {
         SHEmptyRecycleBinW, SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHERB_NOSOUND,
     };
 
-    let (before_bytes, before_items) = query_recycle_bin();
+    let (before_bytes, before_items) = match query_recycle_bin() {
+        Ok(counts) => counts,
+        Err(error) => return (0, 0, 1, Some(error.to_string())),
+    };
     if before_bytes == 0 && before_items == 0 {
         return (0, 0, 0, None);
     }
@@ -845,7 +833,10 @@ fn empty_recycle_bin(dry_run: bool) -> (u64, u64, u64, Option<String>) {
     let flags = SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND;
     match unsafe { SHEmptyRecycleBinW(HWND::default(), PCWSTR::null(), flags) } {
         Ok(()) => {
-            let (after_bytes, after_items) = query_recycle_bin();
+            let (after_bytes, after_items) = match query_recycle_bin() {
+                Ok(counts) => counts,
+                Err(error) => return (0, 0, 1, Some(format!("Windows completed the Recycle Bin action. Final counts are unavailable. {error}"))),
+            };
             let freed = before_bytes.saturating_sub(after_bytes);
             let removed = before_items.saturating_sub(after_items);
             (freed, removed, after_items, None)
@@ -875,14 +866,24 @@ pub fn scan_clean_categories(cancel: Option<&AtomicBool>) -> Vec<CleanCategory> 
             spec.paths
                 .retain(|path| !is_protected_root(path) && is_plain_path(path));
             spec.paths = dedup_nested_paths(spec.paths);
+            let mut volume_bytes = Vec::new();
+            let mut scan_note = None;
             let (size_bytes, file_count, top_items) =
                 if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                     (0, 0, Vec::new())
                 } else if spec.id == DELIVERY_ID {
-                    let report = super::delivery::delivery_cache(false).unwrap_or_default();
-                    (report.bytes, report.files, Vec::new())
+                    match super::delivery::delivery_cache(false) {
+                        Ok(report) => (report.bytes, report.files, Vec::new()),
+                        Err(error) => {
+                            scan_note = Some(error.to_string());
+                            (0, 0, Vec::new())
+                        }
+                    }
                 } else if spec.is_recycle_bin {
-                    let (b, c) = query_recycle_bin();
+                    let (b, c) = query_recycle_bin().unwrap_or_else(|error| {
+                        scan_note = Some(error.to_string());
+                        (0, 0)
+                    });
                     let samples = if b > 0 || c > 0 {
                         vec![CleanFileSample {
                             name: format!("Recycle Bin ({c} items)"),
@@ -895,19 +896,22 @@ pub fn scan_clean_categories(cancel: Option<&AtomicBool>) -> Vec<CleanCategory> 
                     };
                     (b, c, samples)
                 } else {
-                    spec.paths
-                        .par_iter()
-                        .map(|p| scan_path_stats_with_samples(p, TOP_ITEMS_PER_CATEGORY, cancel))
-                        .reduce(
-                            || (0, 0, Vec::new()),
-                            |(b1, f1, s1), (b2, f2, s2)| {
-                                (
-                                    b1.saturating_add(b2),
-                                    f1.saturating_add(f2),
-                                    merge_top_samples(s1, s2, TOP_ITEMS_PER_CATEGORY),
-                                )
-                            },
-                        )
+                    let mut by_volume = BTreeMap::<_, Vec<_>>::new();
+                    for path in &spec.paths {
+                        by_volume.entry(volume_root(path)).or_default().push(path);
+                    }
+                    let mut totals = (0, 0, Vec::new());
+                    for (root, paths) in by_volume {
+                        let stats = paths
+                            .par_iter()
+                            .map(|path| scan_path_stats_with_samples(path, TOP_ITEMS_PER_CATEGORY, cancel))
+                            .reduce(|| (0, 0, Vec::new()), merge_scan_stats);
+                        if let Some(root) = root.filter(|_| stats.0 > 0) {
+                            volume_bytes.push((root, stats.0));
+                        }
+                        totals = merge_scan_stats(totals, stats);
+                    }
+                    totals
                 };
 
             CleanCategory {
@@ -919,6 +923,8 @@ pub fn scan_clean_categories(cancel: Option<&AtomicBool>) -> Vec<CleanCategory> 
                 paths: spec.paths,
                 size_bytes,
                 file_count,
+                volume_bytes,
+                scan_note,
                 top_items,
                 is_advanced: spec.is_advanced,
                 is_recycle_bin: spec.is_recycle_bin,
@@ -926,6 +932,34 @@ pub fn scan_clean_categories(cancel: Option<&AtomicBool>) -> Vec<CleanCategory> 
             }
         })
         .collect()
+}
+
+fn merge_scan_stats(
+    (bytes, files, samples): (u64, u64, Vec<CleanFileSample>),
+    (more_bytes, more_files, more_samples): (u64, u64, Vec<CleanFileSample>),
+) -> (u64, u64, Vec<CleanFileSample>) {
+    (
+        bytes.saturating_add(more_bytes),
+        files.saturating_add(more_files),
+        merge_top_samples(samples, more_samples, TOP_ITEMS_PER_CATEGORY),
+    )
+}
+
+pub(crate) fn volume_estimates<'a>(
+    categories: impl IntoIterator<Item = &'a CleanCategory>,
+) -> (BTreeMap<String, u64>, u64) {
+    let mut volumes = BTreeMap::<String, u64>::new();
+    let mut unassigned = 0u64;
+    for category in categories {
+        let mut assigned = 0u64;
+        for (root, bytes) in &category.volume_bytes {
+            let total = volumes.entry(root.clone()).or_default();
+            *total = total.saturating_add(*bytes);
+            assigned = assigned.saturating_add(*bytes);
+        }
+        unassigned = unassigned.saturating_add(category.size_bytes.saturating_sub(assigned));
+    }
+    (volumes, unassigned)
 }
 
 /// Safety rail: refuses to ever delete or recycle critical top-level Windows roots
@@ -1080,6 +1114,8 @@ pub fn clean_categories(
     }
     let include_recycle = chosen.iter().any(|c| c.is_recycle_bin);
     let include_delivery = chosen.iter().any(|c| c.id == DELIVERY_ID);
+    let system_before = (!dry_run).then(system_volume).flatten()
+        .and_then(|root| drive_free_bytes(&root).map(|before| (root, before)));
 
     let mut rules = HashMap::new();
     let mut target_paths = Vec::new();
@@ -1148,11 +1184,10 @@ pub fn clean_categories(
         notes.push("Some in-use, inaccessible or redirected items were skipped.".to_string());
     }
 
-    if !dry_run {
-        if let Some(free) = drive_free_bytes("C:\\") {
-            notes.push(format!("Drive C:\\ now has {} free.", format_bytes(free)));
-        }
-    }
+    let system_space = system_before.and_then(|(root, before)| {
+        let after = drive_free_bytes(&root)?;
+        Some(VolumeSpaceChange { root, before, after })
+    });
 
     CleanExecutionResult {
         freed_bytes: total.freed_bytes,
@@ -1161,6 +1196,7 @@ pub fn clean_categories(
         skipped_files: total.skipped_files,
         duration_ms: started.elapsed().as_millis() as u64,
         notes,
+        system_space,
     }
 }
 
@@ -1886,6 +1922,8 @@ mod tests {
             paths: vec![root.clone()],
             size_bytes: 2000,
             file_count: 2,
+            volume_bytes: Vec::new(),
+            scan_note: None,
             top_items: Vec::new(),
             is_advanced: false,
             is_recycle_bin: false,
@@ -1939,6 +1977,8 @@ mod tests {
             paths: vec![root.clone()],
             size_bytes: 4000,
             file_count: 2,
+            volume_bytes: Vec::new(),
+            scan_note: None,
             top_items: Vec::new(),
             is_advanced: false,
             is_recycle_bin: false,
@@ -1978,6 +2018,8 @@ mod tests {
             paths: vec![root.clone()],
             size_bytes: 256,
             file_count: 1,
+            volume_bytes: Vec::new(),
+            scan_note: None,
             top_items: Vec::new(),
             is_advanced: true,
             is_recycle_bin: false,

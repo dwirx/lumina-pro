@@ -108,6 +108,8 @@ Open **Clean** to scan supported locations for the current installation. The cat
 - Check individual categories or use **Select all**. When a search is active, **Select results** changes the matching categories. **Selection** offers optional **Temporary files** and **All available** modes that apply after Analyze. Editing a checkbox switches to **Manual** and carries your choices into the next scan.
 - Expand a category to see its largest file samples and browse its target paths. Use **Dry Run** to check cleanup candidates or choose **Clean Selected** and confirm. The cleaner skips files it cannot open exclusively and rejects junctions and reparse points.
 - Review offline content, developer caches, and the Recycle Bin before confirming. Windows system Temp, crash dumps, and NVIDIA installer packages require administrator rights.
+- **By drive** separates estimated cleanup bytes by volume. Windows-managed caches with an unknown location appear separately. The cleanup report records the observed change in free space on the Windows drive separately from the logical size of removed files.
+- **System Cleanup** analyzes the Windows component store (WinSxS) through DISM and displays Windows’ cleanup recommendation. Component cleanup requires Administrator and explicit confirmation. Use **Open Windows Disk Cleanup** to review additional options Windows makes available, such as previous installations.
 - **Delivery Optimization Cache** previews completed, unpinned downloads and uses the Windows cleanup cmdlet when Lumina is elevated. **More → Delivery Optimization…** opens Windows Disk Cleanup.
 - **Developer Cleanup** filters the checklist to package stores, download caches, IDE indexes and cached extension packages. It includes pnpm, Yarn, Bun, pip, Go, Cargo, rustup, NuGet, Visual Studio, VS Code, Cursor, JetBrains, Google Cloud CLI logs, Hex, Haskell Stack, and Opam.
 - **Old Downloaded MSI Installers** checks known updater staging folders for downloads aged at least 30 days. **Older Scoop AI App Versions** checks supported apps with a verified active version. **More → Uninstalled App Leftovers…** opens the app-specific cleanup list.
@@ -118,7 +120,7 @@ Open **Clean → Project Purge**, browse to a project or workspace, and choose *
 
 ### 4. WizTree Pro Disk Analyzer & Treemap
 
-- Select a drive and choose **Map selected drive**. Use **This folder** or **Largest files** beside the treemap, or switch to **Detailed tables**. Explicit CLI folder targets begin scanning immediately.
+- Select a drive and choose **Map selected drive**. Click a folder tile or sidebar row to browse its contents by size. Use the breadcrumb or **Up** to return to the map, and choose **Largest files** for the biggest files in the scan. Right-click an item for Explorer, path copying, and Recycle Bin actions. Open **Detailed tables** for file-type and extension analysis.
 
 
 Built for maximum Windows scanning speed and visual clarity:
