@@ -13,7 +13,7 @@ A fast, standalone, native **Windows 10/11 desktop & CLI utility written in Rust
 4. **Analyze** — System-drive treemap, file search, bulk Recycle Bin moves, and file-use checks through Windows Restart Manager.
 5. **Live System Status** — CPU, GPU, memory, disk I/O, network traffic, battery, and a searchable process list with a compact tray panel.
 6. **Apps** — Installed apps, their registered uninstallers, and reviewable leftovers.
-7. **Optimize** — Windows shell refresh and maintenance with a preview before changes.
+7. **Optimize** — One-click Windows cache refresh and custom maintenance with a review.
 8. **Network Monitor & Speed Test** — Live traffic, 30-day local history, per-app usage, connection details, and internet speed tests.
 
 > **Ringkasan (Bahasa Indonesia):** Utilitas Windows ringan berbasis Rust (1 file `.exe` portable) untuk mengatur kecerahan banyak layar, volume sistem, pembersihan sampah Drive `C:` ala **CCleaner+**, serta analisis ruang disk super cepat ala **WizTree** lengkap dengan **Direct NTFS `$MFT`**, **Treemap interaktif**, tombol **Open Folder**, dan mode **Administrator 1-klik** — tersedia melalui GUI modern maupun CLI.
@@ -158,7 +158,8 @@ Built for maximum Windows scanning speed and visual clarity:
 
 ### 7. Optimize
 
-- Preview and select **Restart Start and Search**, **Refresh icons**, or **Flush DNS**. Restart targets the current Windows session.
+- **Optimize now** refreshes Windows icons and clears the local DNS cache in one click. The result shows each action separately.
+- Open **Customize** to preview and select **Restart Start and Search**, **Refresh icons**, or **Flush DNS**. Restart targets the current Windows session.
 - Broken startup detection is scoped to supported current-user Run entries and Startup shortcuts with a verified missing local target. Lumina creates a backup before changing them.
 - SSD retrim is offered for verified SSD volumes at most once every seven days. The read-only Windows image scan is offered every 30 days. These two operations require an elevated session. The intervals start after Lumina successfully completes each task.
 

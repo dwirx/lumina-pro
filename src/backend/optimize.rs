@@ -43,6 +43,15 @@ pub struct OptimizePlan {
 }
 
 impl OptimizePlan {
+    /// Low-disruption maintenance triggered directly by Quick Optimize.
+    pub fn recommended() -> Self {
+        Self {
+            refresh_icons: true,
+            flush_dns: true,
+            ..Self::default()
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         !self.restart_shell
             && !self.refresh_icons
@@ -90,7 +99,7 @@ pub fn preview() -> Result<OptimizePreview, String> {
 }
 
 #[cfg(not(windows))]
-pub fn execute(_: OptimizePlan, mut report: impl FnMut(OperationResult)) {
+pub fn execute(_: OptimizePlan, _: impl FnMut(&'static str), mut report: impl FnMut(OperationResult)) {
     report(OperationResult::new(
         "Optimize",
         Outcome::Skipped,
@@ -120,7 +129,6 @@ mod native {
         MOVEFILE_WRITE_THROUGH,
     };
     use windows::Win32::System::Com::CoTaskMemFree;
-    use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
     use windows::Win32::System::Threading::{
         CreateMutexW, ReleaseMutex, WaitForSingleObject, CREATE_NO_WINDOW,
     };
@@ -191,7 +199,11 @@ if ($json) { $request = $json | ConvertFrom-Json }
         })
     }
 
-    pub fn execute(plan: OptimizePlan, mut report: impl FnMut(OperationResult)) {
+    pub fn execute(
+        plan: OptimizePlan,
+        mut started: impl FnMut(&'static str),
+        mut report: impl FnMut(OperationResult),
+    ) {
         let _lock = match OptimizeLock::take() {
             Ok(lock) => lock,
             Err(error) => {
@@ -201,6 +213,7 @@ if ($json) { $request = $json | ConvertFrom-Json }
         };
 
         if plan.restart_shell {
+            started("Restarting Start and Search");
             match powershell::<Vec<OperationResult>>(&[RESTART_SHELL], None) {
                 Ok(results) => results.into_iter().for_each(&mut report),
                 Err(error) => report(OperationResult::new(
@@ -211,6 +224,7 @@ if ($json) { $request = $json | ConvertFrom-Json }
             }
         }
         if plan.refresh_icons {
+            started("Refreshing Windows icons");
             unsafe {
                 SHChangeNotify(
                     SHCNE_ASSOCCHANGED,
@@ -226,10 +240,11 @@ if ($json) { $request = $json | ConvertFrom-Json }
             ));
         }
         if plan.flush_dns {
-            let result = powershell::<String>(&[FLUSH_DNS], None);
-            report(operation_result("Refresh DNS cache", result));
+            started("Clearing the DNS cache");
+            report(operation_result("Refresh DNS cache", flush_dns()));
         }
         if !plan.startup.is_empty() {
+            started("Checking selected startup entries");
             match clean_startup(&plan.startup) {
                 Ok(results) => results.into_iter().for_each(&mut report),
                 Err(error) => report(OperationResult::new(
@@ -240,8 +255,40 @@ if ($json) { $request = $json | ConvertFrom-Json }
             }
         }
         if !plan.trim_volumes.is_empty() || plan.check_image {
-            run_maintenance(&plan, &mut report);
+            started("Checking scheduled maintenance");
+            run_maintenance(&plan, &mut started, &mut report);
         }
+    }
+
+    fn flush_dns() -> Result<String, String> {
+        let system = crate::cleaner::windows_system_directory().map_err(|error| error.to_string())?;
+        let output = Command::new(system.join("ipconfig.exe"))
+            .arg("/flushdns")
+            .stdin(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW.0)
+            .output()
+            .map_err(|error| format!("Could not start Windows DNS maintenance. {error}"))?;
+        if output.status.success() {
+            return Ok("Cleared the local Windows DNS cache.".into());
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr
+            .lines()
+            .chain(stdout.lines())
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && *line != "Windows IP Configuration")
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut message = if detail.is_empty() {
+            format!("Windows DNS maintenance returned {}.", output.status)
+        } else {
+            detail.chars().take(400).collect()
+        };
+        if !crate::cleaner::is_elevated() {
+            message.push_str(" Run Optimize as administrator if Windows requires elevation.");
+        }
+        Err(message)
     }
 
     fn operation_result(label: &str, result: Result<String, String>) -> OperationResult {
@@ -306,7 +353,11 @@ if ($json) { $request = $json | ConvertFrom-Json }
         latest.is_none_or(|last| now.saturating_sub(last) >= days * SECONDS_PER_DAY)
     }
 
-    fn run_maintenance(plan: &OptimizePlan, report: &mut impl FnMut(OperationResult)) {
+    fn run_maintenance(
+        plan: &OptimizePlan,
+        started: &mut impl FnMut(&'static str),
+        report: &mut impl FnMut(OperationResult),
+    ) {
         if !crate::cleaner::is_elevated() {
             report(OperationResult::new(
                 "Scheduled maintenance",
@@ -337,6 +388,7 @@ if ($json) { $request = $json | ConvertFrom-Json }
         }
 
         if !plan.trim_volumes.is_empty() {
+            started("Checking and retrimming eligible SSDs");
             match powershell::<StoragePreview>(&[STORAGE_FUNCTIONS, STORAGE_PREVIEW], None) {
                 Ok(data) => {
                     for requested in &plan.trim_volumes {
@@ -386,6 +438,7 @@ if ($json) { $request = $json | ConvertFrom-Json }
         }
         if plan.check_image {
             if due(history.image, now, IMAGE_CHECK_INTERVAL_DAYS) {
+                started("Scanning the Windows image");
                 let result = powershell::<String>(&[SCAN_IMAGE], None);
                 if result.is_ok() {
                     history.image = Some(unix_now().unwrap_or(now));
@@ -554,12 +607,8 @@ if ($json) { $request = $json | ConvertFrom-Json }
         scripts: &[&str],
         input: Option<&serde_json::Value>,
     ) -> Result<T, String> {
-        let mut system_directory = [0u16; 1024];
-        let count = unsafe { GetSystemDirectoryW(Some(&mut system_directory)) } as usize;
-        if count == 0 || count >= system_directory.len() {
-            return Err("Windows system utilities could not be located.".into());
-        }
-        let shell_directory = PathBuf::from(String::from_utf16_lossy(&system_directory[..count]))
+        let shell_directory = crate::cleaner::windows_system_directory()
+            .map_err(|error| error.to_string())?
             .join("WindowsPowerShell")
             .join("v1.0");
         let script = format!(
@@ -818,11 +867,6 @@ foreach ($group in @(
     $results.Add([pscustomobject]@{ label = $group.label; outcome = $outcome; detail = ($details -join ' ') })
 }
 ConvertTo-Json -InputObject ($results.ToArray()) -Compress
-"#;
-
-    const FLUSH_DNS: &str = r#"
-Clear-DnsClientCache -ErrorAction Stop
-ConvertTo-Json -InputObject 'Windows cleared the DNS client resolver cache.' -Compress
 "#;
 
     const STORAGE_FUNCTIONS: &str = r#"

@@ -23,6 +23,8 @@ mod targets;
 pub use analyze::{file_context, find_file_users, is_analyze_recyclable, recycle_analyze_items};
 pub(crate) use cache_catalog::{is_plain_path, is_reparse};
 pub(crate) use drives::system_volume;
+#[cfg(windows)]
+pub(crate) use drives::windows_system_directory;
 pub(crate) use targets::volume_estimates;
 pub use drives::{
     is_elevated, list_drives, move_to_recycle_bin, open_in_explorer, open_recycle_bin,

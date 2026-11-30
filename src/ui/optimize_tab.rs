@@ -1,8 +1,9 @@
 use std::collections::BTreeSet;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
+use std::time::{Duration, Instant};
 
-use egui::{Align, Context, Frame, Layout, Margin, RichText, Rounding, ScrollArea, Ui};
+use egui::{Context, Frame, Margin, RichText, Rounding, ScrollArea, Ui};
 
 use crate::backend::optimize::{
     self, OperationResult, OptimizePlan, OptimizePreview, Outcome, IMAGE_CHECK_INTERVAL_DAYS,
@@ -14,18 +15,37 @@ use super::theme;
 
 enum WorkerEvent {
     Preview(Result<OptimizePreview, String>),
+    Step(&'static str),
     Report(OperationResult),
     Finished,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RunKind {
+    Quick,
+    Custom,
+}
+
+struct Run {
+    kind: RunKind,
+    started: Instant,
+    elapsed: Option<Duration>,
+    step: &'static str,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum QuickAction {
+    Run,
+    ToggleCustom,
 }
 
 #[derive(Default)]
 pub struct OptimizeTab {
     mercury: Option<egui::TextureHandle>,
-    reviewing: bool,
+    custom_open: bool,
     preview: Option<OptimizePreview>,
     worker: Option<Receiver<WorkerEvent>>,
-    preview_requested: bool,
-    running: bool,
+    run: Option<Run>,
     restart_shell: bool,
     refresh_icons: bool,
     flush_dns: bool,
@@ -42,8 +62,7 @@ impl OptimizeTab {
         if self.worker.is_some() || self.pending_plan.is_some() {
             return;
         }
-        self.reviewing = true;
-        self.preview_requested = true;
+        self.custom_open = true;
         self.preview = None;
         self.selected_startup.clear();
         self.retrim = false;
@@ -64,37 +83,61 @@ impl OptimizeTab {
         }
     }
 
-    fn apply(&mut self, ctx: &Context, plan: OptimizePlan) {
-        self.results.clear();
-        self.error = None;
+    fn apply(&mut self, ctx: &Context, plan: OptimizePlan, kind: RunKind) {
+        if !self.can_act() || plan.is_empty() {
+            return;
+        }
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
         if let Err(error) = thread::Builder::new()
             .name("optimize-work".into())
             .spawn(move || {
-                optimize::execute(plan, |result| {
-                    if result.outcome == Outcome::Completed {
-                        crate::backend::activity::OPTIMIZATIONS
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    }
-                    let _ = tx.send(WorkerEvent::Report(result));
-                    ctx.request_repaint();
-                });
+                optimize::execute(
+                    plan,
+                    |step| {
+                        let _ = tx.send(WorkerEvent::Step(step));
+                        ctx.request_repaint();
+                    },
+                    |result| {
+                        if result.outcome == Outcome::Completed {
+                            crate::backend::activity::OPTIMIZATIONS
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        let _ = tx.send(WorkerEvent::Report(result));
+                        ctx.request_repaint();
+                    },
+                );
                 let _ = tx.send(WorkerEvent::Finished);
                 ctx.request_repaint();
             })
         {
             self.error = Some(format!("Could not start Optimize. {error}"));
         } else {
+            self.error = None;
+            self.results.clear();
             self.worker = Some(rx);
-            self.running = true;
+            self.run = Some(Run {
+                kind,
+                started: Instant::now(),
+                elapsed: None,
+                step: "Starting Optimize",
+            });
         }
+    }
+
+    fn can_act(&self) -> bool {
+        self.worker.is_none() && self.pending_plan.is_none()
     }
 
     fn poll(&mut self, ctx: &Context) {
         while let Some(worker) = &self.worker {
             match worker.try_recv() {
                 Ok(WorkerEvent::Report(result)) => self.results.push(result),
+                Ok(WorkerEvent::Step(step)) => {
+                    if let Some(run) = &mut self.run {
+                        run.step = step;
+                    }
+                }
                 Ok(WorkerEvent::Preview(preview)) => {
                     match preview {
                         Ok(preview) => self.preview = Some(preview),
@@ -103,17 +146,23 @@ impl OptimizeTab {
                     self.worker = None;
                 }
                 Ok(WorkerEvent::Finished) => {
-                    self.running = false;
                     self.worker = None;
-                    self.restart_shell = false;
-                    self.refresh_icons = false;
-                    self.flush_dns = false;
-                    self.refresh(ctx);
+                    if let Some(run) = &mut self.run {
+                        run.elapsed = Some(run.started.elapsed());
+                        if run.kind == RunKind::Custom {
+                            self.restart_shell = false;
+                            self.refresh_icons = false;
+                            self.flush_dns = false;
+                            self.refresh(ctx);
+                        }
+                    }
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
-                    self.running = false;
                     self.worker = None;
+                    if let Some(run) = self.run.as_mut().filter(|run| run.elapsed.is_none()) {
+                        run.elapsed = Some(run.started.elapsed());
+                    }
                     self.error =
                         Some("The Optimize worker closed before returning a result.".into());
                 }
@@ -121,23 +170,8 @@ impl OptimizeTab {
         }
     }
 
-    pub fn on_landing(&self) -> bool {
-        !self.reviewing
-    }
-
-    fn landing(&mut self, ui: &mut Ui) -> bool {
-        let area = ui.max_rect();
-        let scale = (area.height() / 670.0)
-            .min(area.width() / 340.0)
-            .clamp(0.35, 1.0);
-        let diameter = 244.0 * scale;
-        let gap = 65.0 * scale;
-        let button_height = 48.0 * scale;
-        let caption_height = 46.0 * scale;
-        let button_gap = 32.0 * scale;
-        let block_height = diameter + gap + caption_height + button_gap + button_height;
-        let x = area.center().x;
-        let y = area.top() + (area.height() - block_height).max(0.0) * 0.55;
+    fn quick_card(&mut self, ui: &mut Ui) -> Option<QuickAction> {
+        let ready = self.can_act();
         let texture = self.mercury.get_or_insert_with(|| {
             let bitmap = image::load_from_memory(include_bytes!("assets/mercury.png"))
                 .expect("bundled Mercury image")
@@ -151,137 +185,78 @@ impl OptimizeTab {
                 egui::TextureOptions::LINEAR,
             )
         });
-        let planet = egui::Rect::from_center_size(
-            egui::pos2(x, y + diameter * 0.5),
-            egui::Vec2::splat(diameter),
-        );
-        ui.painter().image(
-            texture.id(),
-            planet,
-            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
-            egui::Color32::WHITE,
-        );
-        let serif = egui::FontFamily::Name("clean-serif".into());
-        let family = if ui.fonts(|fonts| fonts.families().contains(&serif)) {
-            serif
-        } else {
-            egui::FontFamily::Proportional
-        };
-        let caption_y = planet.bottom() + gap;
-        for (line, offset) in [
-            ("Closest to the sun, swiftest in flight.", 0.0),
-            (
-                "The lightest touch, and nothing stalls.",
-                caption_height * 0.5,
-            ),
-        ] {
-            ui.painter().text(
-                egui::pos2(x, caption_y + offset),
-                egui::Align2::CENTER_TOP,
-                line,
-                egui::FontId::new((15.0 * scale).max(10.0), family.clone()),
-                theme::TEXT_SECONDARY,
-            );
-        }
-        let button = egui::Rect::from_center_size(
-            egui::pos2(
-                x,
-                caption_y + caption_height + button_gap + button_height * 0.5,
-            ),
-            egui::vec2((236.0 * scale).min(area.width()), button_height),
-        );
-        ui.put(
-            button,
-            egui::Button::new(
-                RichText::new("Optimize")
-                    .strong()
-                    .color(theme::TEXT_PRIMARY),
-            )
-            .fill(theme::ACCENT_SOFT_BG)
-            .stroke(egui::Stroke::new(1.0_f32, theme::ACCENT_BORDER))
-            .rounding(theme::CARD_ROUNDING),
-        )
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text("Preview maintenance actions")
-        .clicked()
+        let mut action = None;
+        Frame::none()
+            .fill(theme::SURFACE_ALT)
+            .stroke(egui::Stroke::new(1.0_f32, theme::AUDIO_BORDER))
+            .rounding(theme::CARD_ROUNDING)
+            .inner_margin(Margin::same(14.0))
+            .show(ui, |ui| {
+                ui.horizontal_top(|ui| {
+                    let size = if ui.available_width() >= 560.0 {
+                        64.0
+                    } else {
+                        46.0
+                    };
+                    ui.add(egui::Image::new((texture.id(), egui::Vec2::splat(size))));
+                    ui.vertical(|ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(RichText::new("Quick Optimize").strong().size(22.0));
+                        ui.label(
+                            RichText::new("Refresh Windows icons and clear the local DNS cache.")
+                                .color(theme::TEXT_SECONDARY),
+                        );
+                        ui.add_space(5.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if theme::action_button(
+                                ui,
+                                "Optimize now",
+                                egui::vec2(126.0, 32.0),
+                                theme::ActionStyle::EmeraldSolid,
+                                ready,
+                            )
+                            .clicked()
+                            {
+                                action = Some(QuickAction::Run);
+                            }
+                            let label = if self.custom_open {
+                                "Hide custom actions"
+                            } else {
+                                "Customize…"
+                            };
+                            if ui.add_enabled(ready, egui::Button::new(label)).clicked() {
+                                action = Some(QuickAction::ToggleCustom);
+                            }
+                        });
+                        if let Some(run) = self.run.as_ref().filter(|run| run.elapsed.is_none()) {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(RichText::new(run.step).color(theme::AUDIO_ACCENT_LIGHT));
+                            });
+                        }
+                    });
+                });
+            });
+        action
     }
 
     pub fn show(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         self.poll(&ctx);
-        if self.on_landing() {
-            if self.landing(ui) {
-                self.refresh(&ctx);
-            }
-            return;
-        }
-        if !self.preview_requested {
-            self.refresh(&ctx);
-        }
-
-        ui.horizontal(|ui| {
-            if ui
-                .add_enabled(
-                    self.worker.is_none() && self.pending_plan.is_none(),
-                    egui::Button::new("Back"),
-                )
-                .clicked()
-            {
-                self.reviewing = false;
-            }
-            ui.heading("Mercury Optimize");
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let action_available = self.worker.is_none() && self.pending_plan.is_none();
-                if ui
-                    .add_enabled(action_available, egui::Button::new("Refresh preview"))
-                    .clicked()
-                {
+        ui.heading("Optimize");
+        ui.add_space(6.0);
+        match self.quick_card(ui) {
+            Some(QuickAction::Run) => self.apply(&ctx, OptimizePlan::recommended(), RunKind::Quick),
+            Some(QuickAction::ToggleCustom) => {
+                self.custom_open = !self.custom_open;
+                if self.custom_open && self.preview.is_none() {
                     self.refresh(&ctx);
                 }
-            });
-        });
-        ui.label(
-            RichText::new("Refresh Windows components and review maintenance that is due.")
-                .color(theme::TEXT_MUTED),
-        );
-        ui.add_space(8.0);
-
-        let busy = self.worker.is_some();
-        if busy {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label(if self.running {
-                    "Applying selected maintenance…"
-                } else {
-                    "Checking available actions…"
-                });
-            });
+            }
+            None => {}
         }
         if let Some(error) = &self.error {
             ui.colored_label(theme::STATUS_ERR, error);
-        }
-
-        if let Some(preview) = &self.preview {
-            let plan = self.selection(preview);
-            let count = usize::from(plan.restart_shell)
-                + usize::from(plan.refresh_icons)
-                + usize::from(plan.flush_dns)
-                + plan.startup.len()
-                + plan.trim_volumes.len()
-                + usize::from(plan.check_image);
-            ui.horizontal_wrapped(|ui| {
-                ui.label(format!("{count} selected"));
-                if ui
-                    .add_enabled(
-                        !busy && self.pending_plan.is_none() && !plan.is_empty(),
-                        egui::Button::new("Review selection"),
-                    )
-                    .clicked()
-                {
-                    self.pending_plan = Some(plan);
-                }
-            });
-            ui.add_space(6.0);
         }
 
         ScrollArea::vertical()
@@ -289,14 +264,61 @@ impl OptimizeTab {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 self.show_results(ui);
-                if self.preview.is_some() {
-                    ui.add_enabled_ui(!busy && self.pending_plan.is_none(), |ui| {
-                        self.show_options(ui)
-                    });
+                if self.custom_open {
+                    self.custom_actions(ui);
                 }
             });
-
         self.confirm(&ctx);
+    }
+
+    fn custom_actions(&mut self, ui: &mut Ui) {
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.strong("Custom maintenance");
+            if ui
+                .add_enabled(self.can_act(), egui::Button::new("Refresh preview"))
+                .clicked()
+            {
+                self.refresh(ui.ctx());
+            }
+            if self
+                .preview
+                .as_ref()
+                .is_some_and(|preview| preview.elevated)
+            {
+                ui.colored_label(theme::CLEANER_ACCENT_LIGHT, "Administrator active");
+            }
+        });
+        let Some(preview) = &self.preview else {
+            if self.worker.is_some() && self.run.as_ref().is_none_or(|run| run.elapsed.is_some()) {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Checking available actions…");
+                });
+            }
+            return;
+        };
+        let plan = self.selection(preview);
+        let count = usize::from(plan.restart_shell)
+            + usize::from(plan.refresh_icons)
+            + usize::from(plan.flush_dns)
+            + plan.startup.len()
+            + plan.trim_volumes.len()
+            + usize::from(plan.check_image);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(format!("{count} selected"));
+            if ui
+                .add_enabled(
+                    self.can_act() && !plan.is_empty(),
+                    egui::Button::new("Review selection"),
+                )
+                .clicked()
+            {
+                self.pending_plan = Some(plan);
+            }
+        });
+        ui.add_space(5.0);
+        ui.add_enabled_ui(self.can_act(), |ui| self.show_options(ui));
     }
 
     fn show_options(&mut self, ui: &mut Ui) {
@@ -372,7 +394,7 @@ impl OptimizeTab {
 
     fn maintenance_options(&mut self, ui: &mut Ui) {
         let Some(preview) = &self.preview else { return };
-        panel(ui).show(ui, |ui| {
+        let open_admin = panel(ui).show(ui, |ui| {
             section_heading(ui, "Scheduled maintenance", theme::draw_drive_icon);
             action_row(
                 ui,
@@ -395,16 +417,20 @@ impl OptimizeTab {
                 ),
                 preview.image_due,
             );
-            if !preview.elevated
+            !preview.elevated
                 && cfg!(windows)
                 && ui.button("Open Optimize as administrator").clicked()
-            {
-                match cleaner::relaunch_as_admin_for_tab(Some("optimize")) {
-                    Ok(()) => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
-                    Err(error) => self.error = Some(error.to_string()),
-                }
-            }
         });
+        if open_admin.inner {
+            self.elevate(ui.ctx());
+        }
+    }
+
+    fn elevate(&mut self, ctx: &Context) {
+        match cleaner::relaunch_as_admin_for_tab(Some("optimize")) {
+            Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Err(error) => self.error = Some(error.to_string()),
+        }
     }
 
     fn selection(&self, preview: &OptimizePreview) -> OptimizePlan {
@@ -437,61 +463,120 @@ impl OptimizeTab {
             .open(&mut open)
             .collapsible(false)
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-            .vscroll(true)
-            .max_height(ctx.screen_rect().height() * 0.75)
-            .resizable(true)
+            .default_width(410.0)
+            .max_width((ctx.screen_rect().width() - 42.0).clamp(0.0, 450.0))
+            .resizable(false)
             .show(ctx, |ui| {
-                if plan.restart_shell {
-                    ui.label("Restart Start and Search for this Windows user");
-                }
-                if plan.refresh_icons {
-                    ui.label("Refresh Windows icon cache");
-                }
-                if plan.flush_dns {
-                    ui.label("Refresh Windows DNS cache");
-                }
-                for entry in &plan.startup {
-                    ui.label(format!("Back up and remove {}", entry.name));
-                }
-                for volume in &plan.trim_volumes {
-                    ui.label(format!("Retrim {} if still due", volume.letter));
-                }
-                if plan.check_image {
-                    ui.label("Scan the Windows image if still due. This can take several minutes.");
-                }
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
+                ScrollArea::vertical()
+                    .max_height((ctx.screen_rect().height() - 170.0).clamp(70.0, 330.0))
+                    .show(ui, |ui| {
+                        if plan.restart_shell {
+                            ui.label("Restart Start and Search for this Windows user");
+                        }
+                        if plan.refresh_icons {
+                            ui.label("Refresh Windows icon cache");
+                        }
+                        if plan.flush_dns {
+                            ui.label("Refresh Windows DNS cache");
+                        }
+                        for entry in &plan.startup {
+                            ui.label(format!("Back up and remove {}", entry.name));
+                        }
+                        for volume in &plan.trim_volumes {
+                            ui.label(format!("Retrim {} if still due", volume.letter));
+                        }
+                        if plan.check_image {
+                            ui.label("Scan the Windows image if still due. This can take several minutes.");
+                        }
+                    });
+                ui.separator();
+                ui.horizontal_wrapped(|ui| {
                     apply = ui.button("Run selected actions").clicked();
                     cancel |= ui.button("Cancel").clicked();
                 });
             });
-        if apply {
-            self.apply(ctx, plan);
+        if apply && open && !cancel {
+            self.apply(ctx, plan, RunKind::Custom);
         } else if open && !cancel {
             self.pending_plan = Some(plan);
         }
     }
 
-    fn show_results(&self, ui: &mut Ui) {
+    fn show_results(&mut self, ui: &mut Ui) {
         if self.results.is_empty() {
             return;
         }
+        let mut counts = [0; 3];
+        for result in &self.results {
+            counts[match result.outcome {
+                Outcome::Completed => 0,
+                Outcome::Skipped => 1,
+                Outcome::Failed => 2,
+            }] += 1;
+        }
+        let mut open_admin = false;
         ui.add_space(8.0);
         panel(ui).show(ui, |ui| {
-            ui.strong("Results");
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                let title = match self.run.as_ref().map(|run| run.kind) {
+                    Some(RunKind::Quick) => "Quick Optimize results",
+                    _ => "Custom maintenance results",
+                };
+                ui.strong(title);
+                if let Some(elapsed) = self.run.as_ref().and_then(|run| run.elapsed) {
+                    ui.weak(format!("{:.1} s", elapsed.as_secs_f32()));
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(theme::STATUS_OK, format!("{} completed", counts[0]));
+                if counts[1] > 0 {
+                    ui.colored_label(theme::ACCENT_LIGHT, format!("{} skipped", counts[1]));
+                }
+                if counts[2] > 0 {
+                    ui.colored_label(theme::STATUS_ERR, format!("{} failed", counts[2]));
+                }
+            });
             for item in &self.results {
+                ui.separator();
                 let (state, color) = match item.outcome {
                     Outcome::Completed => ("Completed", theme::STATUS_OK),
-                    Outcome::Skipped => ("Skipped", theme::TEXT_MUTED),
+                    Outcome::Skipped => ("Skipped", theme::ACCENT_LIGHT),
                     Outcome::Failed => ("Failed", theme::STATUS_ERR),
                 };
                 ui.horizontal_wrapped(|ui| {
                     ui.strong(&item.label);
                     ui.colored_label(color, state);
                 });
-                ui.label(&item.detail);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&item.detail)
+                            .small()
+                            .color(theme::TEXT_SECONDARY),
+                    )
+                    .wrap()
+                    .selectable(true),
+                );
+            }
+            if counts[2] > 0
+                && self
+                    .run
+                    .as_ref()
+                    .is_some_and(|run| run.kind == RunKind::Quick)
+                && cfg!(windows)
+                && !cleaner::is_elevated()
+            {
+                open_admin = ui
+                    .add_enabled(
+                        self.can_act(),
+                        egui::Button::new("Open Optimize as administrator"),
+                    )
+                    .clicked();
             }
         });
+        if open_admin {
+            self.elevate(ui.ctx());
+        }
     }
 }
 
@@ -532,48 +617,117 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mercury_landing_centers_the_caption_and_action_without_starting_maintenance() {
-        let mut tab = OptimizeTab::default();
-        let ctx = Context::default();
-        for (width, height) in [(420.0, 350.0), (720.0, 500.0), (1202.0, 700.0)] {
-            let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(width, height),
-                )),
-                ..Default::default()
-            };
-            let output = ctx.run(input, |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| tab.show(ui));
-            });
-            let labels: Vec<_> = output
-                .shapes
-                .iter()
-                .filter_map(|shape| match &shape.shape {
-                    egui::Shape::Text(text) => {
-                        Some((text.galley.text(), text.pos, text.galley.size()))
-                    }
-                    _ => None,
-                })
-                .collect();
-            assert_eq!(labels.len(), 3);
-            assert_eq!(labels[2].0, "Optimize");
-            for (_, pos, size) in &labels {
-                assert!((pos.x + size.x * 0.5 - width * 0.5).abs() < 2.0);
-                assert!(pos.y + size.y <= height);
-            }
-            assert!(labels
-                .windows(2)
-                .all(|pair| pair[0].1.y + pair[0].2.y < pair[1].1.y));
-            assert!(tab.on_landing() && !tab.preview_requested);
+    fn quick_button_produces_a_direct_run_intent_and_blocks_duplicate_clicks() {
+        use egui::{Event, FullOutput, Modifiers, PointerButton, Pos2, RawInput, Rect, Shape};
+
+        fn frame(
+            ctx: &Context,
+            tab: &mut OptimizeTab,
+            events: Vec<Event>,
+        ) -> (FullOutput, Option<QuickAction>) {
+            let mut intent = None;
+            let output = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(420.0, 510.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        intent = tab.quick_card(ui);
+                    });
+                },
+            );
+            (output, intent)
         }
+
+        fn click(ctx: &Context, tab: &mut OptimizeTab, pos: Pos2) -> Option<QuickAction> {
+            let event = |pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            frame(ctx, tab, vec![Event::PointerMoved(pos), event(true)]);
+            frame(ctx, tab, vec![event(false)]).1
+        }
+
+        let ctx = Context::default();
+        theme::apply_theme(&ctx);
+        let mut tab = OptimizeTab::default();
+        let (first, intent) = frame(&ctx, &mut tab, Vec::new());
+        assert_eq!(intent, None);
+        assert!(tab.can_act());
+        assert!(tab.preview.is_none());
+        let pos = first
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                Shape::Text(text) if text.galley.text() == "Optimize now" => {
+                    Some(text.pos + text.galley.rect.center().to_vec2())
+                }
+                _ => None,
+            })
+            .expect("the default dashboard offers Optimize now");
+        assert_eq!(click(&ctx, &mut tab, pos), Some(QuickAction::Run));
+        let (_tx, rx) = mpsc::channel();
+        tab.worker = Some(rx);
+        frame(&ctx, &mut tab, Vec::new());
+        assert_eq!(click(&ctx, &mut tab, pos), None);
+    }
+
+    #[test]
+    fn quick_plan_only_refreshes_icons_and_dns() {
+        let plan = OptimizePlan::recommended();
+        assert!(plan.refresh_icons && plan.flush_dns);
+        assert!(!plan.restart_shell && !plan.check_image);
+        assert!(plan.startup.is_empty() && plan.trim_volumes.is_empty());
+    }
+
+    #[test]
+    fn quick_run_preserves_custom_selections_and_partial_results() {
+        let (tx, rx) = mpsc::channel();
+        let mut tab = OptimizeTab {
+            custom_open: true,
+            restart_shell: true,
+            worker: Some(rx),
+            run: Some(Run {
+                kind: RunKind::Quick,
+                started: Instant::now(),
+                elapsed: None,
+                step: "Starting Optimize",
+            }),
+            ..Default::default()
+        };
+        let ctx = Context::default();
+        tx.send(WorkerEvent::Step("Clearing the DNS cache"))
+            .unwrap();
+        tab.poll(&ctx);
+        assert_eq!(tab.run.as_ref().unwrap().step, "Clearing the DNS cache");
+        for (label, outcome) in [
+            ("Refresh icon cache", Outcome::Completed),
+            ("Refresh DNS cache", Outcome::Failed),
+        ] {
+            tx.send(WorkerEvent::Report(OperationResult {
+                label: label.into(),
+                outcome,
+                detail: "Example result".into(),
+            }))
+            .unwrap();
+        }
+        tx.send(WorkerEvent::Finished).unwrap();
+        tab.poll(&ctx);
+        assert!(tab.can_act());
+        assert!(tab.custom_open && tab.restart_shell);
+        assert!(tab.run.as_ref().unwrap().elapsed.is_some());
+        assert_eq!(tab.results.len(), 2);
+        assert!(tab.results[1].outcome == Outcome::Failed);
     }
 
     #[test]
     fn optimize_sections_fit_narrow_and_wide_windows() {
         let mut tab = OptimizeTab {
-            reviewing: true,
-            preview_requested: true,
+            custom_open: true,
             preview: Some(OptimizePreview {
                 elevated: false,
                 backup_directory: None,
@@ -587,6 +741,7 @@ mod tests {
             ..Default::default()
         };
         let ctx = Context::default();
+        theme::apply_theme(&ctx);
         for width in [420.0, 720.0, 900.0, 1200.0] {
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(

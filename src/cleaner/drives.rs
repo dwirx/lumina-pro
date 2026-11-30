@@ -140,7 +140,7 @@ pub fn list_drives() -> Vec<DriveInfo> {
 }
 
 #[cfg(windows)]
-pub(super) fn windows_system_directory() -> Result<PathBuf, CleanerError> {
+pub(crate) fn windows_system_directory() -> Result<PathBuf, CleanerError> {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
     use windows::Win32::System::SystemInformation::GetSystemDirectoryW;

@@ -6,6 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.0-beta.10] - 2026-12-01
+
+### Added
+
+- **Optimize now** refreshes Windows icons and clears the local DNS cache in one click. The panel shows the current step, duration, and individual results, including partial success.
+
+### Changed
+
+- The Optimize dashboard opens directly on Quick Optimize. **Customize** opens the preview and confirmation for Start and Search, startup entries, SSD retrim, and Windows image checks.
+- DNS refresh uses Windows’ built-in `ipconfig.exe` and reports errors returned by Windows.
+
+### Fixed
+
+- Quick Optimize preserves custom selections and prevents a second run from starting while an action is in progress.
+
 ## [0.2.0-beta.9] - 2026-11-30
 
 ### Added
