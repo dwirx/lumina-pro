@@ -196,7 +196,7 @@ fn fingerprint(
     }
     if mode == Mode::Video {
         let frames: Vec<_> = bytes
-            .chunks_exact(FRAME_BYTES)
+            .as_chunks::<FRAME_BYTES>().0.iter()
             .map(|frame| {
                 let range = frame.iter().max()? - frame.iter().min()?;
                 (range >= 24).then(|| video_frame(frame))
@@ -239,7 +239,7 @@ fn video_frame(gray: &[u8]) -> VideoFrame {
         })
     });
     let mut rows = [[0.0; 8]; FRAME_SIDE];
-    for (row, data) in rows.iter_mut().zip(gray.chunks_exact(FRAME_SIDE)) {
+    for (row, data) in rows.iter_mut().zip(gray.as_chunks::<FRAME_SIDE>().0.iter()) {
         for (coefficient, weights) in row.iter_mut().zip(cosines) {
             *coefficient = data
                 .iter()
@@ -288,7 +288,7 @@ fn audio_fingerprint(bytes: &[u8]) -> Vec<Option<u32>> {
             break;
         }
         let mut samples = [0.0; WINDOW];
-        for ((output, sample), taper) in samples.iter_mut().zip(chunk.chunks_exact(2)).zip(window) {
+        for ((output, sample), taper) in samples.iter_mut().zip(chunk.as_chunks::<2>().0.iter()).zip(window) {
             *output = f64::from(i16::from_le_bytes([sample[0], sample[1]])) * taper;
         }
         if samples.iter().map(|v| v.abs()).sum::<f64>() < WINDOW as f64 * 24.0 {

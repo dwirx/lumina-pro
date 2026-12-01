@@ -229,7 +229,7 @@ impl ChargingPanel {
 fn card(ui: &mut Ui, content: impl FnOnce(&mut Ui)) {
     Frame::none()
         .fill(theme::CARD_BG)
-        .stroke(Stroke::new(1.0, theme::BORDER))
+        .stroke(Stroke::new(1.0_f32, theme::BORDER))
         .rounding(theme::CARD_ROUNDING)
         .inner_margin(Margin::same(12.0))
         .show(ui, |ui| {
@@ -426,7 +426,7 @@ fn power_icon(ui: &mut Ui, connected: bool, phase: Option<f32>) {
         painter.circle_stroke(
             rect.center(),
             7.0 + 8.0 * phase,
-            Stroke::new(1.2, color.gamma_multiply((1.0 - phase) * 0.75)),
+            Stroke::new(1.2_f32, color.gamma_multiply((1.0 - phase) * 0.75)),
         );
     }
     let center = rect.center();
@@ -440,7 +440,7 @@ fn power_icon(ui: &mut Ui, connected: bool, phase: Option<f32>) {
         (vec2(0.0, 3.0), vec2(0.0, 7.0)),
     ];
     for (start, end) in segments {
-        painter.line_segment([center + start, center + end], Stroke::new(1.6, color));
+        painter.line_segment([center + start, center + end], Stroke::new(1.6_f32, color));
     }
 }
 
@@ -481,7 +481,7 @@ fn power_chart(ui: &mut Ui, snapshot: &Snapshot) {
     if let Some(&tip) = points.last() {
         painter.circle_filled(tip, 2.5, ACCENT);
     }
-    painter.add(egui::Shape::line(points, Stroke::new(1.5, ACCENT)));
+    painter.add(egui::Shape::line(points, Stroke::new(1.5_f32, ACCENT)));
 }
 
 fn cost_card(ui: &mut Ui, title: &str, totals: Totals) {

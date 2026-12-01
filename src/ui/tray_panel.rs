@@ -97,7 +97,7 @@ impl StatusTab {
                             dot.center(),
                             2.5 + 3.0 * phase,
                             Stroke::new(
-                                1.0,
+                                1.0_f32,
                                 theme::CLEANER_ACCENT_LIGHT.gamma_multiply(1.0 - phase),
                             ),
                         );
