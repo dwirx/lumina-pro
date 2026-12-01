@@ -6,6 +6,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.0-beta.11] - 2026-12-01
+
+### Added
+
+- Charging Cost tracks AC energy and cost in rupiah, including when the battery is idle. It supports PLN household presets, wattmeter calibration, and live readings from compatible Shelly power meters.
+- The tray shows watts, the reading source, and today's cost. The tray panel and Floating Bar have drag handles and remember their positions across restarts.
+- SQLite preserves tariffs, daily charging history, and the last AC session. The Data tab exports and restores JSON backups and clears charging history after confirmation.
+- Local Storage shows scan history and operation logs, plus a storage inventory for AI models, caches, and other disk usage.
+- Analyze includes a File Finder for exact duplicates, similar media, large and old files, empty folders, and broken shortcuts.
+
+### Changed
+
+- Expanded cleanup coverage for developer tools, AI applications, and desktop software, and refined storage review and cleanup layouts.
+- Charging Cost shows a recent-power chart, session totals, and animated recording indicators.
+
+### Fixed
+
+- Charging totals account for AC transitions and exclude time spent suspended. An invalid backup leaves saved charging data intact.
+
 ## [0.2.0-beta.10] - 2026-12-01
 
 ### Added

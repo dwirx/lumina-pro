@@ -35,6 +35,16 @@ pub(crate) fn strip_extended_prefix(path: &Path) -> PathBuf {
 /// sorted with `C:\` first, then fixed drives, then other drives alphabetically.
 #[cfg(windows)]
 pub fn list_drives() -> Vec<DriveInfo> {
+    list_drives_impl(false)
+}
+
+#[cfg(windows)]
+pub(super) fn list_fixed_drives() -> Vec<DriveInfo> {
+    list_drives_impl(true)
+}
+
+#[cfg(windows)]
+fn list_drives_impl(fixed_only: bool) -> Vec<DriveInfo> {
     use windows::core::PCWSTR;
     use windows::Win32::Storage::FileSystem::{
         GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDriveStringsW, GetVolumeInformationW,
@@ -57,6 +67,9 @@ pub fn list_drives() -> Vec<DriveInfo> {
         let pcw = PCWSTR(root_w.as_ptr());
 
         let dtype = unsafe { GetDriveTypeW(pcw) };
+        if fixed_only && dtype != DRIVE_FIXED {
+            continue;
+        }
         let (drive_type, default_label) = match dtype {
             DRIVE_FIXED => ("Fixed", "Local Disk"),
             DRIVE_REMOVABLE => ("Removable", "Removable Disk"),
@@ -136,6 +149,11 @@ pub fn list_drives() -> Vec<DriveInfo> {
 
 #[cfg(not(windows))]
 pub fn list_drives() -> Vec<DriveInfo> {
+    Vec::new()
+}
+
+#[cfg(not(windows))]
+pub(super) fn list_fixed_drives() -> Vec<DriveInfo> {
     Vec::new()
 }
 

@@ -715,6 +715,7 @@ pub fn action_button(
     style: ActionStyle,
     enabled: bool,
 ) -> Response {
+    let enabled = enabled && ui.is_enabled();
     let sense = if enabled {
         Sense::click()
     } else {
@@ -726,6 +727,7 @@ pub fn action_button(
     } else {
         response
     };
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
 
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
@@ -782,6 +784,7 @@ pub fn action_button(
 
         let rounding = Rounding::same(7.0);
         painter.rect_filled(rect, rounding, bg);
+        let border = if enabled && response.has_focus() { AUDIO_ACCENT_LIGHT } else { border };
         painter.rect_stroke(rect, rounding, Stroke::new(1.0_f32, border));
         painter.text(
             rect.center(),

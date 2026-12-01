@@ -8,6 +8,8 @@ pub fn file_context(path: &Path) -> Option<(&'static str, &'static str)> {
         "hiberfil.sys" => Some(("Windows hibernation", "Windows stores the contents of memory here for hibernation and Fast Startup. Manage hibernation through Windows power settings.")),
         "pagefile.sys" | "swapfile.sys" => Some(("Windows virtual memory", "Windows uses this file to support virtual memory. Manage its size through Windows settings.")),
         "ext4.vhdx" => Some(("WSL disk image", "This virtual disk can contain the entire Linux distribution, including its files and installed packages. Back up the distribution before making changes.")),
+        _ if is_virtual_disk(path) => Some(("Virtual disk", "Manage this disk and any snapshots from the virtualization application.")),
+        _ if is_model_weight(path) => Some(("AI model weights", "Review this model in its model manager before removing files.")),
         _ => {
             let normalized = path.to_string_lossy().to_ascii_lowercase().replace('/', "\\");
             let backup = normalized.contains("\\mobilesync\\backup\\")
@@ -17,8 +19,23 @@ pub fn file_context(path: &Path) -> Option<(&'static str, &'static str)> {
     }
 }
 
+fn is_virtual_disk(path: &Path) -> bool {
+    path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| {
+        matches!(ext.to_ascii_lowercase().as_str(), "vhd" | "vhdx" | "avhd" | "avhdx" | "vmdk" | "vdi" | "qcow2")
+    })
+}
+
+fn is_model_weight(path: &Path) -> bool {
+    path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| {
+        ext.eq_ignore_ascii_case("gguf") || ext.eq_ignore_ascii_case("safetensors")
+    })
+}
+
 /// Analyze only offers recycling for local, absolute paths outside Windows-managed trees.
 pub fn is_analyze_recyclable(path: &Path) -> bool {
+    if is_virtual_disk(path) || is_model_weight(path) {
+        return false;
+    }
     let mut parts = path.components();
     if !matches!(parts.next(), Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_)))
         || parts.next() != Some(Component::RootDir)
@@ -62,7 +79,7 @@ pub fn is_analyze_recyclable(path: &Path) -> bool {
         .to_string_lossy()
         .to_ascii_lowercase()
         .replace('/', "\\");
-    ![
+    !super::storage_review::protects_from_analyze(path) && ![
         "SystemRoot",
         "ProgramFiles",
         "ProgramFiles(x86)",

@@ -11,12 +11,14 @@ use egui::{
 };
 
 use crate::backend::tools::DoctorAction;
+use crate::backend::local_storage::{LocalStorage, Preferences};
 use crate::backend::{AudioManager, BrightnessManager};
 use crate::types::{AudioError, AudioInfo, ControlMethod, MonitorInfo};
 use crate::ui::brand_menu::{BrandMenuEvent, BrandMenuState};
 use crate::ui::cleaner_tab::{CleanerFeedback, CleanerSubView, CleanerTab};
 use crate::ui::theme::{self, SliderTone};
 use crate::ui::{apps_tab::AppsTab, optimize_tab::OptimizeTab, status_tab::StatusTab};
+use super::storage_tab::{Navigate as StorageNavigate, StorageTab};
 
 // ---------------------------------------------------------------------------
 // Constants & Presets
@@ -31,10 +33,11 @@ enum ActiveTab {
     Analyze,
     Status,
     Network,
+    Storage,
 }
 
 impl ActiveTab {
-    const NAVIGATION: [(Self, &str, f32); 7] = [
+    const NAVIGATION: [(Self, &str, f32); 8] = [
         (Self::Controls, "Controls", 85.0),
         (Self::DiskCleaner, "Clean", 67.0),
         (Self::Apps, "Apps", 63.0),
@@ -42,6 +45,7 @@ impl ActiveTab {
         (Self::Analyze, "Analyze", 79.0),
         (Self::Status, "Status", 71.0),
         (Self::Network, "Network", 85.0),
+        (Self::Storage, "Storage", 82.0),
     ];
 
     fn palette(self) -> (Color32, Color32, Color32) {
@@ -51,7 +55,7 @@ impl ActiveTab {
                 theme::ACCENT_BORDER,
                 theme::ACCENT_LIGHT,
             ),
-            Self::DiskCleaner | Self::Analyze => (
+            Self::DiskCleaner | Self::Analyze | Self::Storage => (
                 theme::CLEANER_SOFT_BG,
                 theme::CLEANER_BORDER,
                 theme::CLEANER_ACCENT_LIGHT,
@@ -73,6 +77,7 @@ impl ActiveTab {
             Self::Analyze => theme::draw_file_icon(painter, center, 13.0, color),
             Self::Status => draw_status_icon(painter, center, color),
             Self::Network => super::network_tab::draw_network_icon(painter, center, color),
+            Self::Storage => theme::draw_drive_icon(painter, center, 14.0, color),
         }
     }
 }
@@ -444,6 +449,7 @@ pub struct BrightnessApp {
     optimize_tab: OptimizeTab,
     status_tab: StatusTab,
     network_tab: super::network_tab::NetworkTab,
+    storage_tab: StorageTab,
     monitors: Vec<MonitorInfo>,
     audio: Option<AudioInfo>,
     monitor_revisions: HashMap<String, u64>,
@@ -482,14 +488,20 @@ impl BrightnessApp {
         let sync_all = initial_sync_all(&monitors);
 
         let worker = ControlWorker::spawn(brightness, audio_mgr, ctx.clone());
+        let (storage, preferences, storage_error) = match LocalStorage::open() {
+            Ok((storage, preferences)) => (Some(storage), preferences, None),
+            Err(error) => (None, Preferences::default(), Some(format!("{error:#}"))),
+        };
         let initial_env = std::env::var("LUMINA_INITIAL_TAB").ok();
-        let chosen_tab = initial_tab_arg.or(initial_env.as_deref());
+        let chosen_tab = initial_tab_arg.or(initial_env.as_deref()).or(Some(&preferences.start_page));
         let (active_tab, initial_sub_view, initial_scan_path) = parse_initial_tab(chosen_tab);
         let mut apps_tab = AppsTab::default();
         if chosen_tab.is_some_and(|s| s.trim().eq_ignore_ascii_case("startup")) {
             apps_tab.open_startup();
         }
         let mut cleaner_tab = CleanerTab::new();
+        cleaner_tab.attach_storage(storage.clone());
+        apps_tab.storage = storage.clone();
         cleaner_tab.set_initial_view(initial_sub_view, initial_scan_path);
         if chosen_tab.is_some_and(|tab| tab.trim().eq_ignore_ascii_case("system-cleanup")) {
             cleaner_tab.open_system_cleanup();
@@ -499,15 +511,20 @@ impl BrightnessApp {
                 .trim()
                 .eq_ignore_ascii_case(super::network_tab::APPLICATIONS_TAB_ARG)
         });
+        let show_charging = chosen_tab.is_some_and(|value| {
+            value.trim().eq_ignore_ascii_case(super::status_tab::CHARGING_TAB_ARG)
+        });
+        let charging_database = storage.as_ref().map(|storage| storage.path().to_owned());
 
         Self {
             active_tab,
             worker,
             cleaner_tab,
             apps_tab,
-            optimize_tab: OptimizeTab::default(),
+            optimize_tab: OptimizeTab::new(storage.clone()),
             network_tab: super::network_tab::NetworkTab::new(ctx.clone(), network_applications),
-            status_tab: StatusTab::new(ctx),
+            storage_tab: StorageTab::new(storage, preferences, storage_error),
+            status_tab: StatusTab::new(ctx, charging_database, show_charging),
             monitors,
             audio,
             monitor_revisions: HashMap::new(),
@@ -856,6 +873,7 @@ impl BrightnessApp {
         match tab {
             ActiveTab::DiskCleaner => self.cleaner_tab.set_view(CleanerSubView::JunkCleaner),
             ActiveTab::Analyze => self.cleaner_tab.set_view(CleanerSubView::DiskExplorer),
+            ActiveTab::Storage if self.active_tab != tab => self.storage_tab.reload_summary(),
             _ => {}
         }
         self.active_tab = tab;
@@ -880,6 +898,7 @@ impl BrightnessApp {
             ActiveTab::Optimize => self.optimize_tab.refresh(ctx),
             ActiveTab::Status => {}
             ActiveTab::Network => self.network_tab.refresh(ctx),
+            ActiveTab::Storage => self.storage_tab.refresh(ctx),
         }
     }
 
@@ -921,6 +940,8 @@ impl BrightnessApp {
                     switch_tab = Some(ActiveTab::Analyze);
                 } else if i.key_pressed(Key::Num7) {
                     switch_tab = Some(ActiveTab::Network);
+                } else if i.key_pressed(Key::Num8) {
+                    switch_tab = Some(ActiveTab::Storage);
                 }
                 return;
             }
@@ -976,7 +997,7 @@ impl BrightnessApp {
                         do_up_folder = true;
                     }
                 }
-                ActiveTab::Apps | ActiveTab::Optimize | ActiveTab::Status | ActiveTab::Network => {}
+                ActiveTab::Apps | ActiveTab::Optimize | ActiveTab::Status | ActiveTab::Network | ActiveTab::Storage => {}
             }
         });
 
@@ -1011,7 +1032,7 @@ impl BrightnessApp {
         let refresh_busy = match self.active_tab {
             ActiveTab::Controls => Some(self.is_refreshing),
             ActiveTab::DiskCleaner | ActiveTab::Analyze => Some(self.cleaner_tab.is_busy()),
-            ActiveTab::Apps | ActiveTab::Optimize | ActiveTab::Status | ActiveTab::Network => None,
+            ActiveTab::Apps | ActiveTab::Optimize | ActiveTab::Status | ActiveTab::Network | ActiveTab::Storage => None,
         };
         TopBottomPanel::top("header_panel")
             .frame(
@@ -1053,7 +1074,7 @@ impl BrightnessApp {
                     if brand_resp.clicked() {
                         self.brand_menu.toggle_menu();
                     }
-                    if ui.available_width() >= 715.0 {
+                    if ui.available_width() >= 805.0 {
                         ui.label(
                             RichText::new("Lumina Pro")
                                 .size(15.0)
@@ -1062,6 +1083,10 @@ impl BrightnessApp {
                         );
                     }
                     ui.add_space(4.0);
+                    let refresh_width = if refresh_busy.is_some() { 68.0 } else { 0.0 };
+                    let nav_width: f32 = ActiveTab::NAVIGATION.iter().map(|(_, _, width)| width).sum();
+                    let width_scale = ((ui.available_width() - refresh_width - 24.0) / nav_width)
+                        .clamp(0.87, 1.0);
                     Frame::none()
                         .fill(theme::SURFACE_ALT)
                         .stroke(Stroke::new(1.0_f32, theme::BORDER))
@@ -1071,7 +1096,7 @@ impl BrightnessApp {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 2.0;
                                 for (tab, label, width) in ActiveTab::NAVIGATION {
-                                    self.render_tab_button(ui, tab, label, width);
+                                    self.render_tab_button(ui, tab, label, width * width_scale);
                                 }
                             });
                         });
@@ -1788,12 +1813,20 @@ impl BrightnessApp {
                                         "Review selected caches before running cleanup",
                                         "Ctrl+2 opens Clean. R refreshes cache discovery.",
                                     ),
+                                    ActiveTab::Analyze if self.cleaner_tab.finder_visible() => (
+                                        "Review matches in Explorer · R refreshes the file index",
+                                        "Ctrl+6 opens Analyze.",
+                                    ),
                                     ActiveTab::Analyze => (
                                         "Select items with checkboxes · Backspace opens the parent folder",
                                         "Ctrl+6 opens Analyze. R rescans the current drive.",
                                     ),
                                     ActiveTab::Apps => ("Review the app and its leftovers before removal", "Ctrl+4 opens Apps."),
                                     ActiveTab::Optimize => ("Review maintenance actions before running them", "Ctrl+5 opens Optimize."),
+                                    ActiveTab::Status if self.status_tab.showing_charging() => (
+                                        "AC checked every second · power sampled every 5 seconds",
+                                        "AC usage is recorded while Lumina is running and recording is enabled.",
+                                    ),
                                     ActiveTab::Status => (
                                         "Live sampling every second · Select a process for details",
                                         "Click a column to sort. Use Ctrl+1, Ctrl+2 or Ctrl+3 to switch tabs.",
@@ -1801,6 +1834,10 @@ impl BrightnessApp {
                                     ActiveTab::Network => (
                                         "Traffic history is recorded while Lumina is running",
                                         "Ctrl+7 opens Network. R refreshes local connection details.",
+                                    ),
+                                    ActiveTab::Storage => (
+                                        "Manage local records and review files before recycling",
+                                        "Ctrl+8 opens Storage. R refreshes the current section.",
                                     ),
                                 };
                                 ui.add(
@@ -1865,6 +1902,9 @@ impl BrightnessApp {
 impl eframe::App for BrightnessApp {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         self.poll_worker_events();
+        self.apps_tab.poll(ctx);
+        self.optimize_tab.poll(ctx);
+        self.storage_tab.poll(ctx);
         self.handle_shortcuts(ctx);
         if let Some(feedback) = self.cleaner_tab.poll_jobs(ctx) {
             self.apply_cleaner_feedback(ctx, feedback);
@@ -2010,6 +2050,36 @@ impl eframe::App for BrightnessApp {
                 ActiveTab::Optimize => self.optimize_tab.show(ui),
                 ActiveTab::Status => self.status_tab.show(ui),
                 ActiveTab::Network => self.network_tab.show(ui),
+                ActiveTab::Storage => {
+                    match self.storage_tab.show(ui) {
+                        Some(StorageNavigate::Analyze(root)) => {
+                            if let Some(root) = root {
+                                if let Err(message) = self.cleaner_tab.open_analysis(root, ctx) {
+                                    self.show_toast(message, ToastKind::Error);
+                                    return;
+                                }
+                            }
+                            self.activate_tab(ActiveTab::Analyze);
+                        }
+                        Some(StorageNavigate::Developer(category)) => {
+                            self.cleaner_tab.open_developer(category);
+                            self.activate_tab(ActiveTab::DiskCleaner);
+                        }
+                        Some(StorageNavigate::Leftovers) => {
+                            self.apps_tab.open_leftovers(ctx);
+                            self.activate_tab(ActiveTab::Apps);
+                        }
+                        Some(StorageNavigate::Clean) => {
+                            self.cleaner_tab.open_all_categories();
+                            self.activate_tab(ActiveTab::DiskCleaner);
+                        }
+                        Some(StorageNavigate::DeepClean) => {
+                            self.cleaner_tab.open_deep_clean();
+                            self.activate_tab(ActiveTab::DiskCleaner);
+                        }
+                        None => {}
+                    }
+                }
             });
 
         if self.status_tab.render_auxiliary(ctx) {
@@ -2066,6 +2136,7 @@ impl eframe::App for BrightnessApp {
                             ActiveTab::Analyze => "analyze",
                             ActiveTab::Status => "status",
                             ActiveTab::Network => "network",
+                            ActiveTab::Storage => "storage",
                         };
                         match crate::cleaner::relaunch_as_admin_for_tab(Some(tab_arg)) {
                             Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
@@ -2118,12 +2189,16 @@ fn parse_initial_tab(raw: Option<&str>) -> (ActiveTab, CleanerSubView, Option<Pa
         return (ActiveTab::Controls, CleanerSubView::JunkCleaner, None);
     };
 
-    if val.eq_ignore_ascii_case("status") {
+    if val.eq_ignore_ascii_case("status")
+        || val.eq_ignore_ascii_case(super::status_tab::CHARGING_TAB_ARG)
+    {
         (ActiveTab::Status, CleanerSubView::JunkCleaner, None)
     } else if val.eq_ignore_ascii_case("network")
         || val.eq_ignore_ascii_case(super::network_tab::APPLICATIONS_TAB_ARG)
     {
         (ActiveTab::Network, CleanerSubView::JunkCleaner, None)
+    } else if val.eq_ignore_ascii_case("storage") {
+        (ActiveTab::Storage, CleanerSubView::JunkCleaner, None)
     } else if val.eq_ignore_ascii_case("apps") || val.eq_ignore_ascii_case("startup") {
         (ActiveTab::Apps, CleanerSubView::JunkCleaner, None)
     } else if val.eq_ignore_ascii_case("optimize") {
@@ -2339,6 +2414,7 @@ mod tests {
             ("Analyze", ActiveTab::Analyze),
             ("Network", ActiveTab::Network),
             ("Network:Applications", ActiveTab::Network),
+            ("Storage", ActiveTab::Storage),
         ] {
             assert_eq!(parse_initial_tab(Some(name)).0, tab);
         }

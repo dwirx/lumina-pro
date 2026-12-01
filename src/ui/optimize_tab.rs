@@ -41,6 +41,7 @@ enum QuickAction {
 
 #[derive(Default)]
 pub struct OptimizeTab {
+    storage: Option<crate::backend::local_storage::LocalStorage>,
     mercury: Option<egui::TextureHandle>,
     custom_open: bool,
     preview: Option<OptimizePreview>,
@@ -58,6 +59,10 @@ pub struct OptimizeTab {
 }
 
 impl OptimizeTab {
+    pub(super) fn new(storage: Option<crate::backend::local_storage::LocalStorage>) -> Self {
+        Self { storage, ..Self::default() }
+    }
+
     pub fn refresh(&mut self, ctx: &Context) {
         if self.worker.is_some() || self.pending_plan.is_some() {
             return;
@@ -129,10 +134,20 @@ impl OptimizeTab {
         self.worker.is_none() && self.pending_plan.is_none()
     }
 
-    fn poll(&mut self, ctx: &Context) {
+    pub(super) fn poll(&mut self, ctx: &Context) {
         while let Some(worker) = &self.worker {
             match worker.try_recv() {
-                Ok(WorkerEvent::Report(result)) => self.results.push(result),
+                Ok(WorkerEvent::Report(result)) => {
+                    if let Some(store) = &self.storage {
+                        let result_status = match result.outcome {
+                            optimize::Outcome::Completed => "Completed",
+                            optimize::Outcome::Skipped => "Skipped",
+                            optimize::Outcome::Failed => "Failed",
+                        };
+                        store.record(crate::backend::local_storage::Kind::Operation, format!("Optimize · {}", result.label), None, result_status);
+                    }
+                    self.results.push(result);
+                }
                 Ok(WorkerEvent::Step(step)) => {
                     if let Some(run) = &mut self.run {
                         run.step = step;
@@ -242,7 +257,6 @@ impl OptimizeTab {
 
     pub fn show(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
-        self.poll(&ctx);
         ui.heading("Optimize");
         ui.add_space(6.0);
         match self.quick_card(ui) {

@@ -167,11 +167,15 @@ pub struct Response {
 
 impl Client {
     pub fn new() -> Result<Self, Failure> {
+        Self::with_proxy(WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY)
+    }
+
+    fn with_proxy(proxy: WINHTTP_ACCESS_TYPE) -> Result<Self, Failure> {
         let agent = HSTRING::from(format!("LuminaPro/{APP_VERSION}"));
         let session = Handle::new(unsafe {
             WinHttpOpen(
                 &agent,
-                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                proxy,
                 PCWSTR::null(),
                 PCWSTR::null(),
                 0,
@@ -181,15 +185,71 @@ impl Client {
     }
 
     pub fn request(&self, request: Request<'_>, cancel: &AtomicBool) -> Result<Response, Failure> {
-        check_cancel(cancel)?;
-        let host = HSTRING::from(request.host);
-        let connection = Handle::new(unsafe { WinHttpConnect(self.0.raw(), &host, 443, 0) })?;
-        let path = HSTRING::from(request.path);
         let verb = if request.upload.is_some() {
             w!("POST")
         } else {
             w!("GET")
         };
+        self.send(request, cancel, verb, None)
+    }
+
+    pub(super) fn ollama_request(delete: Option<&[u8]>) -> Result<Vec<u8>, Failure> {
+        let client = Self::with_proxy(WINHTTP_ACCESS_TYPE_NO_PROXY)?;
+        let is_delete = delete.is_some();
+        let response = client.send(
+            Request {
+                host: "127.0.0.1",
+                path: if is_delete { "/api/delete" } else { "/api/tags" },
+                upload: delete,
+                limit: 4 * 1024 * 1024,
+                collect: true,
+                timeout: Duration::from_secs(5),
+            },
+            &AtomicBool::new(false),
+            if is_delete { w!("DELETE") } else { w!("GET") },
+            Some(11434),
+        )?;
+        if response.timed_out {
+            return Err(Failure::Timeout);
+        }
+        Ok(response.body)
+    }
+
+    pub(super) fn shelly_status(host: &str, port: u16) -> Result<Vec<u8>, Failure> {
+        let client = Self::with_proxy(WINHTTP_ACCESS_TYPE_NO_PROXY)?;
+        let response = client.send(
+            Request {
+                host,
+                path: "/rpc/Switch.GetStatus?id=0",
+                upload: None,
+                limit: 8192,
+                collect: true,
+                timeout: Duration::from_millis(850),
+            },
+            &AtomicBool::new(false),
+            w!("GET"),
+            Some(port),
+        )?;
+        if response.timed_out {
+            return Err(Failure::Timeout);
+        }
+        Ok(response.body)
+    }
+
+    fn send(
+        &self,
+        request: Request<'_>,
+        cancel: &AtomicBool,
+        verb: PCWSTR,
+        local_port: Option<u16>,
+    ) -> Result<Response, Failure> {
+        check_cancel(cancel)?;
+        let host = HSTRING::from(request.host);
+        let local = local_port.is_some();
+        let port = local_port.unwrap_or(443);
+        let connection = Handle::new(unsafe { WinHttpConnect(self.0.raw(), &host, port, 0) })?;
+        let path = HSTRING::from(request.path);
+        let flags = if local { WINHTTP_FLAG_REFRESH } else { WINHTTP_FLAG_SECURE | WINHTTP_FLAG_REFRESH };
         let handle = Handle::new(unsafe {
             WinHttpOpenRequest(
                 connection.raw(),
@@ -198,19 +258,25 @@ impl Client {
                 PCWSTR::null(),
                 PCWSTR::null(),
                 null(),
-                WINHTTP_FLAG_SECURE | WINHTTP_FLAG_REFRESH,
+                flags,
             )
         })?;
+        let disabled = WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_REDIRECTS
+            | if local { WINHTTP_DISABLE_AUTHENTICATION } else { 0 };
         handle.option(
             WINHTTP_OPTION_DISABLE_FEATURE,
-            WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_REDIRECTS,
+            disabled,
         )?;
         let timeout = request.timeout.as_millis().min(i32::MAX as u128) as i32;
-        unsafe { WinHttpSetTimeouts(handle.raw(), 3000, 4000, timeout, 3500) }
+        let connect = if local { timeout.min(4000) } else { 4000 };
+        let receive = if local { timeout.min(3500) } else { 3500 };
+        unsafe { WinHttpSetTimeouts(handle.raw(), 3000, connect, timeout, receive) }
             .map_err(Failure::from_windows)?;
         handle.option(WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT, timeout as u32)?;
 
-        let headers: Vec<u16> = if request.upload.is_some() {
+        let headers: Vec<u16> = if local && request.upload.is_some() {
+            "Cache-Control: no-cache, no-store\r\nContent-Type: application/json\r\n"
+        } else if request.upload.is_some() {
             "Cache-Control: no-cache, no-store\r\nContent-Type: application/octet-stream\r\n"
         } else {
             "Cache-Control: no-cache, no-store\r\n"

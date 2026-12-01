@@ -78,7 +78,7 @@ struct DiskScanJob {
 pub struct WizTreeViewState {
     is_elevated: bool,
     target_root: PathBuf,
-    disk_tree: Option<DiskTree>,
+    disk_tree: Option<Arc<DiskTree>>,
     tree_generation: u64,
     scan_job: Option<DiskScanJob>,
 
@@ -86,6 +86,8 @@ pub struct WizTreeViewState {
     active_tab: WizTreeSubTab,
     show_treemap: bool,
     map_first: bool,
+    finder_open: bool,
+    finder: super::finder_panel::FinderPanel,
     root_view: RootView,
     select_items: bool,
 
@@ -128,6 +130,8 @@ impl WizTreeViewState {
             tree_generation: 0,
             scan_job: None,
             active_tab: WizTreeSubTab::TreeView,
+            finder_open: false,
+            finder: super::finder_panel::FinderPanel::new(),
             show_treemap: true,
             map_first: true,
             root_view: RootView::Map,
@@ -174,6 +178,7 @@ impl WizTreeViewState {
             return;
         }
         self.analyze_tools.reset();
+        self.finder.reset();
         self.cancel_scan();
         if !paths_match_case_insensitive(&self.target_root, &root) {
             self.disk_tree = None;
@@ -218,6 +223,18 @@ impl WizTreeViewState {
         });
     }
 
+    pub(super) fn can_switch_target(&self) -> bool {
+        !self.analyze_tools.busy()
+    }
+
+    pub(super) fn poll_finder(&mut self) -> Option<String> {
+        self.finder.poll()
+    }
+
+    pub(super) fn finder_visible(&self) -> bool {
+        self.finder_open && self.disk_tree.is_some()
+    }
+
     pub fn cancel_scan(&mut self) {
         if let Some(prev) = self.scan_job.take() {
             prev.cancel.store(true, Ordering::Relaxed);
@@ -226,7 +243,7 @@ impl WizTreeViewState {
 
     /// Navigates up one directory level when Tree View is active (wired to Backspace).
     pub fn navigate_up(&mut self) {
-        if self.active_tab != WizTreeSubTab::TreeView && !self.map_first {
+        if self.finder_open || (self.active_tab != WizTreeSubTab::TreeView && !self.map_first) {
             return;
         }
         if let Some(tree) = &self.disk_tree {
@@ -280,7 +297,8 @@ impl WizTreeViewState {
                         self.selected_path = None;
                         self.confirm_recycle_path = None;
                         self.recycled_paths.clear();
-                        self.disk_tree = Some(tree);
+                        self.finder.reset();
+                        self.disk_tree = Some(Arc::new(tree));
                         feedback = Some(WizTreeFeedback::Success(summary));
                     }
                     Err(CleanerError::Cancelled) => {
@@ -398,10 +416,26 @@ pub fn render_wiztree_view(
             ui.add_space(8.0);
 
             // 2. WizTree 3-View Sub-Bar (Tree View | File View | File Types) + Treemap Toggle
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut state.map_first, true, "Disk map");
-                ui.selectable_value(&mut state.map_first, false, "Detailed tables");
+            ui.horizontal_wrapped(|ui| {
+                if ui.selectable_label(!state.finder_open && state.map_first, "Disk map").clicked() {
+                    state.map_first = true;
+                    state.finder_open = false;
+                }
+                if ui.selectable_label(!state.finder_open && !state.map_first, "Detailed tables").clicked() {
+                    state.map_first = false;
+                    state.finder_open = false;
+                }
+                if ui.add_enabled(!state.analyze_tools.busy(), egui::SelectableLabel::new(state.finder_open, "File finder")).clicked() {
+                    state.finder_open = true;
+                }
             });
+            if state.finder_open {
+                let scanning = state.is_scanning();
+                if let Some(index) = &state.disk_tree {
+                    state.finder.show(ui, index, scanning);
+                }
+                return;
+            }
             if !state.map_first {
                 render_sub_tab_bar(ui, state);
             }
@@ -2152,7 +2186,7 @@ mod tests {
         let tree = cleaner::scan_disk_tree(&root, Default::default(), Default::default()).unwrap();
         let mut state = WizTreeViewState::new();
         state.target_root.clone_from(&root);
-        state.disk_tree = Some(tree);
+        state.disk_tree = Some(Arc::new(tree));
         let ctx = Context::default();
         theme::apply_theme(&ctx);
         for width in [720.0, 900.0, 1200.0, 1920.0] {
@@ -2227,7 +2261,7 @@ mod tests {
         let mut state = WizTreeViewState::new();
         state.current_dir.clone_from(&root);
         state.target_root.clone_from(&root);
-        state.disk_tree = Some(tree);
+        state.disk_tree = Some(Arc::new(tree));
         let ctx = Context::default();
         theme::apply_theme(&ctx);
         frame(&ctx, &mut state, Vec::new());

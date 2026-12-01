@@ -98,7 +98,38 @@ impl AutoSelectMode {
 // Disk & Cleaner Tab State (CCleaner+ & Embedded WizTree Analyzer)
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum CleanupScope {
+    #[default]
+    All,
+    Deep,
+    Developer,
+}
+
+impl CleanupScope {
+    const ALL: [Self; 3] = [Self::All, Self::Deep, Self::Developer];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "All categories",
+            Self::Deep => "Deep Cleaner 2.0",
+            Self::Developer => "Developer Cleanup",
+        }
+    }
+
+    fn includes(self, id: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Developer => id.starts_with("dev-"),
+            Self::Deep => id.starts_with("deep-") || id.starts_with("dev-")
+                || matches!(id, "browser-cache" | "app-caches" | "ai-runtime-cache"
+                    | "old-msi-downloads" | "win-update-cache" | "delivery-optimization"),
+        }
+    }
+}
+
 pub struct CleanerTab {
+    storage: Option<crate::backend::local_storage::LocalStorage>,
     initialized: bool,
     clean_opened: bool,
     analysis_opened: bool,
@@ -118,6 +149,7 @@ pub struct CleanerTab {
     expanded_categories: HashSet<String>,
     collapsed_groups: HashSet<CleanGroup>,
     category_filter: String,
+    cleanup_scope: CleanupScope,
     hide_empty: bool,
     junk_scan_job: Option<JunkScanJob>,
     clean_job: Option<CleanRunJob>,
@@ -141,6 +173,7 @@ pub struct CleanerTab {
 impl CleanerTab {
     pub fn new() -> Self {
         Self {
+            storage: None,
             initialized: false,
             clean_opened: false,
             analysis_opened: false,
@@ -156,6 +189,7 @@ impl CleanerTab {
             expanded_categories: HashSet::new(),
             collapsed_groups: HashSet::new(),
             category_filter: String::new(),
+            cleanup_scope: CleanupScope::All,
             hide_empty: false,
             junk_scan_job: None,
             clean_job: None,
@@ -192,8 +226,53 @@ impl CleanerTab {
         self.system_cleanup_open = true;
     }
 
+    pub(super) fn attach_storage(&mut self, store: Option<crate::backend::local_storage::LocalStorage>) {
+        self.project_purge.storage = store.clone();
+        self.storage = store;
+    }
+
+    pub(super) fn open_developer(&mut self, category: Option<&str>) {
+        self.open_cleanup_scope(CleanupScope::Developer, category.unwrap_or_default());
+    }
+
+    pub(super) fn open_all_categories(&mut self) {
+        self.open_cleanup_scope(CleanupScope::All, "");
+    }
+
+    pub(super) fn open_deep_clean(&mut self) {
+        self.open_cleanup_scope(CleanupScope::Deep, "");
+    }
+
+    fn open_cleanup_scope(&mut self, scope: CleanupScope, query: &str) {
+        self.cleanup_scope = scope;
+        self.category_filter = query.to_owned();
+        self.project_purge_open = false;
+        self.system_cleanup_open = false;
+        self.confirming_clean = false;
+        self.confirm_single_clean_id = None;
+    }
+
+    pub(super) fn open_analysis(&mut self, root: PathBuf, ctx: &Context) -> Result<(), String> {
+        if !self.wiztree.can_switch_target() {
+            return Err("Wait for the current Analyze operation to finish.".into());
+        }
+        if !cleaner::is_plain_path(&root) || !root.is_dir() {
+            return Err("This scan location is no longer an accessible local folder.".into());
+        }
+        self.analysis_opened = true;
+        self.choosing_drive = false;
+        self.chosen_root = Some(root.clone());
+        self.pending_initial_scan = None;
+        self.wiztree.start_scan(root, ctx);
+        Ok(())
+    }
+
     pub fn view(&self) -> CleanerSubView {
         self.sub_view
+    }
+
+    pub(super) fn finder_visible(&self) -> bool {
+        self.sub_view == CleanerSubView::DiskExplorer && !self.choosing_drive && self.wiztree.finder_visible()
     }
 
     pub fn is_busy(&self) -> bool {
@@ -355,8 +434,12 @@ impl CleanerTab {
     }
 
     fn start_clean_selected(&mut self, ctx: &Context, dry_run: bool) -> Option<CleanerFeedback> {
-        let selected_ids: Vec<String> = self.selected_ids.iter().cloned().collect();
+        let selected_ids = self.selected_ids_in_scope().into_iter().collect();
         self.start_clean_ids(ctx, selected_ids, dry_run)
+    }
+
+    fn selected_ids_in_scope(&self) -> HashSet<String> {
+        self.selected_ids.iter().filter(|id| self.cleanup_scope.includes(id)).cloned().collect()
     }
 
     fn trigger_relaunch_as_admin(&self, ctx: &Context) -> CleanerFeedback {
@@ -378,17 +461,20 @@ impl CleanerTab {
     }
 
     fn apply_auto_select_mode(&self, cats: &[CleanCategory]) -> HashSet<String> {
+        let mut selected = preserve_selection_after_rescan(&self.selected_ids, cats);
         if self.auto_select_mode == AutoSelectMode::Manual {
-            return preserve_selection_after_rescan(&self.selected_ids, cats);
+            return selected;
         }
-        cats.iter()
+        selected.retain(|id| !self.cleanup_scope.includes(id));
+        selected.extend(cats.iter()
+            .filter(|cat| self.cleanup_scope.includes(&cat.id))
             .filter(|cat| selectable_category(cat, self.is_elevated))
             .filter(|cat| {
                 self.auto_select_mode == AutoSelectMode::AllAvailable
                     || temp_category_order(&cat.id) < 3
             })
-            .map(|cat| cat.id.clone())
-            .collect()
+            .map(|cat| cat.id.clone()));
+        selected
     }
 
     fn selection_edited(&mut self) {
@@ -399,12 +485,37 @@ impl CleanerTab {
 
     /// Polls all background workers non-blockingly and returns any user-facing status toast.
     pub fn poll_jobs(&mut self, ctx: &Context) -> Option<CleanerFeedback> {
+        use crate::backend::local_storage::Kind;
         let mut feedback: Option<CleanerFeedback> = None;
 
-        if self.system_cleanup.poll() == Some(cleaner::system_cleanup::Action::Cleanup) {
-            self.start_drive_refresh(ctx);
-            if self.clean_opened {
-                self.start_junk_scan_internal(ctx, ScanPurpose::AfterClean);
+        self.project_purge.poll();
+        if let Some(detail) = self.wiztree.poll_finder() {
+            if let Some(store) = &self.storage {
+                store.record(Kind::Scan, "File finder", Some(self.wiztree.target_root()), detail);
+            }
+        }
+        if let Some(action) = self.system_cleanup.poll() {
+            let cleanup = action == cleaner::system_cleanup::Action::Cleanup;
+            if let (Some(store), Some(report)) = (&self.storage, self.system_cleanup.report()) {
+                let path = self.system_volume.as_deref().map(Path::new);
+                let (kind, title) = if cleanup {
+                    (Kind::Operation, "Windows component cleanup")
+                } else {
+                    (Kind::Scan, "Windows component store")
+                };
+                let detail = match report {
+                    Ok(report) if report.restart_required() => "Completed · Restart required".into(),
+                    Ok(report) if report.succeeded() => "Completed".into(),
+                    Ok(report) => format!("Windows servicing failed · Exit code {}", report.code),
+                    Err(_) => "Windows servicing failed before returning a report.".into(),
+                };
+                store.record(kind, title, path, detail);
+            }
+            if cleanup {
+                self.start_drive_refresh(ctx);
+                if self.clean_opened {
+                    self.start_junk_scan_internal(ctx, ScanPurpose::AfterClean);
+                }
             }
         }
         if let Some(next) = self.next_auto_clean {
@@ -474,6 +585,13 @@ impl CleanerTab {
                         self.last_scan_ms = Some(elapsed_ms);
                         let reclaimable: u64 = cats.iter().map(|c| c.size_bytes).sum();
                         self.categories = cats;
+                        if purpose != ScanPurpose::AfterClean {
+                            if let Some(store) = &self.storage {
+                                store.record(Kind::Scan, "Cache scan", None, format!(
+                                    "{} estimated · {} categories · {elapsed_ms} ms", format_bytes(reclaimable), self.categories.len()
+                                ));
+                            }
+                        }
                         if purpose == ScanPurpose::AutoClean {
                             let ids: Vec<_> = recommended_auto_clean_selection(&self.categories)
                                 .into_iter()
@@ -523,6 +641,12 @@ impl CleanerTab {
                     self.clean_job = None;
                     let summary = format_clean_summary(&result, was_dry_run);
                     let complete = result.deleted_files > 0 && result.skipped_files == 0 && result.notes.is_empty();
+                    if !was_dry_run {
+                        if let Some(store) = &self.storage {
+                            let outcome = if cancelled { "Stopped" } else { "Finished" };
+                            store.record(Kind::Operation, "Cache cleanup", None, format!("{outcome} · {summary}"));
+                        }
+                    }
                     self.last_clean_report = Some(CleanReportBanner {
                         result,
                         dry_run: was_dry_run,
@@ -541,7 +665,13 @@ impl CleanerTab {
                 }
                 Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) => {
+                    let was_dry_run = job.dry_run;
                     self.clean_job = None;
+                    if !was_dry_run {
+                        if let Some(store) = &self.storage {
+                            store.record(Kind::Operation, "Cache cleanup", None, "Interrupted before the final report.");
+                        }
+                    }
                     feedback = Some(CleanerFeedback::Error("Cleanup stopped before a final report was available. Scan again to refresh the estimates.".into()));
                 }
             }
@@ -549,6 +679,12 @@ impl CleanerTab {
 
         // 4. WizTree background scan poll (so scans finish cleanly even on Quick Cleaner sub-tab)
         if let Some(wt_fb) = self.wiztree.poll_scan(ctx) {
+            if let Some(store) = &self.storage {
+                let summary = match &wt_fb {
+                    WizTreeFeedback::Success(text) | WizTreeFeedback::Info(text) | WizTreeFeedback::Error(text) => text,
+                };
+                store.record(Kind::Scan, "Disk analysis", Some(self.wiztree.target_root()), summary.clone());
+            }
             feedback = Some(map_wiztree_feedback(wt_fb));
         }
 
@@ -608,6 +744,9 @@ impl CleanerTab {
             self.start_drive_refresh(ctx);
         }
         if outcome.drives_changed {
+            if let (Some(store), Some(WizTreeFeedback::Success(summary))) = (&self.storage, &outcome.feedback) {
+                store.record(crate::backend::local_storage::Kind::Operation, "Analyze recycle", Some(self.wiztree.target_root()), summary.clone());
+            }
             self.start_drive_refresh(ctx);
         }
         if outcome.relaunch_as_admin {
@@ -1087,7 +1226,7 @@ impl CleanerTab {
                     .categories
                     .iter()
                     .filter(|cat| {
-                        (ids.contains(&cat.id.as_str())
+                        self.cleanup_scope.includes(&cat.id) && (ids.contains(&cat.id.as_str())
                             || (label == "Developer" && cat.id.starts_with("dev-")))
                             && selectable_category(cat, self.is_elevated)
                     })
@@ -1200,7 +1339,10 @@ impl CleanerTab {
     ) -> Option<CleanerFeedback> {
         let mut feedback = None;
         ui.horizontal(|ui| {
-            ui.heading("Temporary files");
+            ui.heading(match self.cleanup_scope {
+                CleanupScope::All => "Temporary files",
+                scope => scope.label(),
+            });
             if self.clean_job.is_some() || self.junk_scan_job.is_some() {
                 ui.spinner();
                 let status = match (&self.clean_job, &self.junk_scan_job) {
@@ -1219,7 +1361,7 @@ impl CleanerTab {
                     RichText::new(format!("{} found", format_bytes(total_reclaimable)))
                         .color(theme::TEXT_SECONDARY),
                 )
-                .on_hover_text("Estimated size of all categories in the latest scan.");
+                .on_hover_text("Estimated size of the categories in this view from the latest scan.");
             }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1234,23 +1376,6 @@ impl CleanerTab {
                     .clicked()
                 {
                     self.project_purge_open = true;
-                }
-                let developer = self.category_filter == "dev-";
-                if ui
-                    .add_enabled(
-                        !self.categories.is_empty()
-                            && self.junk_scan_job.is_none()
-                            && self.clean_job.is_none(),
-                        egui::SelectableLabel::new(developer, "Developer Cleanup"),
-                    )
-                    .on_hover_text("Show package manager, editor and developer tool caches.")
-                    .clicked()
-                {
-                    self.category_filter = if developer {
-                        String::new()
-                    } else {
-                        "dev-".into()
-                    };
                 }
                 if let Some(job) = &self.clean_job {
                     if theme::action_button(
@@ -1293,9 +1418,18 @@ impl CleanerTab {
     }
 
     fn render_clean_filters(&mut self, ui: &mut Ui, busy: bool) {
+        ui.horizontal_wrapped(|ui| {
+            for scope in CleanupScope::ALL {
+                if ui.add_enabled(!busy, egui::SelectableLabel::new(self.cleanup_scope == scope, scope.label()))
+                    .clicked() && self.cleanup_scope != scope
+                {
+                    self.open_cleanup_scope(scope, "");
+                }
+            }
+        });
         ui.horizontal(|ui| {
             let can_clear = !self.category_filter.is_empty();
-            let search_width = (ui.available_width() - 340.0).clamp(110.0, 470.0);
+            let search_width = (ui.available_width() - 245.0).clamp(106.0, 610.0);
             ui.add_sized(
                 Vec2::new(search_width, 28.0),
                 TextEdit::singleline(&mut self.category_filter)
@@ -1310,7 +1444,6 @@ impl CleanerTab {
             {
                 self.category_filter.clear();
             }
-
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.menu_button("View", |ui| {
                     let empty = self
@@ -1369,12 +1502,12 @@ impl CleanerTab {
                     });
                     if ui
                         .add_enabled(
-                            !busy && !self.selected_ids.is_empty(),
+                            !busy && self.selected_ids.iter().any(|id| self.cleanup_scope.includes(id)),
                             egui::Button::new("Clear selection"),
                         )
                         .clicked()
                     {
-                        self.selected_ids.clear();
+                        self.selected_ids.retain(|id| !self.cleanup_scope.includes(id));
                         self.selection_edited();
                         ui.close_menu();
                     }
@@ -1388,9 +1521,11 @@ impl CleanerTab {
     fn render_storage_summary(&mut self, ui: &mut Ui) {
         let root = self.system_volume.as_deref().unwrap_or(r"C:\");
         let drive = self.drives.iter().find(|drive| drive.root.eq_ignore_ascii_case(root));
-        let selected = !self.selected_ids.is_empty();
+        let ids = self.selected_ids_in_scope();
+        let selected = !ids.is_empty();
         let (estimates, unassigned) = cleaner::volume_estimates(self.categories.iter()
-            .filter(|category| !selected || self.selected_ids.contains(&category.id)));
+            .filter(|category| self.cleanup_scope.includes(&category.id))
+            .filter(|category| !selected || ids.contains(&category.id)));
         let title = root.trim_end_matches('\\');
         let mut open_system = false;
         Frame::none().fill(theme::SURFACE_ALT).rounding(7.0)
@@ -1491,7 +1626,9 @@ impl CleanerTab {
         const FILES_WIDTH: f32 = 86.0;
 
         let mut feedback = None;
-        let total_reclaimable: u64 = self.categories.iter().map(|c| c.size_bytes).sum();
+        let total_reclaimable: u64 = self.categories.iter()
+            .filter(|category| self.cleanup_scope.includes(&category.id))
+            .fold(0, |total, category| total.saturating_add(category.size_bytes));
         let mut single_clean_id: Option<String> = None;
         let mut recycle_sample_path: Option<PathBuf> = None;
 
@@ -1513,7 +1650,7 @@ impl CleanerTab {
                 self.render_clean_report(ui);
                 ui.separator();
 
-                let filtered_cats = filter_categories(&self.categories, &self.category_filter, self.hide_empty);
+                let filtered_cats = filter_categories(&self.categories, self.cleanup_scope, &self.category_filter, self.hide_empty);
                 if !filtered_cats.is_empty() {
                     let (available, selected) = selection_counts(&filtered_cats, &self.selected_ids, self.is_elevated);
                     let mut all = available > 0 && selected == available;
@@ -1965,11 +2102,12 @@ impl CleanerTab {
 
                 ui.add_space(7.0);
 
+                let scoped_ids = self.selected_ids_in_scope();
                 let (selected_bytes, selected_count, selected_files) =
-                    selected_totals(&self.categories, &self.selected_ids);
+                    selected_totals(&self.categories, &scoped_ids);
                 let query = self.category_filter.trim().to_ascii_lowercase();
                 let hidden = selected_count.saturating_sub(
-                    self.categories.iter().filter(|cat| self.selected_ids.contains(&cat.id) &&
+                    self.categories.iter().filter(|cat| scoped_ids.contains(&cat.id) &&
                         category_matches(cat, &query, self.hide_empty)).count(),
                 );
                 ui.separator();
@@ -2022,6 +2160,9 @@ impl CleanerTab {
         } else if let Some(path) = recycle_sample_path {
             match cleaner::move_to_recycle_bin(&path) {
                 Ok(()) => {
+                    if let Some(store) = &self.storage {
+                        store.record(crate::backend::local_storage::Kind::Operation, "Recycle cache sample", Some(&path), "Moved to Recycle Bin.");
+                    }
                     feedback = Some(CleanerFeedback::Success(format!(
                         "Moved {} to Recycle Bin",
                         path.file_name()
@@ -2157,13 +2298,14 @@ fn category_matches(cat: &CleanCategory, query: &str, hide_empty: bool) -> bool 
 
 fn filter_categories(
     categories: &[CleanCategory],
+    scope: CleanupScope,
     query: &str,
     hide_empty: bool,
 ) -> Vec<CleanCategory> {
     let query = query.trim().to_ascii_lowercase();
     categories
         .iter()
-        .filter(|cat| category_matches(cat, &query, hide_empty))
+        .filter(|cat| scope.includes(&cat.id) && category_matches(cat, &query, hide_empty))
         .cloned()
         .collect()
 }
@@ -2726,6 +2868,26 @@ mod tests {
     }
 
     #[test]
+    fn deep_cleanup_keeps_its_scope_when_search_changes() {
+        let cats = vec![
+            sample_cat("user-temp", CleanGroup::WindowsSystem, 25, 1, false),
+            sample_cat("deep-video", CleanGroup::BrowsersApps, 100, 1, true),
+            sample_cat("dev-caches", CleanGroup::GpuDev, 200, 1, true),
+        ];
+        let mut tab = CleanerTab::new();
+        tab.selected_ids = cats.iter().map(|category| category.id.clone()).collect();
+        tab.confirming_clean = true;
+        tab.open_deep_clean();
+        assert!(!tab.confirming_clean);
+        assert_eq!(tab.selected_ids_in_scope(), HashSet::from(["deep-video".into(), "dev-caches".into()]));
+        assert_eq!(filter_categories(&cats, tab.cleanup_scope, "user-temp", false).len(), 0);
+        assert_eq!(filter_categories(&cats, tab.cleanup_scope, "video", false).len(), 1);
+        assert_eq!(filter_categories(&cats, tab.cleanup_scope, "", false).len(), 2);
+        tab.open_all_categories();
+        assert_eq!(tab.selected_ids_in_scope().len(), 3);
+    }
+
+    #[test]
     fn filter_hide_empty_group_toggle_and_rescan_preservation_work() {
         let cats = vec![
             sample_cat("user-temp", CleanGroup::WindowsSystem, 500_000, 12, false),
@@ -2741,17 +2903,17 @@ mod tests {
         ];
 
         // Hide empty removes 0 B categories
-        let non_empty = filter_categories(&cats, "", true);
+        let non_empty = filter_categories(&cats, CleanupScope::All, "", true);
         assert_eq!(non_empty.len(), 3);
         assert!(!non_empty.iter().any(|c| c.id == "empty-safe"));
 
         // Text filter matches category name or preview item filename
-        let by_name = filter_categories(&cats, "browser", false);
+        let by_name = filter_categories(&cats, CleanupScope::All, "browser", false);
         assert_eq!(by_name.len(), 1);
         assert_eq!(by_name[0].id, "browser-cache");
-        let by_sample = filter_categories(&cats, "big.tmp", true);
+        let by_sample = filter_categories(&cats, CleanupScope::All, "big.tmp", true);
         assert_eq!(by_sample.len(), 3);
-        assert_eq!(filter_categories(&cats, r"c:\temp", true).len(), 3);
+        assert_eq!(filter_categories(&cats, CleanupScope::All, r"c:\temp", true).len(), 3);
 
         // Preserve user's intentional advanced selection across rescans while dropping emptied items
         let mut prev = HashSet::from([

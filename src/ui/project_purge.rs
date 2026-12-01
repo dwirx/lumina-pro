@@ -6,11 +6,13 @@ use std::thread;
 
 use egui::{Context, ScrollArea, Ui};
 
+use crate::backend::local_storage::{Kind, LocalStorage};
 use crate::cleaner::{open_in_explorer, project};
 use crate::types::{format_bytes, CleanerError};
 
 #[derive(Default)]
 pub struct ProjectPurge {
+    pub(super) storage: Option<LocalStorage>,
     path: String,
     scan: Option<project::ProjectScan>,
     selected: HashSet<PathBuf>,
@@ -63,7 +65,6 @@ impl ProjectPurge {
     }
 
     pub fn show(&mut self, ui: &mut Ui, can_purge: bool) {
-        self.poll();
         ui.add_enabled_ui(!self.is_busy(), |ui| {
             ui.horizontal(|ui| {
                 let width = (ui.available_width() - 164.0).max(100.0);
@@ -271,7 +272,7 @@ impl ProjectPurge {
         }
     }
 
-    fn poll(&mut self) {
+    pub(super) fn poll(&mut self) {
         let Some(receiver) = &self.job else { return };
         let result = match receiver.try_recv() {
             Ok(result) => result,
@@ -291,7 +292,15 @@ impl ProjectPurge {
                 self.failures.clear();
             }
             Ok(Completed::Folder(None)) => {}
-            Ok(Completed::Scan(scan)) => self.scan = Some(scan),
+            Ok(Completed::Scan(scan)) => {
+                if let Some(store) = &self.storage {
+                    let bytes = scan.artifacts.iter().fold(0_u64, |sum, item| sum.saturating_add(item.bytes));
+                    let completeness = if scan.limited { " · Scan limit reached" } else { "" };
+                    store.record(Kind::Scan, "Project Purge", Some(Path::new(self.path.trim())),
+                        format!("{} artifact folders · {}{completeness}", scan.artifacts.len(), format_bytes(bytes)));
+                }
+                self.scan = Some(scan);
+            }
             Ok(Completed::Recycled(results)) => {
                 let mut moved = HashSet::new();
                 for (path, outcome) in results {
@@ -312,6 +321,9 @@ impl ProjectPurge {
                     moved.len(),
                     self.failures.len()
                 ));
+                if let (Some(store), Some(message)) = (&self.storage, &self.message) {
+                    store.record(Kind::Operation, "Project Purge cleanup", Some(Path::new(self.path.trim())), message.clone());
+                }
             }
             Err(error) => self.message = Some(error.to_string()),
         }

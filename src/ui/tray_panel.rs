@@ -1,5 +1,6 @@
 use super::*;
 use crate::backend::activity;
+use crate::ui::charging_panel::{recording_phase, rupiah};
 use std::sync::atomic::Ordering;
 
 fn tile() -> Frame {
@@ -9,7 +10,7 @@ fn tile() -> Frame {
         .inner_margin(Margin::symmetric(9.0, 6.0))
 }
 
-fn caption(ui: &mut Ui, text: impl Into<String>) {
+fn caption(ui: &mut Ui, text: impl Into<String>) -> egui::Response {
     ui.add(
         egui::Label::new(
             RichText::new(text.into())
@@ -17,7 +18,7 @@ fn caption(ui: &mut Ui, text: impl Into<String>) {
                 .color(theme::TEXT_SECONDARY),
         )
         .truncate(),
-    );
+    )
 }
 
 pub(super) fn headroom(s: &StatusSnapshot) -> Option<u8> {
@@ -38,6 +39,7 @@ impl StatusTab {
         ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
         let snapshot = self.snapshot.as_ref();
         ui.horizontal(|ui| {
+            panel_grip(ui, compact_id(), "Drag to move the tray panel");
             ui.heading(
                 RichText::new(
                     snapshot
@@ -72,6 +74,73 @@ impl StatusTab {
             );
         }
         ui.add_space(2.0);
+        let charging = self.charging.snapshot();
+        ui.ctx()
+            .request_repaint_after(crate::backend::charging::CONNECTION_INTERVAL);
+        tile().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Wall power")
+                        .strong()
+                        .color(theme::CLEANER_ACCENT_LIGHT),
+                );
+                if charging.battery.plugged_in == Some(true)
+                    && charging.settings.enabled
+                    && charging.storage_available
+                {
+                    let (dot, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                    ui.painter()
+                        .circle_filled(dot.center(), 2.5, theme::CLEANER_ACCENT_LIGHT);
+                    if let Some(phase) = recording_phase(ui, true) {
+                        ui.painter().circle_stroke(
+                            dot.center(),
+                            2.5 + 3.0 * phase,
+                            Stroke::new(
+                                1.0,
+                                theme::CLEANER_ACCENT_LIGHT.gamma_multiply(1.0 - phase),
+                            ),
+                        );
+                    }
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.small_button("Charging cost").clicked() {
+                        self.show_charging = true;
+                        *expand = true;
+                    }
+                });
+            });
+            let wall = charging.wall_power();
+            let watts =
+                wall.map_or_else(|| "— W".to_owned(), |wall| format!("{:.1} W", wall.watts));
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(watts)
+                        .size(22.0)
+                        .strong()
+                        .color(theme::TEXT_PRIMARY),
+                );
+                caption(ui, format!("Today {}", rupiah(charging.today.rupiah)));
+            });
+            let source = wall.map_or_else(
+                || {
+                    if charging.battery.plugged_in == Some(false) {
+                        "On battery"
+                    } else if charging.ready {
+                        "Wall reading unavailable"
+                    } else {
+                        "Reading power status…"
+                    }
+                },
+                |wall| wall.source.label(),
+            );
+            let (battery, detail) = metric_text(snapshot, 5);
+            let battery = charging
+                .battery
+                .percent
+                .map_or(battery, |percent| format!("{percent}%"));
+            caption(ui, format!("{source} · Battery {battery}")).on_hover_text(detail);
+        });
         for row in [[0, 1], [2, 6], [4, 3]] {
             ui.columns(2, |columns| {
                 for (col, index) in columns.iter_mut().zip(row) {
@@ -170,20 +239,6 @@ impl StatusTab {
                 }
             });
         }
-        tile().show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            let (battery, detail) = metric_text(snapshot, 5);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Battery").color(theme::CLEANER_ACCENT_LIGHT));
-                ui.label(
-                    RichText::new(battery)
-                        .size(20.0)
-                        .strong()
-                        .color(theme::TEXT_PRIMARY),
-                );
-            });
-            caption(ui, detail);
-        });
         let mut picked = None;
         tile().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
@@ -251,12 +306,16 @@ impl StatusTab {
         });
         if let Some(process) = picked {
             self.process_inspector.open(ui.ctx(), process, false);
+            self.show_charging = false;
             *expand = true;
         }
         ui.horizontal_wrapped(|ui| {
             *toggle = self.power_button(ui);
             *screen = ui.button("Clean Screen").clicked();
-            *expand |= ui.button("Open Status").clicked();
+            if ui.button("Open Status").clicked() {
+                self.show_charging = false;
+                *expand = true;
+            }
         });
         if self.power_error {
             caption(ui, "Windows could not change the display power request.");

@@ -348,7 +348,7 @@ pub struct CliArgs {
     )]
     pub open: Option<String>,
 
-    /// Launch a GUI tab (controls, clean, system-cleanup, apps, optimize, analyze, status, or network)
+    /// Launch a GUI tab (controls, clean, system-cleanup, apps, optimize, analyze, status, charging, network, or storage)
     #[arg(long, value_name = "TAB")]
     pub tab: Option<String>,
 }

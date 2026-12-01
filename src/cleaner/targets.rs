@@ -709,6 +709,19 @@ fn discover_category_specs() -> Vec<CategorySpec> {
             requires_admin_hint: false,
         });
     }
+    for category in super::deep_catalog::discover(local_app_data.as_deref(), app_data.as_deref()) {
+        specs.push(CategorySpec {
+            id: category.id,
+            name: category.name,
+            description: category.description,
+            group: if category.id == "deep-android" { CleanGroup::GpuDev } else { CleanGroup::BrowsersApps },
+            open_path: first_existing_or(&category.paths, cache_open.clone()),
+            paths: category.paths,
+            is_advanced: true,
+            is_recycle_bin: false,
+            requires_admin_hint: false,
+        });
+    }
     for (id, name, description, paths) in [
         (
             "ai-runtime-cache",
@@ -762,7 +775,7 @@ fn discover_category_specs() -> Vec<CategorySpec> {
 
 /// Number of configured product and cache path rules supported by the discovery catalog.
 pub fn supported_cache_locations() -> usize {
-    supported_locations()
+    supported_locations() + super::deep_catalog::rule_count()
 }
 
 /// Open Windows Disk Cleanup on the Windows drive.
@@ -1023,9 +1036,13 @@ enum TargetRule {
     Any,
     OldTemp,
     CloudLog,
+    CondaArchive,
+    MavenRemnant,
     DownloadedMsi,
     AiInstaller,
     ScoopAiVersion,
+    OldDeepInstaller,
+    OldLargeLog,
 }
 
 impl TargetRule {
@@ -1033,8 +1050,12 @@ impl TargetRule {
         match id {
             OLD_TEMP_ID => Self::OldTemp,
             "dev-gcloud" => Self::CloudLog,
+            "dev-conda" => Self::CondaArchive,
+            "dev-maven" => Self::MavenRemnant,
             "old-msi-downloads" => Self::DownloadedMsi,
             "ai-version-cache" => Self::AiInstaller,
+            super::deep_catalog::INSTALLER_ID => Self::OldDeepInstaller,
+            super::deep_catalog::LARGE_LOG_ID => Self::OldLargeLog,
             id if OLD_AI_SCOOP_IDS.contains(&id) => Self::ScoopAiVersion,
             _ => Self::Any,
         }
@@ -1046,12 +1067,16 @@ impl TargetRule {
             Self::Any => true,
             Self::OldTemp => old_temp_file(path, meta, SystemTime::now()),
             Self::CloudLog => old_file_metadata(path, meta, "log", 7),
+            Self::CondaArchive => super::developer::is_old_conda_archive(path, meta),
+            Self::MavenRemnant => super::developer::is_old_maven_remnant(path, meta),
             Self::DownloadedMsi => old_file_metadata(path, meta, "msi", 30),
             Self::AiInstaller => {
                 old_file_metadata(path, meta, "nupkg", 30)
                     && super::cache_catalog::is_unreferenced_ai_installer(path)
             }
             Self::ScoopAiVersion => false,
+            Self::OldDeepInstaller => super::deep_catalog::old_installer(path, meta),
+            Self::OldLargeLog => super::deep_catalog::old_large_log(path, meta),
         }
     }
 }

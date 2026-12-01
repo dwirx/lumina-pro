@@ -22,6 +22,10 @@ pub(super) enum Navigation {
 }
 
 impl SystemCleanup {
+    pub(super) fn report(&self) -> Option<&Result<Report, CleanerError>> {
+        self.report.as_ref()
+    }
+
     pub(super) fn busy(&self) -> bool {
         self.job.is_some()
     }

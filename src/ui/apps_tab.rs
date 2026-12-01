@@ -12,6 +12,7 @@ use crate::backend::apps::{
     RemovedApp, UninstallOutcome,
 };
 use crate::ui::theme;
+use crate::backend::local_storage::{Kind, LocalStorage};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum View {
@@ -48,6 +49,7 @@ impl Drop for SizeWorker {
 
 #[derive(Default)]
 pub struct AppsTab {
+    pub(super) storage: Option<LocalStorage>,
     startup: super::startup::Startup,
     startup_open: bool,
     inventory: AppInventory,
@@ -181,7 +183,6 @@ impl AppsTab {
         if !self.loaded && !self.startup_open {
             self.refresh(ui.ctx());
         }
-        self.poll(ui.ctx());
         self.poll_sizes();
         ui.add_enabled_ui(self.confirmation.is_none(), |ui| {
             self.toolbar(ui);
@@ -571,7 +572,7 @@ impl AppsTab {
         }
     }
 
-    fn poll(&mut self, ctx: &Context) {
+    pub(super) fn poll(&mut self, ctx: &Context) {
         let Some(worker) = &self.worker else { return };
         let result = match worker.try_recv() {
             Ok(result) => result,
@@ -605,6 +606,9 @@ impl AppsTab {
                     UninstallOutcome::Cancelled => ("Uninstall cancelled.", theme::TEXT_SECONDARY),
                     UninstallOutcome::Unverified => ("Removal could not be confirmed. Refresh Apps after the uninstaller finishes.", theme::TEXT_SECONDARY),
                 };
+                if let Some(store) = &self.storage {
+                    store.record(Kind::Operation, format!("Uninstall {}", app.name), None, detail);
+                }
                 self.set_inventory(inventory, ctx);
                 self.message = Some((format!("{} · {detail}", app.name), color));
             }
@@ -613,13 +617,25 @@ impl AppsTab {
                 self.set_inventory(inventory, ctx);
                 match result {
                     Ok(report) => {
-                        self.message = Some(cleanup_feedback(&report));
+                        let feedback = cleanup_feedback(&report);
+                        if let Some(store) = &self.storage {
+                            store.record(Kind::Operation, "App leftovers cleanup", None, feedback.0.clone());
+                        }
+                        self.message = Some(feedback);
                         self.cleanup_report = Some(report);
                     }
-                    Err(error) => self.message = Some((error, theme::STATUS_ERR)),
+                    Err(error) => {
+                        if let Some(store) = &self.storage {
+                            store.record(Kind::Operation, "App leftovers cleanup", None, "Cleanup failed. Open Apps for the error details.");
+                        }
+                        self.message = Some((error, theme::STATUS_ERR));
+                    }
                 }
             }
             Completed::Uninstall(app, Err(error)) => {
+                if let Some(store) = &self.storage {
+                    store.record(Kind::Operation, format!("Uninstall {}", app.name), None, "Uninstall failed.");
+                }
                 self.message = Some((format!("{} · {error}", app.name), theme::STATUS_ERR));
             }
         }

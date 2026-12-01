@@ -93,6 +93,33 @@ impl DiskTree {
         self.dirs.first().map_or(0, |d| d.dir_count)
     }
 
+    pub(super) fn indexed_sizes(&self) -> impl Iterator<Item = u64> + '_ {
+        self.files.iter().map(|file| file.size_bytes)
+    }
+
+    pub(super) fn indexed_names(&self) -> impl Iterator<Item = &str> + '_ {
+        self.files.iter().map(|file| file.name.as_str())
+    }
+
+    pub(super) fn indexed_file(&self, index: usize) -> FileSearchItem {
+        let file = &self.files[index];
+        FileSearchItem {
+            name: file.name.clone(),
+            path: self.reconstruct_file_path(file),
+            size_bytes: file.size_bytes,
+            allocated_bytes: file.allocated_bytes,
+            ext: extract_extension(&file.name),
+            category: file.category,
+            modified_unix: file.modified_unix,
+        }
+    }
+
+    pub(super) fn indexed_empty_directories(&self) -> impl Iterator<Item = PathBuf> + '_ {
+        self.dirs.iter().enumerate().skip(1)
+            .filter(|(_, dir)| dir.subdirs.is_empty() && dir.direct_files.is_empty())
+            .map(|(index, _)| self.reconstruct_dir_path(index as u32))
+    }
+
     /// Wall-clock scan duration in milliseconds.
     pub fn duration_ms(&self) -> u64 {
         self.duration_ms
@@ -175,6 +202,17 @@ impl DiskTree {
         ext_filter: Option<&str>,
         limit: usize,
     ) -> Vec<FileSearchItem> {
+        self.filter_top_files(query, ext_filter, limit, 0, |_, _| true)
+    }
+
+    pub(crate) fn filter_top_files(
+        &self,
+        query: &str,
+        ext_filter: Option<&str>,
+        limit: usize,
+        minimum_bytes: u64,
+        include: impl Fn(&str, u64) -> bool,
+    ) -> Vec<FileSearchItem> {
         if limit == 0 || self.files.is_empty() {
             return Vec::new();
         }
@@ -191,6 +229,12 @@ impl DiskTree {
         let mut results = Vec::with_capacity(limit.min(self.files.len()));
 
         for file in &self.files {
+            if file.size_bytes < minimum_bytes {
+                break;
+            }
+            if !include(&file.name, file.modified_unix) {
+                continue;
+            }
             if let Some(ref want_ext) = clean_ext {
                 let actual_ext = extract_extension(&file.name);
                 if &actual_ext != want_ext {

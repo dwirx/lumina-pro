@@ -3,7 +3,9 @@ pub mod app;
 mod app_icons;
 mod apps_tab;
 mod brand_menu;
+mod charging_panel;
 pub mod cleaner_tab;
+mod finder_panel;
 mod network_tab;
 mod optimize_tab;
 mod planet;
@@ -11,6 +13,8 @@ mod project_purge;
 mod startup;
 mod status_tab;
 mod status_tray;
+mod storage_inventory_panel;
+mod storage_tab;
 pub mod theme;
 pub mod treemap;
 pub mod wiztree_view;
@@ -26,7 +30,7 @@ pub fn run_gui(brightness: BrightnessManager, audio: AudioManager) -> Result<()>
 }
 
 /// Launches the Windows desktop GUI, optionally opening directly onto a requested initial tab
-/// (`"controls"`, `"clean"`, `"apps"`, `"optimize"`, `"analyze"`, `"status"`, or `"network"`).
+/// (`"controls"`, `"clean"`, `"apps"`, `"optimize"`, `"analyze"`, `"status"`, `"network"`, or `"storage"`).
 pub fn run_gui_with_tab(
     brightness: BrightnessManager,
     audio: AudioManager,

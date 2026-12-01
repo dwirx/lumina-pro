@@ -11,17 +11,21 @@
 
 mod analyze;
 mod cache_catalog;
+mod deep_catalog;
 mod delivery;
 mod developer;
 mod drives;
+pub(crate) mod finder;
 mod mft;
 pub mod project;
 mod scanner;
+pub(crate) mod storage_inventory;
+pub(crate) mod storage_review;
 pub(crate) mod system_cleanup;
 mod targets;
 
 pub use analyze::{file_context, find_file_users, is_analyze_recyclable, recycle_analyze_items};
-pub(crate) use cache_catalog::{is_plain_path, is_reparse};
+pub(crate) use cache_catalog::{is_local_absolute, is_plain_path, is_reparse};
 pub(crate) use drives::system_volume;
 #[cfg(windows)]
 pub(crate) use drives::windows_system_directory;

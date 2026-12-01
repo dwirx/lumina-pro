@@ -113,6 +113,7 @@ Open **Clean** to scan supported locations for the current installation. The cat
 - **Delivery Optimization Cache** previews completed, unpinned downloads and uses the Windows cleanup cmdlet when Lumina is elevated. **More → Delivery Optimization…** opens Windows Disk Cleanup.
 - **Developer Cleanup** filters the checklist to package stores, download caches, IDE indexes and cached extension packages. It includes pnpm, Yarn, Bun, pip, Go, Cargo, rustup, NuGet, Visual Studio, VS Code, Cursor, JetBrains, Google Cloud CLI logs, Hex, Haskell Stack, and Opam.
 - **Old Downloaded MSI Installers** checks known updater staging folders for downloads aged at least 30 days. **Older Scoop AI App Versions** checks supported apps with a verified active version. **More → Uninstalled App Leftovers…** opens the app-specific cleanup list.
+- **Deep Cleaner 2.0** adds focused rules for AI desktop runtime caches, video editors, graphics, game launchers, messaging apps, and Android Studio. Old staged packages and large diagnostic logs have age checks. The catalog combines these rules with the existing browser, developer, and Windows update categories. **Storage → Managed tools** shows AI sessions, SDKs, emulators, and virtual machines for inspection. Project cleanup remains available through **Project Purge**.
 
 #### Project Purge
 
@@ -122,6 +123,11 @@ Open **Clean → Project Purge**, browse to a project or workspace, and choose *
 
 - Select a drive and choose **Map selected drive**. Click a folder tile or sidebar row to browse its contents by size. Use the breadcrumb or **Up** to return to the map, and choose **Largest files** for the biggest files in the scan. Right-click an item for Explorer, path copying, and Recycle Bin actions. Open **Detailed tables** for file-type and extension analysis.
 
+#### Duplicate & Similar File Finder
+
+- Open **Analyze → File finder** after a disk or folder scan. Exact duplicates reuse the current index and compare file size, BLAKE3 samples, then BLAKE3 over the full primary file contents. Windows file IDs collapse hard-link aliases, and files with more than one hard link contribute zero to the reclaim estimate.
+- Images use a perceptual hash. Video uses frames and music uses spectral fingerprints sampled from the first 48 seconds. Media results are approximate pairs for review. Video and audio modes require FFmpeg on PATH or the absolute path in `LUMINA_FFMPEG`. Administrator mode uses only the explicit path.
+- The same panel lists large files, lists files by modification age, checks empty folders on disk, and finds shortcut files with missing local targets. Results link to Explorer and support path copying. Searches report skipped entries and sampling or display limits.
 
 Built for maximum Windows scanning speed and visual clarity:
 
@@ -142,6 +148,10 @@ Built for maximum Windows scanning speed and visual clarity:
 - Health shows CPU and memory headroom. Thermal shows the Windows thermal-zone temperature and a supported GPU sensor. Battery capacity and charge state use hardware readings when available.
 
 - Open **Status** with `Ctrl+3` or `--tab status`. The charts update about once per second and show up to 30 samples. Disk shows read and write rates, and Network shows download and upload rates. Readings depend on the available Windows counters and hardware.
+- Open **Status → Charging cost** or start with `--tab charging` to estimate electricity costs in rupiah. Lumina checks AC once per second and samples power every five seconds while running. The panel shows the current session, recent power, and daily and monthly totals. Set your tariff, adapter efficiency, and system load in **Settings**. To calibrate the automatic estimate, enter the average wall watts with the battery idle. Lumina uses that value for the system and adds the Windows battery charge rate adjusted for adapter efficiency. You can also enter separate fixed wall-meter readings or use the standalone calculator.
+- For live AC watts, plug the laptop charger into a compatible Shelly Gen2+ power-metering plug and enter its local IPv4 address in **Charging cost → Settings**. Lumina reads outlet 0 through the local status API. If the meter is unavailable, the panel shows the fallback source. The notification-area tooltip and compact tray panel show watts and today's cost. Choose **Charging cost** from the tray menu to open the full panel.
+- **PLN household presets** use energy rates from the [ESDM tariff table](https://jdih.esdm.go.id/storage/document/Permen%20ESDM%20Nomor%207%20Tahun%202024.pdf#page=12). The presets label prepaid subsidized rates separately and keep the Rp/kWh fields editable for other billing arrangements. ESDM confirmed no tariff change for non-subsidized customers in [October–December 2026](https://gatrik.esdm.go.id/berita/jaga-daya-beli-dan-daya-saing-industri-menteri-esdm-tarif-listrik-tw-iv-tetap).
+- **Charging cost → Data** exports or restores a JSON backup of charging settings, daily history, and the latest AC session. Clear history and the saved session with confirmation, with an option to reset charging settings. Lumina resumes the last open session when Windows still reports AC connected and records usage while running. Drag the dotted grip on the tray panel or floating bar to move it. Lumina remembers both positions in SQLite.
 - Search processes by name, PID, or path and click a column to sort. Click a process to inspect its parent chain, command line, I/O, ports, and related processes when Windows makes those details available.
 - Right-click a process or use its **⋯** button to pin it for the session, see which process launched it, locate its executable, or copy its name or PID. **Close normally** requests that the process close its open windows. **Force quit** ends the selected process directly. Both actions require confirmation.
 - Left-click the Lumina notification-area icon or choose **Tray panel** in Status to open the live monitor. It shows CPU and GPU activity, memory, free space on the Windows drive, network traffic, disk activity, battery, and the five busiest processes. Select a process for details. Session counters track completed maintenance until Lumina exits. Right-click for **Open Status**, **Keep Screen On**, **Clean Screen**, and **Quit**. The runner animates faster as CPU load rises. Minimizing the main window keeps the tray active.
@@ -170,6 +180,15 @@ Built for maximum Windows scanning speed and visual clarity:
 - **Run test** measures HTTPS latency, jitter, download, and upload using the Windows HTTP stack and Windows proxy settings. Select Cloudflare, LibreSpeed Prague, or LibreSpeed London to compare results from a single server. **Auto** retries unavailable measurements with another server and identifies the source of each result. **Server diagnostics** lists failed attempts. The test uses up to 20 MB of test payload.
 - **Connection** shows local IPv4 and IPv6, DNS, gateway, link speed, and Windows proxy settings. **Look up IP & ISP** requests the public connection details from IPWho.
 
+### 9. Local Storage
+
+- Open **Storage** with `Ctrl+8` or `--tab storage`. **Scan history** and **Operation logs** are searchable and stored locally in SQLite at `%LOCALAPPDATA%\LuminaPro\local-storage.sqlite3`. Records start when this version of Lumina runs.
+- **Preferences** controls the opening tab, recording for each activity type, and retention of 30, 90, or 365 days. Select which records to clear, confirm, and use **Compact SQLite** to recover unused space in the database.
+- **Overview** checks supported locations when you open Storage. It shows free space on the Windows drive and sorts detected model, developer, backup, and Downloads folders by measured size. Use **Scan again** to refresh. Folder measurements skip linked paths and may be unavailable when access or scan limits prevent a complete measurement.
+- **File scan** checks Downloads, the Windows drive, or a chosen local folder for large files, older installers, and logs. Filter by size and time since modification, then search the results by path or name. Select files individually and confirm the move to the Recycle Bin. The bin still occupies disk space until you empty it.
+- **Detected locations** includes supported LM Studio, Ollama, Hugging Face, Jan, GPT4All, PyTorch, Whisper, Apple, and Samsung Smart Switch storage. LM Studio detection reads its configured model path and checks its standard locations. Inspect size in Analyze, select downloaded PyTorch and Whisper files for review, or list and remove models through the local Ollama server. Follow the provider's instructions for other model libraries and device backups.
+- **Developer caches** opens Clean with developer categories filtered. Conda cleanup includes downloaded package archives older than 30 days. Maven cleanup includes old failure markers and partial downloads. **App leftovers** opens the tracked-app and Scoop review. Use the Local and Roaming AppData shortcuts to inspect folders from other apps you recognize as uninstalled.
+
 ## Administrator Mode & NTFS MFT Turbo
 
 Lumina Pro works out of the box without Administrator rights, and offers **1-click UAC elevation** whenever you want maximum cleaning power and MFT Turbo speed:
@@ -196,8 +215,9 @@ Clicking **`Relaunch as Admin`** (in the top status bar, Quick Cleaner banner, o
 | `Ctrl+5` | Global | Open **Optimize** |
 | `Ctrl+6` | Global | Open **Analyze** |
 | `Ctrl+7` | Global | Open **Network** |
+| `Ctrl+8` | Global | Open **Storage** |
 | `Esc` | Compact Status or Clean Screen | Close the compact window or exit fullscreen cleaning mode |
-| `R` | Controls, Clean, Apps, Optimize, or Analyze | Refresh the active view when a text field is unfocused |
+| `R` | Controls, Clean, Apps, Optimize, Analyze, Network, or Storage | Refresh the active view when a text field is unfocused |
 | `Up` / `Right` | Controls tab | Increase brightness by `+5%` |
 | `Down` / `Left` | Controls tab | Decrease brightness by `-5%` |
 | `1` / `2` / `3` / `4` | Controls tab | Apply brightness preset (`20%` / `45%` / `75%` / `100%`) |
@@ -223,6 +243,7 @@ win-brightness.exe --tab optimize   # Open maintenance preview
 win-brightness.exe --tab analyze    # Open system drive analysis
 win-brightness.exe --tab status     # Open GUI directly on live System Status
 win-brightness.exe --tab network    # Open Network Monitor
+win-brightness.exe --tab storage    # Open Local Storage
 ```
 
 ### Displays & Brightness

@@ -1,4 +1,5 @@
 use std::collections::{HashSet, VecDeque};
+use std::path::PathBuf;
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -10,9 +11,11 @@ use egui::{
 };
 
 use crate::backend::process_inspection::{self as process_backend, ProcessKey};
+use crate::backend::charging::PanelWindow;
 use crate::backend::status::{ProcessStats, StatusSampler, StatusSnapshot};
 use crate::types::format_bytes;
 
+use super::charging_panel::ChargingPanel;
 use super::status_tray::{StatusTray, TrayAction};
 use super::theme;
 
@@ -28,8 +31,10 @@ mod process_inspector;
 use process_inspector::{ProcessAction, ProcessInspector};
 
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
+pub const CHARGING_TAB_ARG: &str = "charging";
 const HISTORY_LENGTH: usize = 30;
 const COMPACT_SIZE: [f32; 2] = [365.0, 714.0];
+const FLOATING_SIZE: [f32; 2] = [384.0, 38.0];
 const STATUS_ACCENT: Color32 = theme::AUDIO_ACCENT_LIGHT;
 const SECONDARY_RATE: Color32 = Color32::from_rgb(0xeb, 0xb0, 0x78);
 const METRICS: [(&str, Color32); 6] = [
@@ -155,6 +160,8 @@ impl ProcessColumn {
 
 pub struct StatusTab {
     worker: StatusWorker,
+    charging: ChargingPanel,
+    show_charging: bool,
     tray: Option<StatusTray>,
     snapshot: Option<StatusSnapshot>,
     processes_ready: bool,
@@ -166,7 +173,10 @@ pub struct StatusTab {
     process_inspector: ProcessInspector,
     pinned_processes: HashSet<ProcessKey>,
     compact: Option<ViewportBuilder>,
+    compact_move: PanelMove,
     floating_bar: bool,
+    floating_origin: Option<Pos2>,
+    floating_move: PanelMove,
     clean_screen: Option<clean_screen::Session>,
     keep_screen_on: bool,
     power_error: bool,
@@ -174,15 +184,20 @@ pub struct StatusTab {
 }
 
 impl StatusTab {
-    pub fn new(ctx: Context) -> Self {
+    pub fn new(ctx: Context, database: Option<PathBuf>, show_charging: bool) -> Self {
         clean_screen::install_font(&ctx);
         let tray = StatusTray::new(ctx.clone());
-        Self::with_tray(ctx, tray)
+        let mut tab = Self::with_tray(ctx, tray);
+        tab.charging.attach(database, tab.tray.as_ref().map(StatusTray::power_sink));
+        tab.show_charging = show_charging;
+        tab
     }
 
     fn with_tray(ctx: Context, tray: Option<StatusTray>) -> Self {
         Self {
             worker: StatusWorker::new(ctx, tray.as_ref()),
+            charging: ChargingPanel::default(),
+            show_charging: false,
             tray,
             snapshot: None,
             processes_ready: false,
@@ -194,7 +209,10 @@ impl StatusTab {
             process_inspector: ProcessInspector::default(),
             pinned_processes: HashSet::new(),
             compact: None,
+            compact_move: PanelMove::default(),
             floating_bar: false,
+            floating_origin: None,
+            floating_move: PanelMove::default(),
             clean_screen: None,
             keep_screen_on: false,
             power_error: false,
@@ -206,6 +224,10 @@ impl StatusTab {
         self.keep_screen_on
     }
 
+    pub fn showing_charging(&self) -> bool {
+        self.show_charging
+    }
+
     pub fn is_floating_bar_open(&self) -> bool {
         self.floating_bar
     }
@@ -213,6 +235,9 @@ impl StatusTab {
     pub fn toggle_floating_bar(&mut self, ctx: &Context) {
         self.floating_bar = !self.floating_bar;
         if self.floating_bar {
+            self.floating_move = PanelMove::default();
+            self.floating_origin = self.charging.snapshot().positions.floating
+                .map(|position| visible_position(ctx, position, Vec2::from(FLOATING_SIZE)));
             ctx.send_viewport_cmd_to(floating_bar_id(), ViewportCommand::Minimized(false));
         }
         ctx.request_repaint();
@@ -236,8 +261,9 @@ impl StatusTab {
                 TrayAction::OpenCompact(location) => {
                     self.open_panel(ctx, location);
                 }
-                TrayAction::OpenStatus => {
+                TrayAction::OpenStatus | TrayAction::OpenCharging => {
                     self.compact = None;
+                    self.show_charging = matches!(action, TrayAction::OpenCharging);
                     open_status = true;
                     focus_main_window(ctx);
                 }
@@ -263,16 +289,18 @@ impl StatusTab {
             .with_resizable(false)
             .with_window_level(WindowLevel::AlwaysOnTop)
             .with_taskbar(false);
-        if let Some((position, size)) = compact_position(ctx, anchor) {
+        let saved = self.charging.snapshot().positions.tray;
+        if let Some((position, size)) = compact_position(ctx, anchor, saved) {
             builder = builder.with_position(position).with_inner_size(size);
         }
+        self.compact_move = PanelMove::default();
         self.compact = Some(builder);
         ctx.send_viewport_cmd_to(compact_id(), ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd_to(compact_id(), ViewportCommand::Focus);
     }
 
     pub fn update(&mut self, dashboard: bool) {
-        let mode = if dashboard {
+        let mode = if dashboard && !self.show_charging {
             SamplingMode::Dashboard
         } else if self.compact.is_some() || self.floating_bar {
             SamplingMode::Compact
@@ -341,6 +369,19 @@ impl StatusTab {
     }
 
     pub fn show(&mut self, ui: &mut Ui) {
+        if self.show_charging {
+            ui.horizontal(|ui| {
+                ui.heading("Charging cost");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button("System status").clicked() {
+                        self.show_charging = false;
+                    }
+                });
+            });
+            ui.add_space(5.0);
+            self.charging.show(ui);
+            return;
+        }
         ui.add_enabled_ui(!self.process_inspector.modal_open(), |ui| {
             self.show_dashboard(ui);
         });
@@ -357,6 +398,9 @@ impl StatusTab {
             ui.heading("System status");
             self.show_freshness(ui);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button(RichText::new("Charging cost").color(theme::CLEANER_ACCENT_LIGHT)).clicked() {
+                    self.show_charging = true;
+                }
                 if ui.button("Tray panel").clicked() {
                     self.open_panel(ui.ctx(), None);
                 }
@@ -843,7 +887,7 @@ impl StatusTab {
         let Some(builder) = self.compact.clone() else {
             return open_status;
         };
-        let (close, expand, toggle, screen) =
+        let (close, expand, toggle, screen, position) =
             ctx.show_viewport_immediate(compact_id(), builder, |ctx, class| {
                 let mut close = ctx.input(|input| input.key_pressed(Key::Escape));
                 let mut expand = false;
@@ -878,9 +922,10 @@ impl StatusTab {
                         .show(ctx, content);
                     close |= ctx.input(|input| input.viewport().close_requested());
                 }
-                (close, expand, toggle, screen)
+                (close, expand, toggle, screen, panel_position(ctx, class))
             });
 
+        self.compact_move.save(ctx, &self.charging, PanelWindow::Tray, compact_id(), position, close || expand || screen);
         if screen {
             self.start_clean_screen();
         }
@@ -923,32 +968,27 @@ impl StatusTab {
             .and_then(|s| s.network_up_per_sec)
             .map_or_else(|| "—".into(), |v| format!("{}/s", format_bytes(v)));
 
-        let builder = ViewportBuilder::default()
+        let mut builder = ViewportBuilder::default()
             .with_title("Lumina Floating Bar")
-            .with_inner_size([368.0, 38.0])
+            .with_inner_size(FLOATING_SIZE)
             .with_decorations(false)
             .with_resizable(false)
             .with_window_level(WindowLevel::AlwaysOnTop)
             .with_taskbar(false);
+        if let Some(position) = self.floating_origin {
+            builder = builder.with_position(position);
+        }
 
-        let (close, expand) =
+        let (close, expand, position) =
             ctx.show_viewport_immediate(floating_bar_id(), builder, |ctx, class| {
                 let mut close = ctx.input(|input| {
                     input.key_pressed(Key::Escape) || input.viewport().close_requested()
                 });
                 let mut expand = false;
                 let content = |ui: &mut Ui| {
-                    // Drag anywhere on the background to move the floating bar
-                    let bg_resp = ui.interact(
-                        ui.max_rect(),
-                        ui.id().with("floating_bar_drag"),
-                        Sense::drag(),
-                    );
-                    if bg_resp.drag_started() {
-                        ctx.send_viewport_cmd(ViewportCommand::StartDrag);
-                    }
                     ui.horizontal_centered(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
+                        panel_grip(ui, floating_bar_id(), "Drag to move Floating Bar");
                         ui.label(
                             RichText::new("CPU")
                                 .size(10.5)
@@ -1017,9 +1057,10 @@ impl StatusTab {
                         )
                         .show(ctx, content);
                 }
-                (close, expand)
+                (close, expand, panel_position(ctx, class))
             });
 
+        self.floating_move.save(ctx, &self.charging, PanelWindow::Floating, floating_bar_id(), position, close);
         if close {
             self.floating_bar = false;
             ctx.request_repaint();
@@ -1070,6 +1111,139 @@ fn compact_id() -> ViewportId {
 
 fn floating_bar_id() -> ViewportId {
     ViewportId::from_hash_of("status_floating_bar")
+}
+
+#[derive(Default)]
+struct PanelMove {
+    initial: Option<Pos2>,
+    candidate: Option<(Pos2, Instant)>,
+    saved: Option<Pos2>,
+}
+
+impl PanelMove {
+    fn save(
+        &mut self,
+        ctx: &Context,
+        charging: &ChargingPanel,
+        panel: PanelWindow,
+        viewport: ViewportId,
+        observed: Option<Pos2>,
+        closing: bool,
+    ) {
+        let Some(observed) = observed.filter(|p| p.x.is_finite() && p.y.is_finite()) else {
+            return;
+        };
+        let position = Pos2::new(observed.x.round(), observed.y.round());
+        let first = *self.initial.get_or_insert(position);
+        if self.saved.unwrap_or(first) == position {
+            self.candidate = None;
+            return;
+        }
+        let now = Instant::now();
+        if self.candidate.is_none_or(|(candidate, _)| candidate != position) {
+            self.candidate = Some((position, now));
+        }
+        let settle = Duration::from_millis(300);
+        let elapsed = self.candidate.map_or(Duration::ZERO, |(_, since)| now.duration_since(since));
+        if !closing && elapsed < settle {
+            ctx.request_repaint_after_for(settle - elapsed, viewport);
+        } else if charging.save_position(panel, [position.x, position.y]) {
+            self.saved = Some(position);
+            self.candidate = None;
+        }
+    }
+}
+
+fn panel_position(ctx: &Context, class: ViewportClass) -> Option<Pos2> {
+    if class == ViewportClass::Embedded {
+        return None;
+    }
+    ctx.input(|input| input.viewport().outer_rect.map(|rect| rect.min))
+}
+
+fn panel_grip(ui: &mut Ui, id: ViewportId, hint: &str) {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(15.0, 19.0), Sense::drag());
+    let response = response.on_hover_text(hint);
+    if ui.ctx().viewport_id() == id {
+        move_panel_with_pointer(ui, rect, response.id);
+    }
+    let active = response.hovered() || response.dragged();
+    let cursor = if response.dragged() { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab };
+    response.on_hover_cursor(cursor);
+    let color = if active { theme::TEXT_PRIMARY } else { theme::TEXT_SECONDARY };
+    for x in [-2.5, 2.5] {
+        for y in [-5.0, 0.0, 5.0] {
+            ui.painter().circle_filled(rect.center() + Vec2::new(x, y), 1.1, color);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn move_panel_with_pointer(ui: &Ui, grip: egui::Rect, id: egui::Id) {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+
+    #[derive(Clone, Copy)]
+    struct Drag {
+        origin: Pos2,
+        offset: Vec2,
+        moved: bool,
+    }
+
+    let (inner, outer, press, down, released) = ui.input(|input| {
+        let press = input.events.iter().rev().find_map(|event| match event {
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                ..
+            } if grip.contains(*pos) => Some(*pos),
+            _ => None,
+        });
+        (
+            input.viewport().inner_rect,
+            input.viewport().outer_rect,
+            press,
+            input.pointer.primary_down(),
+            input.pointer.primary_released(),
+        )
+    });
+    let mut drag = ui.ctx().data(|data| data.get_temp::<Drag>(id));
+    if let (Some(press), Some(inner), Some(outer)) = (press, inner, outer) {
+        drag = Some(Drag {
+            origin: outer.min,
+            offset: inner.min - outer.min + press.to_vec2(),
+            moved: false,
+        });
+    }
+    if let Some(mut drag) = drag {
+        if down || released || press.is_some() {
+            let mut pointer = POINT::default();
+            if unsafe { GetCursorPos(&mut pointer) }.is_ok() {
+                let scale = ui.ctx().pixels_per_point();
+                let position = Pos2::new(pointer.x as f32 / scale, pointer.y as f32 / scale) - drag.offset;
+                drag.moved |= position.distance(drag.origin) >= 3.0;
+                if drag.moved && outer.is_none_or(|actual| position.distance(actual.min) >= 1.0) {
+                    ui.ctx().send_viewport_cmd(ViewportCommand::OuterPosition(position));
+                }
+            }
+        }
+        if down {
+            ui.ctx().data_mut(|data| data.insert_temp(id, drag));
+            ui.ctx().request_repaint_after(Duration::from_millis(16));
+        } else {
+            ui.ctx().data_mut(|data| data.remove::<Drag>(id));
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn move_panel_with_pointer(ui: &Ui, _: egui::Rect, id: egui::Id) {
+    if ui.input(|input| input.pointer.primary_pressed() && input.pointer.interact_pos().is_some())
+        && ui.memory(|memory| memory.is_being_dragged(id))
+    {
+        ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
+    }
 }
 
 fn process_row(
@@ -1168,17 +1342,12 @@ fn process_row(
 }
 
 #[cfg(windows)]
-fn compact_position(ctx: &Context, anchor: Option<[i32; 2]>) -> Option<(Pos2, Vec2)> {
+fn monitor_work_area(ctx: &Context, [x, y]: [i32; 2]) -> Option<egui::Rect> {
     use windows::Win32::Foundation::POINT;
     use windows::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     };
 
-    let [x, y] = anchor.unwrap_or_else(|| {
-        let mut pt = POINT::default();
-        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt) };
-        [pt.x, pt.y]
-    });
     let monitor = unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) };
     let mut info = MONITORINFO {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
@@ -1190,33 +1359,68 @@ fn compact_position(ctx: &Context, anchor: Option<[i32; 2]>) -> Option<(Pos2, Ve
 
     let scale = ctx.pixels_per_point();
     let work = info.rcWork;
-    let left = work.left as f32 / scale;
-    let right = work.right as f32 / scale;
-    let top = work.top as f32 / scale;
-    let bottom = work.bottom as f32 / scale;
+    Some(egui::Rect::from_min_max(
+        Pos2::new(work.left as f32 / scale, work.top as f32 / scale),
+        Pos2::new(work.right as f32 / scale, work.bottom as f32 / scale),
+    ))
+}
+
+#[cfg(windows)]
+fn visible_position(ctx: &Context, [x, y]: [f32; 2], size: Vec2) -> Pos2 {
+    let scale = ctx.pixels_per_point();
+    let anchor = [(x * scale) as i32, (y * scale) as i32];
+    let position = Pos2::new(x, y);
+    monitor_work_area(ctx, anchor).map_or(position, |work| clamp_panel(position, work, size))
+}
+
+#[cfg(not(windows))]
+fn visible_position(_: &Context, [x, y]: [f32; 2], _: Vec2) -> Pos2 {
+    Pos2::new(x, y)
+}
+
+#[cfg(windows)]
+fn clamp_panel(position: Pos2, work: egui::Rect, size: Vec2) -> Pos2 {
+    Pos2::new(
+        position.x.clamp(work.left(), (work.right() - size.x).max(work.left())),
+        position.y.clamp(work.top(), (work.bottom() - size.y).max(work.top())),
+    )
+}
+
+#[cfg(windows)]
+fn compact_position(
+    ctx: &Context,
+    anchor: Option<[i32; 2]>,
+    saved: Option<[f32; 2]>,
+) -> Option<(Pos2, Vec2)> {
+    use windows::Win32::Foundation::POINT;
+    let scale = ctx.pixels_per_point();
+    let [x, y] = saved.map(|[x, y]| [(x * scale) as i32, (y * scale) as i32]).or(anchor).unwrap_or_else(|| {
+        let mut pt = POINT::default();
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt) };
+        [pt.x, pt.y]
+    });
+    let work = monitor_work_area(ctx, [x, y])?;
     let size = Vec2::new(
-        COMPACT_SIZE[0].min((right - left - 12.0).max(1.0)),
-        COMPACT_SIZE[1].min((bottom - top - 12.0).max(1.0)),
+        COMPACT_SIZE[0].min((work.width() - 12.0).max(1.0)),
+        COMPACT_SIZE[1].min((work.height() - 12.0).max(1.0)),
     );
-    let (px, py) = anchor.map_or((right - size.x - 6.0, bottom - size.y - 6.0), |_| {
-        let py = if y as f32 / scale < (top + bottom) * 0.5 {
+    let position = if let Some([x, y]) = saved {
+        Pos2::new(x, y)
+    } else if anchor.is_some() {
+        let py = if y as f32 / scale < work.center().y {
             y as f32 / scale + 7.0
         } else {
             y as f32 / scale - size.y - 7.0
         };
-        (x as f32 / scale - size.x * 0.5, py)
-    });
-    Some((
-        Pos2::new(
-            px.clamp(left, (right - size.x).max(left)),
-            py.clamp(top, (bottom - size.y).max(top)),
-        ),
-        size,
-    ))
+        Pos2::new(x as f32 / scale - size.x * 0.5, py)
+    } else {
+        work.right_bottom() - size - Vec2::splat(6.0)
+    };
+    Some((clamp_panel(position, work, size), size))
 }
 
 #[cfg(not(windows))]
-fn compact_position(_: &Context, _: Option<[i32; 2]>) -> Option<(Pos2, Vec2)> {
+fn compact_position(_: &Context, _: Option<[i32; 2]>, _: Option<[f32; 2]>) -> Option<(Pos2, Vec2)> {
     None
 }
 

@@ -409,8 +409,12 @@ fn installed_git() -> Option<PathBuf> {
     .find(|path| is_plain_path(path) && path.is_file())
 }
 
-#[cfg(windows)]
 pub fn pick_folder() -> Result<Option<PathBuf>, CleanerError> {
+    pick_folder_with_owner(0)
+}
+
+#[cfg(windows)]
+pub(crate) fn pick_folder_with_owner(owner: isize) -> Result<Option<PathBuf>, CleanerError> {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
     use windows::Win32::Foundation::HWND;
@@ -445,7 +449,7 @@ pub fn pick_folder() -> Result<Option<PathBuf>, CleanerError> {
                     | FOS_PATHMUSTEXIST,
             )
             .map_err(error)?;
-        if let Err(failure) = dialog.Show(HWND::default()) {
+        if let Err(failure) = dialog.Show(HWND(owner as _)) {
             return if failure.code().0 as u32 == 0x800704c7 {
                 Ok(None)
             } else {
@@ -464,7 +468,7 @@ pub fn pick_folder() -> Result<Option<PathBuf>, CleanerError> {
 }
 
 #[cfg(not(windows))]
-pub fn pick_folder() -> Result<Option<PathBuf>, CleanerError> {
+pub(crate) fn pick_folder_with_owner(_owner: isize) -> Result<Option<PathBuf>, CleanerError> {
     Err(CleanerError::Io(
         "The folder picker is available on Windows.".into(),
     ))

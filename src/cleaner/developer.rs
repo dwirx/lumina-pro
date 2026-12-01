@@ -18,6 +18,23 @@ pub(super) fn discover(
     roaming: Option<&Path>,
     home: Option<&Path>,
 ) -> Vec<DeveloperCache> {
+    discover_caches(local, roaming, home, false)
+}
+
+pub(super) fn storage_roots(
+    local: Option<&Path>,
+    roaming: Option<&Path>,
+    home: Option<&Path>,
+) -> Vec<DeveloperCache> {
+    discover_caches(local, roaming, home, true)
+}
+
+fn discover_caches(
+    local: Option<&Path>,
+    roaming: Option<&Path>,
+    home: Option<&Path>,
+    roots_only: bool,
+) -> Vec<DeveloperCache> {
     let mut categories = Vec::new();
     let mut add = |id, name, description, roots: &[(Option<&Path>, &[&str])]| {
         categories.push(DeveloperCache {
@@ -153,6 +170,8 @@ pub(super) fn discover(
             &[r"NuGet\v3-cache", r"NuGet\Cache", r"NuGet\http-cache"],
         )],
     );
+    add("dev-conda", "Conda Downloaded Archives", "Cached .conda and .tar.bz2 packages older than 30 days. Extracted packages can be referenced by environments.", &[]);
+    add("dev-maven", "Maven Download Remnants", "Failed download markers and partial transfers older than 30 days.", &[]);
     add(
         "dev-visual-studio",
         "Visual Studio Component & Image Cache",
@@ -222,7 +241,64 @@ pub(super) fn discover(
             category.paths.extend(paths);
         }
     };
+    let npm = env_path("npm_config_cache").map(|root| root.join("_cacache"));
+    append(
+        "dev-caches",
+        npm.into_iter().filter(|path| is_plain_path(path) && path.is_dir()).collect(),
+    );
+    if let Some(pip) = env_path("PIP_CACHE_DIR") {
+        let paths = ["http-v2", "http", "wheels"].into_iter().map(|leaf| pip.join(leaf))
+            .filter(|path| is_plain_path(path) && path.is_dir()).collect();
+        append("dev-pip", paths);
+    }
+    if roots_only {
+        for (id, variable) in [
+            ("dev-caches", "UV_CACHE_DIR"),
+            ("dev-yarn", "YARN_CACHE_FOLDER"),
+            ("dev-nuget", "NUGET_HTTP_CACHE_PATH"),
+        ] {
+            let root = env_path(variable).filter(|path| path.parent().is_some() && is_plain_path(path) && path.is_dir());
+            append(id, root.into_iter().collect());
+        }
+    }
     append("dev-pnpm", pnpm_store_paths(local));
+    let conda_roots: Vec<_> = std::env::var_os("CONDA_PKGS_DIRS")
+        .map_or_else(Vec::new, |paths| std::env::split_paths(&paths).collect())
+        .into_iter()
+        .chain(home.into_iter().flat_map(|home| {
+            [r".conda\pkgs", r"miniconda3\pkgs", r"anaconda3\pkgs", r"miniforge3\pkgs", r"mambaforge\pkgs"]
+                .map(|leaf| home.join(leaf))
+        }))
+        .chain(local.into_iter().map(|local| local.join(r"conda\conda\pkgs")))
+        .filter(|path| is_plain_path(path) && path.is_dir())
+        .collect();
+    let maven_root = home.map(|home| home.join(r".m2\repository")).filter(|path| is_plain_path(path) && path.is_dir());
+    if roots_only {
+        append("dev-conda", conda_roots);
+        append("dev-maven", maven_root.into_iter().collect());
+    } else {
+        append("dev-conda", conda_roots.iter().filter_map(|path| std::fs::read_dir(path).ok())
+            .flatten().flatten()
+            .filter_map(|entry| {
+                let path = entry.path();
+                let metadata = std::fs::symlink_metadata(&path).ok()?;
+                is_old_conda_archive(&path, &metadata).then_some(path)
+            }).collect());
+        if let Some(root) = maven_root {
+            append("dev-maven", walkdir::WalkDir::new(root).follow_links(false).max_depth(32)
+                .into_iter()
+                .filter_entry(|entry| !entry.file_type().is_dir() || std::fs::symlink_metadata(entry.path()).is_ok_and(|meta| !super::is_reparse(&meta)))
+                .take(100_000)
+                .flatten()
+                .filter_map(|entry| {
+                    if !entry.file_type().is_file() {
+                        return None;
+                    }
+                    let metadata = std::fs::symlink_metadata(entry.path()).ok()?;
+                    is_old_maven_remnant(entry.path(), &metadata).then(|| entry.into_path())
+                }).collect());
+        }
+    }
     if let Some(roaming) = roaming {
         for editor in EDITOR_ROOTS {
             let (runtime, extensions) = editor_cache_paths(&roaming.join(editor));
@@ -264,12 +340,28 @@ pub(super) fn discover(
     }
     let cloud = env_path("CLOUDSDK_CONFIG").or_else(|| roaming.map(|p| p.join("gcloud")));
     if let Some(cloud) = cloud {
-        append(
-            "dev-gcloud",
-            old_matching_files(&cloud.join("logs"), "log", 7, true),
-        );
+        let logs = cloud.join("logs");
+        let paths = if roots_only {
+            (is_plain_path(&logs) && logs.is_dir()).then_some(logs).into_iter().collect()
+        } else {
+            old_matching_files(&logs, "log", 7, true)
+        };
+        append("dev-gcloud", paths);
     }
     categories
+}
+
+pub(super) fn is_old_conda_archive(path: &Path, meta: &std::fs::Metadata) -> bool {
+    if old_file_metadata(path, meta, "conda", 30) {
+        return true;
+    }
+    path.file_name().is_some_and(|leaf| leaf.to_string_lossy().to_ascii_lowercase().ends_with(".tar.bz2"))
+        && old_file_metadata(path, meta, "bz2", 30)
+}
+
+pub(super) fn is_old_maven_remnant(path: &Path, meta: &std::fs::Metadata) -> bool {
+    old_file_metadata(path, meta, "lastUpdated", 30)
+        || old_file_metadata(path, meta, "part", 30)
 }
 
 fn pnpm_store_paths(local: Option<&Path>) -> Vec<PathBuf> {
@@ -284,9 +376,8 @@ fn pnpm_store_paths(local: Option<&Path>) -> Vec<PathBuf> {
     .collect();
     #[cfg(windows)]
     stores.extend(
-        super::drives::list_drives()
+        super::drives::list_fixed_drives()
             .into_iter()
-            .filter(|drive| drive.drive_type == "Fixed")
             .map(|drive| PathBuf::from(drive.root).join(".pnpm-store")),
     );
     // Leave the global virtual store, which installed projects can reference via symlinks.

@@ -45,10 +45,6 @@ const GECKO_ROOTS: &[&str] = &[
 ];
 
 const ELECTRON_ROOTS: &[&str] = &[
-    "discord",
-    "discordcanary",
-    "discordptb",
-    "Slack",
     r"Microsoft\Teams",
     "GitHub Desktop",
     "GitKraken",
@@ -57,7 +53,6 @@ const ELECTRON_ROOTS: &[&str] = &[
     "Obsidian",
     "Notion",
     "Figma",
-    "Signal",
     "Element",
     "Joplin",
     "Mattermost",
@@ -172,15 +167,17 @@ pub(super) fn desktop_paths(local: Option<&Path>, roaming: Option<&Path>) -> Cac
         extend_existing(
             roaming,
             &[
-                r"Adobe\Common\Media Cache Files",
-                r"Adobe\Common\Media Cache",
-                r"Adobe\Common\Peak Files",
-                r"obs-studio\logs",
-                r"Zoom\logs",
                 r"Zoom\data\Cache",
             ],
             &mut paths.rebuildable,
         );
+        for root in super::deep_catalog::CHAT_ROAMING {
+            let app = roaming.join(root);
+            extend_existing(&app, OFFLINE_WEB_CACHES, &mut paths.review);
+            for profile in child_directories(&app.join("Partitions")) {
+                extend_existing(&profile, OFFLINE_WEB_CACHES, &mut paths.review);
+            }
+        }
         extend_existing(
             roaming,
             &[r"Telegram Desktop\tdata\user_data\cache"],
@@ -198,17 +195,9 @@ pub(super) fn desktop_paths(local: Option<&Path>, roaming: Option<&Path>) -> Cac
             local,
             &[
                 r"Spotify\Browser\Cache",
-                r"Steam\htmlcache",
-                r"Steam\appcache\httpcache",
-                r"EpicGamesLauncher\Saved\webcache",
-                r"EpicGamesLauncher\Saved\webcache_4147",
-                r"EpicGamesLauncher\Saved\webcache_4430",
-                r"CapCut\User Data\Cache",
                 r"Microsoft\OneDrive\logs",
                 r"Google\DriveFS\Logs",
                 r"Microsoft\Terminal Server Client\Cache",
-                r"Roblox\logs",
-                r"Riot Games\Riot Client\Logs",
             ],
             &mut paths.rebuildable,
         );
@@ -493,7 +482,7 @@ pub(crate) fn is_plain_path(path: &Path) -> bool {
         .all(|ancestor| std::fs::symlink_metadata(ancestor).is_ok_and(|meta| !is_reparse(&meta)))
 }
 
-pub(super) fn is_local_absolute(path: &Path) -> bool {
+pub(crate) fn is_local_absolute(path: &Path) -> bool {
     if !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
         return false;
     }

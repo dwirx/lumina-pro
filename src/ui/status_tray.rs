@@ -3,6 +3,7 @@
 pub enum TrayAction {
     OpenCompact(Option<[i32; 2]>),
     OpenStatus,
+    OpenCharging,
     ToggleKeepScreenOn,
     KeepScreenOnChanged { enabled: bool, succeeded: bool },
     CleanScreen,
@@ -27,6 +28,10 @@ impl StatusTray {
 
     pub fn events(&self) -> impl Iterator<Item = TrayAction> + '_ {
         std::iter::empty()
+    }
+
+    pub fn power_sink(&self) -> crate::backend::charging::SnapshotSink {
+        Box::new(|_| {})
     }
 
     pub fn set_keep_screen_on(&self, _: bool) -> bool {
@@ -71,6 +76,8 @@ mod native {
     };
 
     use super::TrayAction;
+    use crate::backend::charging::SnapshotSink;
+    use crate::ui::charging_panel::rupiah;
 
     const CLASS_NAME: PCWSTR = w!("LuminaProStatusTray");
     const ICON_ID: u32 = 1;
@@ -78,19 +85,24 @@ mod native {
     const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
     const WM_TRAY_CPU: u32 = WM_APP + 2;
     const WM_TRAY_KEEP_AWAKE: u32 = WM_APP + 3;
+    const WM_TRAY_POWER: u32 = WM_APP + 4;
     const NIN_KEYSELECT: u32 = NIN_SELECT + 1;
     const CPU_UNAVAILABLE: usize = 101;
     const OPEN_STATUS: usize = 1;
     const KEEP_SCREEN_ON: usize = 2;
     const CLEAN_SCREEN: usize = 3;
     const QUIT: usize = 4;
+    const OPEN_CHARGING: usize = 5;
 
     #[derive(Default)]
-    struct CommandTarget(Mutex<isize>);
+    struct CommandTarget {
+        hwnd: Mutex<isize>,
+        power_tip: Mutex<String>,
+    }
 
     impl CommandTarget {
         fn post(&self, message: u32, value: usize) -> bool {
-            let target = self.0.lock().unwrap();
+            let target = self.hwnd.lock().unwrap();
             if *target != 0 {
                 unsafe {
                     PostMessageW(
@@ -107,7 +119,7 @@ mod native {
         }
 
         fn close(&self) {
-            let target = std::mem::take(&mut *self.0.lock().unwrap());
+            let target = std::mem::take(&mut *self.hwnd.lock().unwrap());
             if target != 0 {
                 unsafe {
                     let _ =
@@ -159,6 +171,29 @@ mod native {
             self.events.try_iter()
         }
 
+        pub fn power_sink(&self) -> SnapshotSink {
+            let commands = Arc::clone(&self.commands);
+            Box::new(move |snapshot| {
+                let power = snapshot.wall_power().map_or_else(
+                    || {
+                        if snapshot.battery.plugged_in == Some(false) {
+                            String::from("On battery")
+                        } else {
+                            String::from("Wall power unavailable")
+                        }
+                    },
+                    |wall| format!("{:.1} W ({})", wall.watts, wall.source.label()),
+                );
+                let text = format!("{power} · Today {}", rupiah(snapshot.today.rupiah));
+                let mut tip = commands.power_tip.lock().unwrap();
+                if *tip != text {
+                    *tip = text;
+                    drop(tip);
+                    commands.post(WM_TRAY_POWER, 0);
+                }
+            })
+        }
+
         pub fn set_keep_screen_on(&self, enabled: bool) -> bool {
             self.commands.post(WM_TRAY_KEEP_AWAKE, usize::from(enabled))
         }
@@ -168,7 +203,7 @@ mod native {
     #[ignore = "requires an interactive Windows notification area"]
     fn tray_selection_requests_the_monitor_panel() {
         let tray = StatusTray::new(egui::Context::default()).expect("Windows tray");
-        let hwnd = HWND(*tray.commands.0.lock().unwrap() as *mut c_void);
+        let hwnd = HWND(*tray.commands.hwnd.lock().unwrap() as *mut c_void);
         unsafe {
             PostMessageW(
                 hwnd,
@@ -220,10 +255,15 @@ mod native {
                 uID: ICON_ID,
                 ..Default::default()
             };
-            let tooltip = match self.cpu.get() {
+            let mut tooltip = match self.cpu.get() {
                 Some(cpu) => format!("Lumina Pro Status · CPU {cpu}%"),
                 None => "Lumina Pro Status".into(),
             };
+            let power_tip = self.commands.power_tip.lock().unwrap();
+            if !power_tip.is_empty() {
+                tooltip.push('\n');
+                tooltip.push_str(&power_tip);
+            }
             for (dest, value) in data.szTip.iter_mut().zip(tooltip.encode_utf16()) {
                 *dest = value;
             }
@@ -271,6 +311,10 @@ mod native {
             if interval != animation_interval(previous) {
                 unsafe { SetTimer(hwnd, ANIMATION_TIMER, interval, None) };
             }
+            self.update_tooltip(hwnd);
+        }
+
+        fn update_tooltip(&self, hwnd: HWND) {
             if self.registered.get() {
                 let mut data = self.icon_data(hwnd);
                 data.uFlags = NIF_TIP | NIF_SHOWTIP;
@@ -340,6 +384,7 @@ mod native {
                     MF_UNCHECKED
                 };
                 let _ = AppendMenuW(menu, MF_STRING, OPEN_STATUS, w!("Open Status"));
+                let _ = AppendMenuW(menu, MF_STRING, OPEN_CHARGING, w!("Charging cost"));
                 let _ = AppendMenuW(
                     menu,
                     MF_STRING | checked,
@@ -365,6 +410,7 @@ mod native {
                 let _ = Shell_NotifyIconW(NIM_SETFOCUS, &self.icon_data(hwnd));
                 let action = match choice {
                     OPEN_STATUS => TrayAction::OpenStatus,
+                    OPEN_CHARGING => TrayAction::OpenCharging,
                     KEEP_SCREEN_ON => TrayAction::ToggleKeepScreenOn,
                     CLEAN_SCREEN => TrayAction::CleanScreen,
                     QUIT => TrayAction::Quit,
@@ -375,7 +421,7 @@ mod native {
         }
 
         fn destroy(&self, hwnd: HWND) {
-            *self.commands.0.lock().unwrap() = 0;
+            *self.commands.hwnd.lock().unwrap() = 0;
             unsafe {
                 let _ = KillTimer(hwnd, ANIMATION_TIMER);
                 let _ = Shell_NotifyIconW(NIM_DELETE, &self.icon_data(hwnd));
@@ -472,7 +518,7 @@ mod native {
                         None,
                     );
                 }
-                *state.commands.0.lock().unwrap() = hwnd.0 as isize;
+                *state.commands.hwnd.lock().unwrap() = hwnd.0 as isize;
                 if ready.send(()).is_ok() {
                     state.register_icon(hwnd);
                     SetTimer(hwnd, ANIMATION_TIMER, animation_interval(None), None);
@@ -509,6 +555,7 @@ mod native {
             WM_TRAY_CALLBACK => state.handle_callback(hwnd, wparam, lparam),
             WM_TRAY_CPU => state.update_cpu(hwnd, wparam.0),
             WM_TRAY_KEEP_AWAKE => state.keep_screen_on(wparam.0 != 0),
+            WM_TRAY_POWER => state.update_tooltip(hwnd),
             WM_TIMER if wparam.0 == ANIMATION_TIMER => state.tick(hwnd),
             WM_CLOSE => {
                 let _ = EndMenu();
