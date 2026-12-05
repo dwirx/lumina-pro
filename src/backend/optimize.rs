@@ -480,8 +480,10 @@ if ($json) { $request = $json | ConvertFrom-Json }
         }
         let usable = (size as usize).min(buf.len()) / 2;
         let wide: Vec<u16> = buf[..usable * 2]
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
             .collect();
         let end = wide.iter().position(|&c| c == 0).unwrap_or(wide.len());
         let name = String::from_utf16_lossy(&wide[..end]).trim().to_owned();
@@ -1258,8 +1260,10 @@ if ($json) { $request = $json | ConvertFrom-Json }
         };
         let units: Vec<u16> = raw_val
             .bytes
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
             .collect();
         let end = units.iter().position(|&c| c == 0).unwrap_or(units.len());
         let raw = String::from_utf16_lossy(&units[..end]);
@@ -2053,8 +2057,10 @@ mod tests {
         );
         assert_eq!(&bytes[..2], &[0xFF, 0xFE]);
         let units: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
             .collect();
         let text = String::from_utf16(&units).unwrap();
         assert!(text.starts_with("Windows Registry Editor Version 5.00"));
