@@ -93,8 +93,8 @@ pub fn scan(
             "Choose an accessible local folder without redirection".into(),
         ));
     }
-    let cutoff = unix_date(SystemTime::now()).saturating_sub(scope.days * DAY);
-    let min_bytes = scope.min_mb * 1024 * 1024;
+    let cutoff = unix_date(SystemTime::now()).saturating_sub(scope.days.saturating_mul(DAY));
+    let min_bytes = scope.min_mb.saturating_mul(1024 * 1024);
     let tree = super::scan_disk_tree(&scope.root, progress, Arc::clone(&cancel))?;
     if cancel.load(std::sync::atomic::Ordering::Relaxed) {
         return Err(CleanerError::Cancelled);
@@ -149,7 +149,7 @@ pub fn recycle(files: Vec<(PathBuf, u64, SystemTime)>) -> ReviewCleanup {
             match outcome {
                 Ok(()) => {
                     report.recycled.push(path);
-                    report.bytes += bytes;
+                    report.bytes = report.bytes.saturating_add(bytes);
                 }
                 Err(error) => report.skipped.push((path, error.to_string())),
             }
@@ -243,7 +243,7 @@ pub fn locations() -> Vec<Location> {
     *PROTECTED
         .get_or_init(|| RwLock::new(Vec::new()))
         .write()
-        .unwrap() = roots;
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = roots;
     candidates
         .into_iter()
         .filter(|entry| {
@@ -257,7 +257,7 @@ pub(super) fn protects_from_analyze(path: &Path) -> bool {
     PROTECTED
         .get_or_init(|| RwLock::new(protected_locations(&location_candidates())))
         .read()
-        .unwrap()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
         .iter()
         .any(|root| within(&normalized, root) || within(root, &normalized))
 }
@@ -574,11 +574,17 @@ fn drive_type(path: &Path) -> u32 {
     }
     #[cfg(windows)]
     {
+        use std::path::{Component, Prefix};
         use windows::Win32::Storage::FileSystem::GetDriveTypeW;
-        let Some(root) = super::drives::volume_root(path) else {
-            return 0;
+
+        let letter = match path.components().next() {
+            Some(Component::Prefix(prefix)) => match prefix.kind() {
+                Prefix::Disk(ch) | Prefix::VerbatimDisk(ch) => ch.to_ascii_uppercase(),
+                _ => return 0,
+            },
+            _ => return 0,
         };
-        let wide: Vec<_> = root.encode_utf16().chain([0]).collect();
+        let wide = [u16::from(letter), u16::from(b':'), u16::from(b'\\'), 0];
         unsafe { GetDriveTypeW(windows::core::PCWSTR(wide.as_ptr())) }
     }
     #[cfg(not(windows))]

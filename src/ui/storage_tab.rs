@@ -86,6 +86,9 @@ pub struct StorageTab {
     model_removing: Option<String>,
     model_confirm: Option<Model>,
     model_message: Option<(String, bool)>,
+    review_generation: u64,
+    cached_review_key: (u64, usize, String),
+    cached_review_indices: Vec<usize>,
 }
 
 impl StorageTab {
@@ -125,6 +128,9 @@ impl StorageTab {
             model_removing: None,
             model_confirm: None,
             model_message: None,
+            review_generation: 0,
+            cached_review_key: (0, 0, String::new()),
+            cached_review_indices: Vec::new(),
         }
     }
 
@@ -282,6 +288,7 @@ impl StorageTab {
                     );
                 }
                 self.review = Some(review);
+                self.review_generation = self.review_generation.wrapping_add(1);
                 self.reload_summary();
             }
             ReviewResult::Scan(Err(error)) => {
@@ -316,6 +323,7 @@ impl StorageTab {
                     }
                     let removed: HashSet<_> = report.recycled.into_iter().collect();
                     review.files.retain(|row| !removed.contains(&row.item.path));
+                    self.review_generation = self.review_generation.wrapping_add(1);
                     // The displayed scan totals describe the scan, so leave them available for comparison.
                 }
                 self.selected.clear();
@@ -1086,8 +1094,8 @@ impl StorageTab {
             let bytes: u64 = self
                 .selected
                 .iter()
-                .map(|&index| review.files[index].item.size_bytes)
-                .sum();
+                .filter_map(|&index| review.files.get(index).map(|row| row.item.size_bytes))
+                .fold(0u64, u64::saturating_add);
             ui.horizontal_wrapped(|ui| {
                 if ui
                     .add_enabled(
@@ -1141,64 +1149,95 @@ impl StorageTab {
                 });
             }
             let now = storage_review::unix_date(SystemTime::now());
-            let search = self.result_search.trim().replace('/', "\\").to_lowercase();
-            let mut visible = 0;
-            ScrollArea::vertical()
-                .id_salt("storage-review-results")
-                .max_height(310.0)
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    for (index, row) in review.files.iter().enumerate() {
-                        if !search.is_empty()
-                            && !row
+            let cache_key = (
+                self.review_generation,
+                review.files.len(),
+                self.result_search.clone(),
+            );
+            if self.cached_review_key != cache_key {
+                let search = self.result_search.trim().replace('/', "\\").to_lowercase();
+                self.cached_review_indices = review
+                    .files
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, row)| {
+                        search.is_empty()
+                            || row
                                 .item
                                 .path
                                 .to_string_lossy()
                                 .to_lowercase()
                                 .contains(&search)
-                        {
-                            continue;
+                    })
+                    .map(|(index, _)| index)
+                    .collect();
+                self.cached_review_key = cache_key;
+            }
+            let filtered_indices = &self.cached_review_indices;
+            if filtered_indices.is_empty() {
+                ui.label("No results match this search.");
+            } else {
+                ScrollArea::vertical()
+                    .id_salt("storage-review-results")
+                    .max_height(310.0)
+                    .auto_shrink([false, true])
+                    .show_rows(ui, 44.0, filtered_indices.len(), |ui, range| {
+                        for &index in &filtered_indices[range] {
+                            let Some(row) = review.files.get(index) else {
+                                continue;
+                            };
+                            let mut selected = self.selected.contains(&index);
+                            ui.push_id(index, |ui| {
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(ui.available_width(), 44.0),
+                                    egui::Layout::top_down(egui::Align::Min),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.y = 2.0;
+                                        ui.separator();
+                                        ui.horizontal(|ui| {
+                                            if ui
+                                                .add_enabled(
+                                                    selection_enabled
+                                                        && !self.confirm_recycle
+                                                        && !start
+                                                        && row.selectable(),
+                                                    egui::Checkbox::without_text(&mut selected),
+                                                )
+                                                .on_disabled_hover_text(
+                                                    "This file is protected, inaccessible, or changed since scan.",
+                                                )
+                                                .changed()
+                                            {
+                                                if selected {
+                                                    self.selected.insert(index);
+                                                } else {
+                                                    self.selected.remove(&index);
+                                                }
+                                            }
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&row.item.name).strong(),
+                                                )
+                                                .truncate(),
+                                            );
+                                            ui.label(format_bytes(row.item.size_bytes));
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{} days old",
+                                                    now.saturating_sub(row.item.modified_unix)
+                                                        / 86_400
+                                                ))
+                                                .small()
+                                                .color(theme::TEXT_SECONDARY),
+                                            );
+                                        });
+                                        path_label(ui, &row.item.path);
+                                    },
+                                );
+                            });
                         }
-                        visible += 1;
-                        let mut selected = self.selected.contains(&index);
-                        ui.separator();
-                        ui.horizontal_wrapped(|ui| {
-                            if ui
-                                .add_enabled(
-                                    selection_enabled
-                                        && !self.confirm_recycle
-                                        && !start
-                                        && row.selectable(),
-                                    egui::Checkbox::without_text(&mut selected),
-                                )
-                                .on_disabled_hover_text(
-                                    "This file is protected, inaccessible, or changed since scan.",
-                                )
-                                .changed()
-                            {
-                                if selected {
-                                    self.selected.insert(index);
-                                } else {
-                                    self.selected.remove(&index);
-                                }
-                            }
-                            ui.label(RichText::new(&row.item.name).strong());
-                            ui.label(format_bytes(row.item.size_bytes));
-                            ui.label(
-                                RichText::new(format!(
-                                    "{} days old",
-                                    now.saturating_sub(row.item.modified_unix) / 86_400
-                                ))
-                                .small()
-                                .color(theme::TEXT_SECONDARY),
-                            );
-                        });
-                        path_label(ui, &row.item.path);
-                    }
-                    if visible == 0 {
-                        ui.label("No results match this search.");
-                    }
-                });
+                    });
+            }
         });
         if start {
             self.start_recycle(ui.ctx());

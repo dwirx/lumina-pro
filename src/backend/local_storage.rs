@@ -144,7 +144,6 @@ impl LocalStorage {
             }
         }
         let mut db = Database::open(&path)?;
-        db.prune()?;
         let preferences = db.preferences()?;
         let (sender, receiver) = mpsc::channel();
         let record_error = Arc::new(Mutex::new(None));
@@ -152,12 +151,15 @@ impl LocalStorage {
         let task = std::thread::Builder::new()
             .name("lumina-local-storage".into())
             .spawn(move || {
+                // Defer startup retention pruning off the UI thread for faster app launch.
+                let _ = db.prune();
                 while let Ok(command) = receiver.recv() {
                     match command {
                         Command::Shutdown => break,
                         Command::Record(kind, title, path, detail) => {
                             if let Err(error) = db.record(kind, &title, path.as_deref(), &detail) {
-                                *worker_error.lock().unwrap() = Some(error.to_string());
+                                *worker_error.lock().unwrap_or_else(|e| e.into_inner()) =
+                                    Some(error.to_string());
                             }
                         }
                         Command::Request(query, change, reply) => {
@@ -185,7 +187,10 @@ impl LocalStorage {
     }
 
     pub fn take_record_error(&self) -> Option<String> {
-        self.record_error.lock().unwrap().take()
+        self.record_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
     }
 
     pub fn request(&self, query: Query, change: Change) -> Receiver<Reply> {
@@ -219,6 +224,10 @@ impl Database {
     fn open(path: &Path) -> Result<Self> {
         let mut conn = Connection::open(path).context("Open the Lumina SQLite database")?;
         conn.busy_timeout(Duration::from_millis(350))?;
+        let _ = conn.query_row("PRAGMA journal_mode = WAL", [], |row| {
+            row.get::<_, String>(0)
+        });
+        let _ = conn.pragma_update(None, "synchronous", "NORMAL");
         conn.pragma_update(None, "secure_delete", true)?;
         let version: u32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
         anyhow::ensure!(
@@ -349,35 +358,67 @@ impl Database {
         };
         let kind = query.kind as u8;
         let search = query.search.trim();
-        let predicate = "kind = ?1 AND instr(lower(title || ' ' || ifnull(path, '') || ' ' || detail), lower(?2)) > 0";
         let tx = self.conn.transaction()?;
-        let matches: i64 = tx.query_row(
-            &format!("SELECT count(*) FROM activity WHERE {predicate}"),
-            params![kind, search],
-            |row| row.get(0),
-        )?;
-        let entries = {
-            let mut stmt = tx.prepare(&format!(
-                "SELECT datetime(created, 'unixepoch', 'localtime'), title, path, detail FROM activity
-                 WHERE {predicate} ORDER BY id DESC LIMIT ?3 OFFSET ?4",
-            ))?;
-            let rows = stmt.query_map(
-                params![
-                    kind,
-                    search,
-                    PAGE_SIZE as i64,
-                    query.page.saturating_mul(PAGE_SIZE) as i64
-                ],
-                |row| {
-                    Ok(Entry {
-                        date: row.get(0)?,
-                        title: row.get(1)?,
-                        path: row.get::<_, Option<String>>(2)?.map(PathBuf::from),
-                        detail: row.get(3)?,
-                    })
-                },
+        let (matches, entries) = if search.is_empty() {
+            let matches: i64 = tx.query_row(
+                "SELECT count(*) FROM activity WHERE kind = ?1",
+                params![kind],
+                |row| row.get(0),
             )?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()?
+            let entries = {
+                let mut stmt = tx.prepare_cached(
+                    "SELECT datetime(created, 'unixepoch', 'localtime'), title, path, detail FROM activity
+                     WHERE kind = ?1 ORDER BY id DESC LIMIT ?2 OFFSET ?3",
+                )?;
+                let rows = stmt.query_map(
+                    params![
+                        kind,
+                        PAGE_SIZE as i64,
+                        query.page.saturating_mul(PAGE_SIZE) as i64
+                    ],
+                    |row| {
+                        Ok(Entry {
+                            date: row.get(0)?,
+                            title: row.get(1)?,
+                            path: row.get::<_, Option<String>>(2)?.map(PathBuf::from),
+                            detail: row.get(3)?,
+                        })
+                    },
+                )?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            (matches, entries)
+        } else {
+            let predicate = "kind = ?1 AND instr(lower(title || ' ' || ifnull(path, '') || ' ' || detail), lower(?2)) > 0";
+            let matches: i64 = tx.query_row(
+                &format!("SELECT count(*) FROM activity WHERE {predicate}"),
+                params![kind, search],
+                |row| row.get(0),
+            )?;
+            let entries = {
+                let mut stmt = tx.prepare(&format!(
+                    "SELECT datetime(created, 'unixepoch', 'localtime'), title, path, detail FROM activity
+                     WHERE {predicate} ORDER BY id DESC LIMIT ?3 OFFSET ?4",
+                ))?;
+                let rows = stmt.query_map(
+                    params![
+                        kind,
+                        search,
+                        PAGE_SIZE as i64,
+                        query.page.saturating_mul(PAGE_SIZE) as i64
+                    ],
+                    |row| {
+                        Ok(Entry {
+                            date: row.get(0)?,
+                            title: row.get(1)?,
+                            path: row.get::<_, Option<String>>(2)?.map(PathBuf::from),
+                            detail: row.get(3)?,
+                        })
+                    },
+                )?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            (matches, entries)
         };
         let (scans, operations): (i64, i64) = tx.query_row(
             "SELECT count(CASE WHEN kind = 1 THEN 1 END), count(CASE WHEN kind = 2 THEN 1 END) FROM activity",
@@ -387,11 +428,11 @@ impl Database {
         Ok(Snapshot {
             kind: query.kind,
             preferences: self.preferences()?,
-            scans: scans as usize,
-            operations: operations as usize,
+            scans: scans.max(0) as usize,
+            operations: operations.max(0) as usize,
             bytes: std::fs::metadata(&self.path).map_or(0, |m| m.len()),
             entries,
-            matches: matches as usize,
+            matches: matches.max(0) as usize,
             notice,
         })
     }

@@ -146,45 +146,77 @@ impl BrandMenuState {
 
     pub fn poll_background_jobs(&mut self, ctx: &Context) {
         if let Some(rx) = &self.ai_scan_rx {
-            if let Ok(targets) = rx.try_recv() {
-                self.ai_selected = targets
-                    .iter()
-                    .filter(|t| t.default_selected)
-                    .map(|t| t.id.clone())
-                    .collect();
-                self.ai_c_drive_space = tools::system_drive_space();
-                self.ai_targets = targets;
-                self.ai_scanning = false;
-                self.ai_scan_rx = None;
-                ctx.request_repaint();
+            match rx.try_recv() {
+                Ok(targets) => {
+                    self.ai_selected = targets
+                        .iter()
+                        .filter(|t| t.default_selected)
+                        .map(|t| t.id.clone())
+                        .collect();
+                    self.ai_c_drive_space = tools::system_drive_space();
+                    self.ai_targets = targets;
+                    self.ai_scanning = false;
+                    self.ai_scan_rx = None;
+                    ctx.request_repaint();
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.ai_scanning = false;
+                    self.ai_scan_rx = None;
+                    ctx.request_repaint();
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
             }
         }
         if let Some(rx) = &self.ai_clean_rx {
-            if let Ok(summary) = rx.try_recv() {
-                let was_dry_run = summary.dry_run;
-                self.ai_last_summary = Some(summary);
-                self.ai_cleaning = false;
-                self.ai_clean_rx = None;
-                if !was_dry_run {
-                    self.start_ai_scan(ctx);
+            match rx.try_recv() {
+                Ok(summary) => {
+                    let was_dry_run = summary.dry_run;
+                    self.ai_last_summary = Some(summary);
+                    self.ai_cleaning = false;
+                    self.ai_clean_rx = None;
+                    if !was_dry_run {
+                        self.start_ai_scan(ctx);
+                    }
+                    ctx.request_repaint();
                 }
-                ctx.request_repaint();
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.ai_cleaning = false;
+                    self.ai_clean_rx = None;
+                    ctx.request_repaint();
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
             }
         }
         if let Some(rx) = &self.doctor_rx {
-            if let Ok(report) = rx.try_recv() {
-                self.doctor_report = Some(report);
-                self.doctor_running = false;
-                self.doctor_rx = None;
-                ctx.request_repaint();
+            match rx.try_recv() {
+                Ok(report) => {
+                    self.doctor_report = Some(report);
+                    self.doctor_running = false;
+                    self.doctor_rx = None;
+                    ctx.request_repaint();
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.doctor_running = false;
+                    self.doctor_rx = None;
+                    ctx.request_repaint();
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
             }
         }
         if let Some(rx) = &self.update_rx {
-            if let Ok(result) = rx.try_recv() {
-                self.update_result = Some(result);
-                self.update_checking = false;
-                self.update_rx = None;
-                ctx.request_repaint();
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.update_result = Some(result);
+                    self.update_checking = false;
+                    self.update_rx = None;
+                    ctx.request_repaint();
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.update_checking = false;
+                    self.update_rx = None;
+                    ctx.request_repaint();
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
             }
         }
     }

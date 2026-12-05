@@ -160,8 +160,37 @@ if ($json) { $request = $json | ConvertFrom-Json }
             .as_ref()
             .ok()
             .map(|dir| dir.join("Startup Backups"));
-        let startup = powershell::<Vec<StartupEntry>>(&[STARTUP_FUNCTIONS, STARTUP_PREVIEW], None);
-        let (startup, startup_error) = match startup {
+
+        // Run Startup preview and elevated Storage eligibility preview concurrently so two
+        // PowerShell invocations overlap instead of doubling preview latency.
+        let (startup_res, maintenance) = std::thread::scope(|s| {
+            let startup_handle =
+                s.spawn(|| powershell::<Vec<StartupEntry>>(&[STARTUP_FUNCTIONS, STARTUP_PREVIEW], None));
+            let maintenance = if elevated {
+                match directory.and_then(|dir| Ok((load_history(&dir)?, unix_now()?))) {
+                    Ok((history, now)) => {
+                        let (trim, status) = preview_trim(&history, now);
+                        let image_due = due(history.image, now, IMAGE_CHECK_INTERVAL_DAYS);
+                        let image_status = if image_due {
+                            "Due for an image scan"
+                        } else {
+                            "Scanned within 30 days"
+                        };
+                        (trim, status, image_due, image_status.into())
+                    }
+                    Err(error) => (Vec::new(), error.clone(), false, error),
+                }
+            } else {
+                let required = "Administrator access required for eligibility checks".to_owned();
+                (Vec::new(), required.clone(), false, required)
+            };
+            let startup_res = startup_handle
+                .join()
+                .unwrap_or_else(|_| Err("Startup preview thread panicked.".into()));
+            (startup_res, maintenance)
+        });
+
+        let (startup, startup_error) = match startup_res {
             Ok(entries) if backup_directory.is_some() => (entries, None),
             Ok(_) => (
                 Vec::new(),
@@ -169,24 +198,7 @@ if ($json) { $request = $json | ConvertFrom-Json }
             ),
             Err(error) => (Vec::new(), Some(error)),
         };
-        let (trim_volumes, trim_status, image_due, image_status) = if elevated {
-            match directory.and_then(|dir| Ok((load_history(&dir)?, unix_now()?))) {
-                Ok((history, now)) => {
-                    let (trim, status) = preview_trim(&history, now);
-                    let image_due = due(history.image, now, IMAGE_CHECK_INTERVAL_DAYS);
-                    let image_status = if image_due {
-                        "Due for an image scan"
-                    } else {
-                        "Scanned within 30 days"
-                    };
-                    (trim, status, image_due, image_status.into())
-                }
-                Err(error) => (Vec::new(), error.clone(), false, error),
-            }
-        } else {
-            let required = "Administrator access required for eligibility checks".to_owned();
-            (Vec::new(), required.clone(), false, required)
-        };
+        let (trim_volumes, trim_status, image_due, image_status) = maintenance;
         Ok(OptimizePreview {
             elevated,
             backup_directory,
@@ -551,27 +563,33 @@ if ($json) { $request = $json | ConvertFrom-Json }
                 .write(true)
                 .create_new(true)
                 .open(&temp)?;
-            serde_json::to_writer(&mut file, history)?;
-            file.sync_all()?;
-            drop(file);
-            let temp_wide = temp
-                .as_os_str()
-                .encode_wide()
-                .chain([0])
-                .collect::<Vec<_>>();
-            let final_wide = final_path
-                .as_os_str()
-                .encode_wide()
-                .chain([0])
-                .collect::<Vec<_>>();
-            unsafe {
-                MoveFileExW(
-                    PCWSTR(temp_wide.as_ptr()),
-                    PCWSTR(final_wide.as_ptr()),
-                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-                )?;
+            let write_res = (|| -> anyhow::Result<()> {
+                serde_json::to_writer(&mut file, history)?;
+                file.sync_all()?;
+                drop(file);
+                let temp_wide = temp
+                    .as_os_str()
+                    .encode_wide()
+                    .chain([0])
+                    .collect::<Vec<_>>();
+                let final_wide = final_path
+                    .as_os_str()
+                    .encode_wide()
+                    .chain([0])
+                    .collect::<Vec<_>>();
+                unsafe {
+                    MoveFileExW(
+                        PCWSTR(temp_wide.as_ptr()),
+                        PCWSTR(final_wide.as_ptr()),
+                        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                    )?;
+                }
+                Ok(())
+            })();
+            if write_res.is_err() {
+                let _ = fs::remove_file(&temp);
             }
-            Ok(())
+            write_res
         };
         save().map_err(|error| format!("The successful maintenance could not be recorded. {error}"))
     }
@@ -655,7 +673,7 @@ if ($json) { $request = $json | ConvertFrom-Json }
         }
         sent.map_err(|error| format!("Could not send the Windows selection. {error}"))?;
         serde_json::from_slice(&output.stdout)
-            .map_err(|error| format!("Windows returned an unreadable Windows result. {error}"))
+            .map_err(|error| format!("Windows returned an unreadable result. {error}"))
     }
 
     const STARTUP_FUNCTIONS: &str = r#"

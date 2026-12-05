@@ -164,6 +164,7 @@ pub struct StatusTab {
     show_charging: bool,
     tray: Option<StatusTray>,
     snapshot: Option<StatusSnapshot>,
+    snapshot_generation: u64,
     processes_ready: bool,
     history: VecDeque<[Option<f32>; 9]>,
     last_reading: Option<Instant>,
@@ -172,6 +173,9 @@ pub struct StatusTab {
     descending: bool,
     process_inspector: ProcessInspector,
     pinned_processes: HashSet<ProcessKey>,
+    pinned_generation: u64,
+    cached_process_key: (u64, usize, usize, String, ProcessColumn, bool, u64),
+    cached_process_indices: Vec<usize>,
     compact: Option<ViewportBuilder>,
     compact_move: PanelMove,
     floating_bar: bool,
@@ -200,6 +204,7 @@ impl StatusTab {
             show_charging: false,
             tray,
             snapshot: None,
+            snapshot_generation: 0,
             processes_ready: false,
             history: VecDeque::with_capacity(HISTORY_LENGTH),
             last_reading: None,
@@ -208,6 +213,9 @@ impl StatusTab {
             descending: true,
             process_inspector: ProcessInspector::default(),
             pinned_processes: HashSet::new(),
+            pinned_generation: 0,
+            cached_process_key: (0, 0, 0, String::new(), ProcessColumn::Cpu, true, 0),
+            cached_process_indices: Vec::new(),
             compact: None,
             compact_move: PanelMove::default(),
             floating_bar: false,
@@ -267,7 +275,9 @@ impl StatusTab {
                     open_status = true;
                     focus_main_window(ctx);
                 }
-                TrayAction::ToggleKeepScreenOn => self.toggle_keep_screen_on(),
+                TrayAction::ToggleKeepScreenOn => {
+                    let _ = self.toggle_keep_screen_on();
+                }
                 TrayAction::KeepScreenOnChanged { enabled, succeeded } => {
                     self.keep_screen_on = enabled;
                     self.power_pending = false;
@@ -340,12 +350,16 @@ impl StatusTab {
                 && !snapshot.processes.is_empty()
                 && !self.pinned_processes.is_empty()
             {
+                let before = self.pinned_processes.len();
                 self.pinned_processes.retain(|id| {
                     snapshot
                         .processes
                         .iter()
                         .any(|process| process_backend::key(process) == *id)
                 });
+                if self.pinned_processes.len() != before {
+                    self.pinned_generation = self.pinned_generation.wrapping_add(1);
+                }
             }
             if self.history.len() == HISTORY_LENGTH {
                 self.history.pop_front();
@@ -365,6 +379,7 @@ impl StatusTab {
                 snapshot.disk_busy,
             ]);
             self.snapshot = Some(snapshot);
+            self.snapshot_generation = self.snapshot_generation.wrapping_add(1);
         }
     }
 
@@ -408,7 +423,7 @@ impl StatusTab {
                     self.start_clean_screen();
                 }
                 if self.tray.is_some() && self.power_button(ui) {
-                    self.toggle_keep_screen_on();
+                    let _ = self.toggle_keep_screen_on();
                 }
             });
         });
@@ -473,7 +488,12 @@ impl StatusTab {
                     let value = space.map_or_else(|| "—".into(), |(free, _)| format_bytes(free));
                     ui.label(RichText::new(value).strong().size(21.0));
                     if let Some((free, total)) = space {
-                        ui.add(egui::ProgressBar::new(1.0 - free as f32 / total as f32).desired_height(5.0))
+                        let used = if total > 0 {
+                            (1.0 - free as f32 / total as f32).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        ui.add(egui::ProgressBar::new(used).desired_height(5.0))
                             .on_hover_text(format!("{} total", format_bytes(total)));
                     }
                     if let Some(s) = sample {
@@ -755,57 +775,76 @@ impl StatusTab {
             return;
         }
 
-        let query = self.process_query.trim().to_lowercase();
-        let mut processes: Vec<_> = sample
-            .processes
-            .iter()
-            .filter(|process| {
-                query.is_empty()
-                    || process.name.to_lowercase().contains(&query)
-                    || process.pid.to_string().contains(&query)
-                    || process
-                        .executable
-                        .as_ref()
-                        .is_some_and(|path| path.to_string_lossy().to_lowercase().contains(&query))
-            })
-            .collect();
-        if processes.is_empty() {
+        let cache_key = (
+            self.snapshot_generation,
+            sample.processes.as_ptr() as usize,
+            sample.processes.len(),
+            self.process_query.clone(),
+            self.sort_column,
+            self.descending,
+            self.pinned_generation,
+        );
+        if self.cached_process_key != cache_key {
+            let query = self.process_query.trim().to_lowercase();
+            let mut indices: Vec<usize> = sample
+                .processes
+                .iter()
+                .enumerate()
+                .filter(|(_, process)| {
+                    query.is_empty()
+                        || process.name.to_lowercase().contains(&query)
+                        || process.pid.to_string().contains(&query)
+                        || process
+                            .executable
+                            .as_ref()
+                            .is_some_and(|path| path.to_string_lossy().to_lowercase().contains(&query))
+                })
+                .map(|(index, _)| index)
+                .collect();
+            let sort_column = self.sort_column;
+            let descending = self.descending;
+            let pinned = &self.pinned_processes;
+            indices.sort_unstable_by(|&left_idx, &right_idx| {
+                let left = &sample.processes[left_idx];
+                let right = &sample.processes[right_idx];
+                let pin_order = pinned
+                    .contains(&process_backend::key(right))
+                    .cmp(&pinned.contains(&process_backend::key(left)));
+                if !pin_order.is_eq() {
+                    return pin_order;
+                }
+                let order = match sort_column {
+                    ProcessColumn::Name => left.name.cmp(&right.name),
+                    ProcessColumn::Cpu => match (left.cpu_percent, right.cpu_percent) {
+                        (Some(left), Some(right)) => left.total_cmp(&right),
+                        (None, Some(_)) => return std::cmp::Ordering::Greater,
+                        (Some(_), None) => return std::cmp::Ordering::Less,
+                        (None, None) => std::cmp::Ordering::Equal,
+                    },
+                    ProcessColumn::Memory => left.memory_bytes.cmp(&right.memory_bytes),
+                    ProcessColumn::Pid => left.pid.cmp(&right.pid),
+                };
+                let order = if descending { order.reverse() } else { order };
+                order.then_with(|| left.pid.cmp(&right.pid))
+            });
+            self.cached_process_indices = indices;
+            self.cached_process_key = cache_key;
+        }
+        if self.cached_process_indices.is_empty() {
             ui.label("No matching processes");
             return;
         }
-        processes.sort_unstable_by(|left, right| {
-            let pin_order = self
-                .pinned_processes
-                .contains(&process_backend::key(right))
-                .cmp(&self.pinned_processes.contains(&process_backend::key(left)));
-            if !pin_order.is_eq() {
-                return pin_order;
-            }
-            let order = match self.sort_column {
-                ProcessColumn::Name => left.name.cmp(&right.name),
-                ProcessColumn::Cpu => match (left.cpu_percent, right.cpu_percent) {
-                    (Some(left), Some(right)) => left.total_cmp(&right),
-                    (None, Some(_)) => return std::cmp::Ordering::Greater,
-                    (Some(_), None) => return std::cmp::Ordering::Less,
-                    (None, None) => std::cmp::Ordering::Equal,
-                },
-                ProcessColumn::Memory => left.memory_bytes.cmp(&right.memory_bytes),
-                ProcessColumn::Pid => left.pid.cmp(&right.pid),
-            };
-            let order = if self.descending {
-                order.reverse()
-            } else {
-                order
-            };
-            order.then_with(|| left.pid.cmp(&right.pid))
-        });
 
         let mut picked = None;
+        let process_indices = &self.cached_process_indices;
         ScrollArea::vertical()
             .id_salt("status_processes")
             .auto_shrink([false, false])
-            .show_rows(ui, row_height, processes.len(), |ui, range| {
-                for process in &processes[range] {
+            .show_rows(ui, row_height, process_indices.len(), |ui, range| {
+                for &idx in &process_indices[range] {
+                    let Some(process) = sample.processes.get(idx) else {
+                        continue;
+                    };
                     let identity = process_backend::key(process);
                     let pinned = self.pinned_processes.contains(&identity);
                     ui.push_id(identity, |ui| {
@@ -818,18 +857,18 @@ impl StatusTab {
                                 pinned,
                             );
                             if row.clicked() {
-                                picked = Some((*process, ProcessAction::Inspect));
+                                picked = Some((process, ProcessAction::Inspect));
                             }
                             row.context_menu(|ui| {
                                 if let Some(action) = process_inspector::menu(ui, process, pinned) {
-                                    picked = Some((*process, action));
+                                    picked = Some((process, action));
                                 }
                             });
                             ui.allocate_ui(Vec2::new(action_width, row_height), |ui| {
                                 ui.spacing_mut().interact_size.x = action_width;
                                 ui.menu_button("⋯", |ui| {
                                     if let Some(action) = process_inspector::menu(ui, process, pinned) {
-                                        picked = Some((*process, action));
+                                        picked = Some((process, action));
                                     }
                                 })
                                 .response
@@ -845,6 +884,7 @@ impl StatusTab {
                 if !self.pinned_processes.remove(&identity) {
                     self.pinned_processes.insert(identity);
                 }
+                self.pinned_generation = self.pinned_generation.wrapping_add(1);
             } else {
                 self.process_inspector.handle(ui.ctx(), process.clone(), action);
             }
@@ -866,14 +906,19 @@ impl StatusTab {
         .clicked()
     }
 
-    pub fn toggle_keep_screen_on(&mut self) {
+    pub fn toggle_keep_screen_on(&mut self) -> Option<bool> {
         if self.power_pending {
-            return;
+            return None;
         }
+        let target = !self.keep_screen_on;
         if let Some(tray) = &self.tray {
-            self.power_pending = tray.set_keep_screen_on(!self.keep_screen_on);
+            self.power_pending = tray.set_keep_screen_on(target);
             self.power_error = !self.power_pending;
+            if self.power_pending {
+                return Some(target);
+            }
         }
+        None
     }
 
     pub fn start_clean_screen(&mut self) {
@@ -934,7 +979,7 @@ impl StatusTab {
             ctx.request_repaint();
         }
         if toggle {
-            self.toggle_keep_screen_on();
+            let _ = self.toggle_keep_screen_on();
         }
         if expand {
             focus_main_window(ctx);

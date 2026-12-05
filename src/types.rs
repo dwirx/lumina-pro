@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;
 
@@ -145,6 +146,90 @@ impl fmt::Display for CleanGroup {
     }
 }
 
+/// Safety classification for a cleanup category, guiding One-Click Clean All and UI badging.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CleanSafetyTier {
+    /// Automatically regenerated caches and aged temporary files; included in default One-Click Clean All.
+    #[default]
+    Safe,
+    /// Rebuildable developer, media, or IDE caches; safe to delete, may trigger re-downloads or re-indexing.
+    Moderate,
+    /// Requires explicit user review or Administrator privileges (Recycle Bin, active temp, offline content, system servicing).
+    Caution,
+}
+
+impl CleanSafetyTier {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Safe => "Safe",
+            Self::Moderate => "Moderate",
+            Self::Caution => "Caution",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Safe => "Automatically rebuilt caches and aged temp files. Included in One-Click Clean All.",
+            Self::Moderate => "Safe to remove, but apps or build tools may re-download packages or rebuild indexes.",
+            Self::Caution => "Review before cleaning: may contain offline content, active temp data, diagnostics, or require Administrator.",
+        }
+    }
+
+    pub fn is_one_click_default(self) -> bool {
+        matches!(self, Self::Safe)
+    }
+}
+
+impl fmt::Display for CleanSafetyTier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.pad(self.label())
+    }
+}
+
+/// Maps a cleanup category's metadata to its [`CleanSafetyTier`].
+pub fn classify_category_safety_tier(
+    id: &str,
+    is_advanced: bool,
+    requires_admin_hint: bool,
+    is_recycle_bin: bool,
+) -> CleanSafetyTier {
+    if is_recycle_bin || requires_admin_hint {
+        return CleanSafetyTier::Caution;
+    }
+    match id {
+        "aged-user-temp"
+        | "thumb-cache"
+        | "directx-cache"
+        | "browser-cache"
+        | "app-caches"
+        | "gpu-shader-cache"
+        | "ai-runtime-cache"
+        | "deep-ai-coding"
+        | "deep-communication"
+        | "deep-games"
+        | "deep-graphics"
+        | "deep-virtualization"
+        | "deep-large-logs"
+        | "deep-installers"
+        | "old-msi-downloads" => CleanSafetyTier::Safe,
+
+        "user-temp"
+        | "inet-cache"
+        | "browser-offline-cache"
+        | "app-offline-cache"
+        | "store-temp-state"
+        | "ai-scoop-versions"
+        | "ai-global-scoop-versions" => CleanSafetyTier::Caution,
+
+        _ if id.starts_with("dev-") || matches!(id, "deep-video" | "deep-android" | "ai-version-cache") => {
+            CleanSafetyTier::Moderate
+        }
+
+        _ if !is_advanced => CleanSafetyTier::Safe,
+        _ => CleanSafetyTier::Caution,
+    }
+}
+
 /// A preview item (largest file or subfolder) discovered inside a [`CleanCategory`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CleanFileSample {
@@ -152,6 +237,86 @@ pub struct CleanFileSample {
     pub path: PathBuf,
     pub size_bytes: u64,
     pub is_dir: bool,
+}
+
+/// Per-target breakdown for a single directory or file discovered inside a [`CleanCategory`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CleanTargetDetail {
+    /// Human-readable target label (e.g. `"Google Chrome · Default · Cache"`).
+    pub label: String,
+    /// Exact filesystem path (or `"shell:RecycleBinFolder"` for the Recycle Bin).
+    pub path: PathBuf,
+    /// Total bytes found under this target.
+    pub size_bytes: u64,
+    /// Total files found under this target.
+    pub file_count: u64,
+    /// `true` when this target is a directory whose contents are cleaned.
+    pub is_dir: bool,
+    /// Optional target-specific note or limitation.
+    pub note: Option<String>,
+}
+
+/// Rich per-category inspection details accompanying a [`CleanCategory`] in [`CleanScanReport`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CleanCategoryDetails {
+    pub category_id: String,
+    pub safety_tier: CleanSafetyTier,
+    /// Individual targets (folders/files) inside this category, sorted descending by `size_bytes`.
+    pub targets: Vec<CleanTargetDetail>,
+    /// Wall-clock scan time for this category in milliseconds.
+    pub scan_duration_ms: u64,
+    /// `true` when this category is eligible for default safe One-Click Clean All.
+    pub recommended_one_click: bool,
+    /// Optional caution or impact note shown in the detailed drawer.
+    pub risk_note: Option<String>,
+}
+
+/// Live progress snapshot emitted while scanning cleanup categories.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CleanScanProgress {
+    pub completed_categories: usize,
+    pub total_categories: usize,
+    pub current_category: String,
+    pub bytes_found: u64,
+    pub files_found: u64,
+    pub elapsed_ms: u64,
+}
+
+impl CleanScanProgress {
+    /// Returns progress as a clamped `0.0..=1.0` fraction (NaN-safe).
+    pub fn fraction(&self) -> f32 {
+        if self.total_categories == 0 {
+            return 0.0;
+        }
+        (self.completed_categories as f32 / self.total_categories as f32).clamp(0.0, 1.0)
+    }
+}
+
+/// Complete, detailed result of a cleanup category scan.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CleanScanReport {
+    pub categories: Vec<CleanCategory>,
+    pub details: HashMap<String, CleanCategoryDetails>,
+    pub duration_ms: u64,
+    pub total_bytes: u64,
+    pub total_files: u64,
+    pub safe_bytes: u64,
+    pub safe_files: u64,
+    pub moderate_bytes: u64,
+    pub moderate_files: u64,
+    pub caution_bytes: u64,
+    pub caution_files: u64,
+    /// Recommended category IDs for safe One-Click Clean All (non-empty `Safe` categories).
+    pub one_click_ids: Vec<String>,
+    pub cancelled: bool,
+}
+
+impl CleanScanReport {
+    /// Looks up rich per-target details for a category by ID.
+    #[allow(dead_code)]
+    pub fn details_for(&self, id: &str) -> Option<&CleanCategoryDetails> {
+        self.details.get(id)
+    }
 }
 
 /// A discovered junk/cache cleanup category on Windows (primarily Drive C:).
@@ -187,6 +352,23 @@ pub struct CleanCategory {
     pub requires_admin_hint: bool,
 }
 
+impl CleanCategory {
+    /// Returns the safety tier for this category (`Safe`, `Moderate`, or `Caution`).
+    pub fn safety_tier(&self) -> CleanSafetyTier {
+        classify_category_safety_tier(
+            &self.id,
+            self.is_advanced,
+            self.requires_admin_hint,
+            self.is_recycle_bin,
+        )
+    }
+
+    /// Returns `true` if this category is included in default safe One-Click Clean All.
+    pub fn is_one_click_recommended(&self) -> bool {
+        self.safety_tier().is_one_click_default() && (self.size_bytes > 0 || self.file_count > 0)
+    }
+}
+
 /// Summary returned after executing (or dry-running) a cleanup pass.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CleanExecutionResult {
@@ -197,6 +379,181 @@ pub struct CleanExecutionResult {
     pub duration_ms: u64,
     pub notes: Vec<String>,
     pub system_space: Option<VolumeSpaceChange>,
+}
+
+/// Machine-readable reason why an item was skipped during cleanup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SkippedItemReason {
+    /// File or folder is currently locked / in use by another running application or service.
+    InUseLocked,
+    /// Permission denied (often requires Administrator privileges).
+    AccessDenied,
+    /// Skipped for safety because the target or an ancestor is a symlink, junction, or reparse point.
+    ReparsePoint,
+    /// Blocked by safety rails protecting Windows or user root folders.
+    ProtectedPath,
+    /// File no longer matched the category's safety criteria (e.g. modified recently or referenced).
+    RuleNotMatched,
+    /// Directory was not empty after skipping locked/protected children.
+    NotEmpty,
+    /// Other OS or tool error.
+    Other(String),
+}
+
+impl SkippedItemReason {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::InUseLocked => "In use / locked",
+            Self::AccessDenied => "Access denied",
+            Self::ReparsePoint => "Reparse point / junction",
+            Self::ProtectedPath => "Protected path",
+            Self::RuleNotMatched => "Safety check skipped",
+            Self::NotEmpty => "Folder not empty",
+            Self::Other(_) => "Skipped",
+        }
+    }
+}
+
+impl fmt::Display for SkippedItemReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Other(msg) if !msg.is_empty() => f.write_str(msg),
+            _ => f.write_str(self.label()),
+        }
+    }
+}
+
+/// Details for a single skipped/locked item captured during cleanup execution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedItemDetail {
+    pub path: PathBuf,
+    pub reason: SkippedItemReason,
+    pub detail: String,
+}
+
+/// Outcome status for a single category during cleanup execution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CategoryCleanStatus {
+    Cleaned,
+    PartiallyCleaned,
+    AlreadyClean,
+    SkippedRequiresAdmin,
+    SkippedCancelled,
+    Failed(String),
+}
+
+impl CategoryCleanStatus {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Cleaned => "Cleaned",
+            Self::PartiallyCleaned => "Partially cleaned",
+            Self::AlreadyClean => "Already clean",
+            Self::SkippedRequiresAdmin => "Needs Administrator",
+            Self::SkippedCancelled => "Cancelled",
+            Self::Failed(_) => "Failed",
+        }
+    }
+}
+
+/// Detailed per-category outcome produced by [`crate::cleaner::clean_categories_detailed`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CategoryCleanReport {
+    pub id: String,
+    pub name: String,
+    pub group: CleanGroup,
+    pub safety_tier: CleanSafetyTier,
+    pub freed_bytes: u64,
+    pub deleted_files: u64,
+    pub deleted_dirs: u64,
+    pub skipped_files: u64,
+    /// Sample of skipped/locked items with paths and reasons (capped per category).
+    pub skipped_items: Vec<SkippedItemDetail>,
+    pub duration_ms: u64,
+    pub status: CategoryCleanStatus,
+    pub note: Option<String>,
+}
+
+/// Rich execution report returned by [`crate::cleaner::clean_categories_detailed`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DetailedCleanResult {
+    /// Aggregate summary compatible with existing UI/CLI helpers.
+    pub summary: CleanExecutionResult,
+    /// Per-category breakdown sorted descending by `freed_bytes`.
+    pub categories: Vec<CategoryCleanReport>,
+    pub dry_run: bool,
+    pub cancelled: bool,
+    pub total_categories_attempted: usize,
+    pub categories_cleaned: usize,
+    pub categories_with_skips: usize,
+}
+
+/// Execution phase for [`CleanRunProgress`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CleanPhase {
+    #[default]
+    Scanning,
+    Cleaning,
+    Finished,
+}
+
+impl CleanPhase {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Scanning => "Scanning",
+            Self::Cleaning => "Cleaning",
+            Self::Finished => "Finished",
+        }
+    }
+}
+
+/// Live progress snapshot emitted during detailed cleanup and One-Click Clean All.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CleanRunProgress {
+    pub phase: CleanPhase,
+    pub completed_categories: usize,
+    pub total_categories: usize,
+    pub current_category_id: String,
+    pub current_category_name: String,
+    pub freed_bytes_so_far: u64,
+    pub deleted_files_so_far: u64,
+    pub skipped_files_so_far: u64,
+    pub elapsed_ms: u64,
+}
+
+impl CleanRunProgress {
+    /// Returns progress as a clamped `0.0..=1.0` fraction (NaN-safe).
+    pub fn fraction(&self) -> f32 {
+        if self.phase == CleanPhase::Finished {
+            return 1.0;
+        }
+        if self.total_categories == 0 {
+            return 0.0;
+        }
+        (self.completed_categories as f32 / self.total_categories as f32).clamp(0.0, 1.0)
+    }
+}
+
+/// Configuration for [`crate::cleaner::run_one_click_clean`].
+#[derive(Debug, Clone, Default)]
+pub struct OneClickOptions {
+    /// Also include `Moderate` (developer/IDE/media) caches. Defaults to `false` (Safe tier only).
+    pub include_moderate: bool,
+    /// Also empty the Windows Recycle Bin (`Caution` tier). Defaults to `false`.
+    pub include_recycle_bin: bool,
+    /// Preview what One-Click Clean All would remove without deleting any files.
+    pub dry_run: bool,
+    /// Reuse already-scanned categories to skip redundant re-scanning; if `None`, scans fresh first.
+    pub existing_categories: Option<Vec<CleanCategory>>,
+}
+
+/// Complete output of a [`crate::cleaner::run_one_click_clean`] run.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OneClickCleanResult {
+    pub scan_duration_ms: u64,
+    /// Present when One-Click performed a fresh scan (i.e. `existing_categories` was `None`).
+    pub scan_report: Option<CleanScanReport>,
+    pub selected_ids: Vec<String>,
+    pub execution: DetailedCleanResult,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -250,10 +607,22 @@ impl fmt::Display for FileCategory {
     }
 }
 
-/// Classifies a file extension (with or without leading `.`, case-insensitive) into a [`FileCategory`].
+/// Classifies a file extension (with or without leading `.`, case-insensitive) into a [`FileCategory`]
+/// without heap allocation.
 pub fn classify_extension(ext: &str) -> FileCategory {
-    let cleaned = ext.trim().trim_start_matches('.').to_ascii_lowercase();
-    match cleaned.as_str() {
+    let trimmed = ext.trim().trim_start_matches('.');
+    let bytes = trimmed.as_bytes();
+    // Longest known extension in the match table below is 7 bytes ("sqlite3").
+    if bytes.is_empty() || bytes.len() > 8 || !bytes.is_ascii() {
+        return FileCategory::Other;
+    }
+    let mut lower = [0u8; 8];
+    for (dst, &src) in lower.iter_mut().zip(bytes) {
+        *dst = src.to_ascii_lowercase();
+    }
+    // Safe: all bytes were verified ASCII above.
+    let cleaned = std::str::from_utf8(&lower[..bytes.len()]).unwrap_or("");
+    match cleaned {
         "mp4" | "mkv" | "avi" | "mov" | "wmv" | "flv" | "webm" | "m4v" | "mpg" | "mpeg"
         | "mts" | "m2ts" | "3gp" => FileCategory::Video,
 
@@ -500,7 +869,91 @@ mod tests {
         assert_eq!(classify_extension("tsx"), FileCategory::Code);
         assert_eq!(classify_extension("vhdx"), FileCategory::DiskImage);
         assert_eq!(classify_extension(".sys"), FileCategory::System);
+        assert_eq!(classify_extension("SQLITE3"), FileCategory::System);
         assert_eq!(classify_extension("unknown_ext"), FileCategory::Other);
+        assert_eq!(classify_extension("very_long_extension_name"), FileCategory::Other);
         assert_eq!(classify_extension(""), FileCategory::Other);
+    }
+
+    #[test]
+    fn safety_tiers_gate_caution_admin_and_recycle_bin_out_of_one_click_default() {
+        assert_eq!(
+            classify_category_safety_tier("browser-cache", false, false, false),
+            CleanSafetyTier::Safe
+        );
+        assert_eq!(
+            classify_category_safety_tier("aged-user-temp", false, false, false),
+            CleanSafetyTier::Safe
+        );
+        assert_eq!(
+            classify_category_safety_tier("dev-cargo", true, false, false),
+            CleanSafetyTier::Moderate
+        );
+        assert_eq!(
+            classify_category_safety_tier("user-temp", true, false, false),
+            CleanSafetyTier::Caution
+        );
+        assert_eq!(
+            classify_category_safety_tier("recycle-bin", true, false, true),
+            CleanSafetyTier::Caution
+        );
+        assert_eq!(
+            classify_category_safety_tier("win-temp", true, true, false),
+            CleanSafetyTier::Caution
+        );
+        assert_eq!(
+            classify_category_safety_tier("browser-offline-cache", true, false, false),
+            CleanSafetyTier::Caution
+        );
+        assert!(CleanSafetyTier::Safe.is_one_click_default());
+        assert!(!CleanSafetyTier::Moderate.is_one_click_default());
+        assert!(!CleanSafetyTier::Caution.is_one_click_default());
+    }
+
+    #[test]
+    fn clean_progress_fractions_are_nan_safe_and_clamped() {
+        let empty_scan = CleanScanProgress::default();
+        assert_eq!(empty_scan.fraction(), 0.0);
+
+        let mid_scan = CleanScanProgress {
+            completed_categories: 3,
+            total_categories: 6,
+            ..Default::default()
+        };
+        assert!((mid_scan.fraction() - 0.5).abs() < 0.001);
+
+        let over_run = CleanRunProgress {
+            phase: CleanPhase::Cleaning,
+            completed_categories: 10,
+            total_categories: 4,
+            ..Default::default()
+        };
+        assert_eq!(over_run.fraction(), 1.0);
+
+        let finished_run = CleanRunProgress {
+            phase: CleanPhase::Finished,
+            completed_categories: 0,
+            total_categories: 0,
+            ..Default::default()
+        };
+        assert_eq!(finished_run.fraction(), 1.0);
+
+        let mut report = CleanScanReport::default();
+        assert!(report.details_for("browser-cache").is_none());
+        report.details.insert(
+            "browser-cache".into(),
+            CleanCategoryDetails {
+                category_id: "browser-cache".into(),
+                safety_tier: CleanSafetyTier::Safe,
+                targets: Vec::new(),
+                scan_duration_ms: 5,
+                recommended_one_click: true,
+                risk_note: None,
+            },
+        );
+        assert_eq!(
+            report.details_for("browser-cache").map(|d| d.safety_tier),
+            Some(CleanSafetyTier::Safe)
+        );
     }
 }

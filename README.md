@@ -1,4 +1,4 @@
-# Lumina Pro (`win-brightness`)
+# Lumina Pro (`lumina-pro`)
 
 [![CI](https://github.com/dwirx/lumina-pro/actions/workflows/ci.yml/badge.svg)](https://github.com/dwirx/lumina-pro/actions/workflows/ci.yml)
 [![Release](https://github.com/dwirx/lumina-pro/actions/workflows/release.yml/badge.svg)](https://github.com/dwirx/lumina-pro/actions/workflows/release.yml)
@@ -65,7 +65,7 @@ Requires **Rust 1.80+** (`rustc` & `cargo`) on Windows 10/11:
 git clone https://github.com/dwirx/lumina-pro.git
 cd lumina-pro
 cargo build --release
-.\target\release\win-brightness.exe
+.\target\release\lumina-pro.exe
 ```
 
 ---
@@ -111,9 +111,9 @@ Open **Clean** to scan supported locations for the current installation. The cat
 - **By drive** separates estimated cleanup bytes by volume. Windows-managed caches with an unknown location appear separately. The cleanup report records the observed change in free space on the Windows drive separately from the logical size of removed files.
 - **System Cleanup** analyzes the Windows component store (WinSxS) through DISM and displays Windows’ cleanup recommendation. Component cleanup requires Administrator and explicit confirmation. Use **Open Windows Disk Cleanup** to review additional options Windows makes available, such as previous installations.
 - **Delivery Optimization Cache** previews completed, unpinned downloads and uses the Windows cleanup cmdlet when Lumina is elevated. **More → Delivery Optimization…** opens Windows Disk Cleanup.
-- **Developer Cleanup** filters the checklist to package stores, download caches, IDE indexes and cached extension packages. It includes pnpm, Yarn, Bun, pip, Go, Cargo, rustup, NuGet, Visual Studio, VS Code, Cursor, JetBrains, Google Cloud CLI logs, Hex, Haskell Stack, and Opam.
+- **Developer Cleanup** filters the checklist to package stores, download caches, IDE indexes and cached extension packages. It includes pnpm, Yarn, Bun, pip, Go, Cargo, rustup, NuGet, Java, Visual Studio, VS Code, Cursor, JetBrains, Google Cloud CLI logs, Hex, Haskell Stack, and Opam.
 - **Old Downloaded MSI Installers** checks known updater staging folders for downloads aged at least 30 days. **Older Scoop AI App Versions** checks supported apps with a verified active version. **More → Uninstalled App Leftovers…** opens the app-specific cleanup list.
-- **Deep Cleaner 2.0** adds focused rules for AI desktop runtime caches, video editors, graphics, game launchers, messaging apps, and Android Studio. Old staged packages and large diagnostic logs have age checks. The catalog combines these rules with the existing browser, developer, and Windows update categories. **Storage → Managed tools** shows AI sessions, SDKs, emulators, and virtual machines for inspection. Project cleanup remains available through **Project Purge**.
+- **Deep Cleaner 2.0** adds focused rules for AI desktop runtime caches, video editors, graphics, game launchers, messaging apps, Android Studio, and virtualization tools. Game launcher caches cover Steam, Epic, EA app, Origin, Ubisoft Connect, and Battle.net without touching installed games or login state. Communication caches cover Discord, Slack, Signal, Telegram, WhatsApp, and Zoom. Virtualization covers Docker Desktop diagnostics and VMware download, telemetry, and Unity caches; container disks, WSL distros, Hyper-V state, and VM disks are never touched. Old staged installers and large diagnostic logs have age checks. Old staged packages and large diagnostic logs have age checks. The catalog combines these rules with the existing browser, developer, and Windows update categories. **Storage → Managed tools** shows AI sessions, SDKs, emulators, and virtual machines for inspection. Project cleanup remains available through **Project Purge**.
 
 #### Project Purge
 
@@ -162,9 +162,10 @@ Built for maximum Windows scanning speed and visual clarity:
 - Open **Startup** to filter boot/logon scheduled tasks and third-party services. Review the entry before changing automatic startup. Protected and delayed-start services are view-only. Service changes take effect on a future start.
 
 - The installed list shows each app's version and size. Select an app to see whether the size comes from its installer or a background measurement of its installation folder. Measurements skip linked folders. Missing or incomplete measurements appear as unavailable.
-- Review classic Windows installers, current-user Store apps, and Scoop packages. Lumina launches the registered uninstaller after confirmation and checks whether the app still appears in the inventory.
+- Review classic Windows installers, current-user Store apps, and Scoop packages. Lumina launches the registered uninstaller after confirmation, waits for its helper processes, and checks whether the app still appears in the inventory before offering leftovers.
 - Open **Leftovers** to rescan previously inventoried apps and recognized Scoop persistence folders. Search by app name or leftover path and preview the folder in Explorer before selecting it.
-- Leftover items start unchecked. Selecting a folder includes its contents, and the confirmation lists the selected paths. Lumina checks the inventory again before cleanup. Folders go to the Recycle Bin, registry keys are exported before removal, and skipped items are listed with their reasons.
+- Leftover detection covers Local, Roaming, LocalLow, ProgramData, Start menu folders, desktop shortcuts, and product-specific data folders for well-known apps. Install folders are inferred from the uninstaller and display icon; shared vendor roots, game libraries, VM stores, and Windows installer caches are never offered. User registry keys under `HKCU\Software` are included only when no installed product claims them.
+- Leftover items start unchecked. Selecting a folder includes its contents, and the confirmation lists the selected paths. Lumina checks the inventory again before cleanup. Files and folders go to the Recycle Bin, registry keys are exported before removal, and skipped items are listed with their reasons.
 
 ### 7. Optimize
 
@@ -230,77 +231,77 @@ Clicking **`Relaunch as Admin`** (in the top status bar, Quick Cleaner banner, o
 
 ## CLI Reference
 
-Running `win-brightness.exe` with **no arguments** opens the GUI (and automatically detaches the stray console via `FreeConsole` when double-clicked from Explorer). Passing flags runs synchronously in PowerShell / Command Prompt with full stdout/stderr and exit codes.
+Running `lumina-pro.exe` with **no arguments** opens the GUI (and automatically detaches the stray console via `FreeConsole` when double-clicked from Explorer). Passing flags runs synchronously in PowerShell / Command Prompt with full stdout/stderr and exit codes.
 
 ### Launch GUI on a Specific Tab
 
 ```powershell
-win-brightness.exe                  # Open GUI (default Controls tab)
-win-brightness.exe --tab controls   # Open GUI on Controls tab
-win-brightness.exe --tab clean      # Open cache cleanup
-win-brightness.exe --tab apps       # Open installed apps
-win-brightness.exe --tab optimize   # Open maintenance preview
-win-brightness.exe --tab analyze    # Open system drive analysis
-win-brightness.exe --tab status     # Open GUI directly on live System Status
-win-brightness.exe --tab network    # Open Network Monitor
-win-brightness.exe --tab storage    # Open Local Storage
+lumina-pro.exe                  # Open GUI (default Controls tab)
+lumina-pro.exe --tab controls   # Open GUI on Controls tab
+lumina-pro.exe --tab clean      # Open cache cleanup
+lumina-pro.exe --tab apps       # Open installed apps
+lumina-pro.exe --tab optimize   # Open maintenance preview
+lumina-pro.exe --tab analyze    # Open system drive analysis
+lumina-pro.exe --tab status     # Open GUI directly on live System Status
+lumina-pro.exe --tab network    # Open Network Monitor
+lumina-pro.exe --tab storage    # Open Local Storage
 ```
 
 ### Displays & Brightness
 
 ```powershell
-win-brightness.exe --list                     # List displays & audio status
-win-brightness.exe --status                   # Full status of displays & audio
-win-brightness.exe --get                      # Read brightness of all monitors
-win-brightness.exe --get --monitor 0          # Read brightness by 0-based index
-win-brightness.exe --get --monitor wmi-0      # Read brightness by monitor ID
-win-brightness.exe --set 75                   # Set all monitors to 75%
-win-brightness.exe --set 40 --monitor 0       # Set monitor 0 to 40%
-win-brightness.exe --inc 10                   # Increase brightness by 10%
-win-brightness.exe --dec 10 --monitor 1       # Decrease monitor 1 by 10%
-win-brightness.exe --reset                    # Reset software gamma ramps to 100%
+lumina-pro.exe --list                     # List displays & audio status
+lumina-pro.exe --status                   # Full status of displays & audio
+lumina-pro.exe --get                      # Read brightness of all monitors
+lumina-pro.exe --get --monitor 0          # Read brightness by 0-based index
+lumina-pro.exe --get --monitor wmi-0      # Read brightness by monitor ID
+lumina-pro.exe --set 75                   # Set all monitors to 75%
+lumina-pro.exe --set 40 --monitor 0       # Set monitor 0 to 40%
+lumina-pro.exe --inc 10                   # Increase brightness by 10%
+lumina-pro.exe --dec 10 --monitor 1       # Decrease monitor 1 by 10%
+lumina-pro.exe --reset                    # Reset software gamma ramps to 100%
 ```
 
 ### System Volume & Mute
 
 ```powershell
-win-brightness.exe --volume-get               # Show volume %, mute state, and active device
-win-brightness.exe --volume-set 65            # Set master volume to 65%
-win-brightness.exe --volume-inc 5             # Increase volume by 5%
-win-brightness.exe --volume-dec 5             # Decrease volume by 5%
-win-brightness.exe --mute                     # Mute active output device
-win-brightness.exe --unmute                   # Unmute active output device
-win-brightness.exe --toggle-mute              # Toggle mute state
-win-brightness.exe --set 70 --volume-set 50   # Combine brightness & volume in one call
+lumina-pro.exe --volume-get               # Show volume %, mute state, and active device
+lumina-pro.exe --volume-set 65            # Set master volume to 65%
+lumina-pro.exe --volume-inc 5             # Increase volume by 5%
+lumina-pro.exe --volume-dec 5             # Decrease volume by 5%
+lumina-pro.exe --mute                     # Mute active output device
+lumina-pro.exe --unmute                   # Unmute active output device
+lumina-pro.exe --toggle-mute              # Toggle mute state
+lumina-pro.exe --set 70 --volume-set 50   # Combine brightness & volume in one call
 ```
 
 ### Drives, CCleaner+ & WizTree Pro
 
 ```powershell
 # Drives overview
-win-brightness.exe --drives
+lumina-pro.exe --drives
 
 # CCleaner+ Quick Cleaner
-win-brightness.exe --clean-scan                         # Grouped reclaimable space scan
-win-brightness.exe --clean-details browser-cache        # Preview top 15 largest items in a category
-win-brightness.exe --clean-run --dry-run                # Safe simulation (no files deleted)
-win-brightness.exe --clean-run                          # Clean Safe categories
-win-brightness.exe --clean-run --include-dev            # Clean safe and developer caches
+lumina-pro.exe --clean-scan                         # Grouped reclaimable space scan
+lumina-pro.exe --clean-details browser-cache        # Preview top 15 largest items in a category
+lumina-pro.exe --clean-run --dry-run                # Safe simulation (no files deleted)
+lumina-pro.exe --clean-run                          # Clean Safe categories
+lumina-pro.exe --clean-run --include-dev            # Clean safe and developer caches
 
 # WizTree Pro Disk Analysis
-win-brightness.exe --analyze                            # Analyze C:\ (NTFS MFT Turbo if Admin)
-win-brightness.exe --analyze D:\Projects                # Analyze any drive or subfolder
-win-brightness.exe --top-files C:\ --limit 25           # Top 25 largest files on C:\
-win-brightness.exe --top-files C:\Users --filter "*.mp4" --limit 20
-win-brightness.exe --top-files E:\ --ext iso --limit 10
-win-brightness.exe --file-types C:\                     # Extension breakdown by total size
+lumina-pro.exe --analyze                            # Analyze C:\ (NTFS MFT Turbo if Admin)
+lumina-pro.exe --analyze D:\Projects                # Analyze any drive or subfolder
+lumina-pro.exe --top-files C:\ --limit 25           # Top 25 largest files on C:\
+lumina-pro.exe --top-files C:\Users --filter "*.mp4" --limit 20
+lumina-pro.exe --top-files E:\ --ext iso --limit 10
+lumina-pro.exe --file-types C:\                     # Extension breakdown by total size
 
 # Open directly in Windows Explorer
-win-brightness.exe --open C:\Windows\Temp
-win-brightness.exe --open recycle-bin
+lumina-pro.exe --open C:\Windows\Temp
+lumina-pro.exe --open recycle-bin
 
 # Full CLI help
-win-brightness.exe --help
+lumina-pro.exe --help
 ```
 
 ---
@@ -367,7 +368,7 @@ This repository includes two ready-to-use GitHub Actions workflows in [`.github/
 
 1. **Continuous Integration ([`ci.yml`](.github/workflows/ci.yml))**:
    - Runs automatically on every push and pull request to `main` on `windows-latest`.
-   - Executes `cargo test --all-targets`, `cargo clippy --all-targets -- -D warnings`, and `cargo build --release --locked`, and uploads `win-brightness.exe` as a build artifact.
+   - Executes `cargo test --all-targets`, `cargo clippy --all-targets -- -D warnings`, and `cargo build --release --locked`, and uploads `lumina-pro.exe` as a build artifact.
 2. **Automated Release Builder ([`release.yml`](.github/workflows/release.yml))**:
    - **Tag trigger**: push any `v*` tag to automatically test, lint, build `x86_64-pc-windows-msvc`, package portable `.exe` + `.zip` + `SHA256SUMS.txt`, extract release notes from `CHANGELOG.md`, and publish a GitHub Release:
      ```powershell

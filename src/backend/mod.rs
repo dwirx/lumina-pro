@@ -72,6 +72,8 @@ struct GdiDisplay {
 pub struct BrightnessManager {
     monitors: Vec<MonitorInfo>,
     bindings: HashMap<String, MonitorBinding>,
+    edid_cache: HashMap<String, String>,
+    cached_topology: Option<Vec<String>>,
 }
 
 impl Default for BrightnessManager {
@@ -86,6 +88,8 @@ impl BrightnessManager {
         let mut manager = Self {
             monitors: Vec::new(),
             bindings: HashMap::new(),
+            edid_cache: HashMap::new(),
+            cached_topology: None,
         };
         let _ = manager.refresh();
         manager
@@ -94,11 +98,51 @@ impl BrightnessManager {
     /// Re-enumerates connected displays across GDI, WMI, DDC/CI, and Software Gamma fallback.
     pub fn refresh(&mut self) -> Result<Vec<MonitorInfo>, BrightnessError> {
         let gdi_displays = platform::enumerate_gdi_displays();
-        let (wmi_monitors, edid_names) = wmi::enumerate_monitors();
-        let ddc_monitors = ddcci::enumerate_monitors();
+        let mut topology: Vec<String> = gdi_displays
+            .iter()
+            .map(|g| {
+                format!(
+                    "{}|{}|{}",
+                    g.device_name.to_ascii_lowercase(),
+                    g.interface_id.as_deref().unwrap_or(""),
+                    g.device_id.as_deref().unwrap_or("")
+                )
+            })
+            .collect();
+        topology.sort_unstable();
+
+        let reuse_edid = self.cached_topology.as_ref() == Some(&topology);
+        let (wmi_monitors, fresh_edid) = if reuse_edid {
+            wmi::enumerate_monitors_with_edid(Some(&self.edid_cache))
+        } else {
+            wmi::enumerate_monitors_with_edid(None)
+        };
+        if let Some(map) = fresh_edid {
+            self.edid_cache = map;
+            self.cached_topology = Some(topology);
+        }
+
+        // Skip slow DDC/CI I2C probing on GDI displays that already match an internal WMI panel.
+        let mut claimed_wmi: HashSet<usize> = HashSet::new();
+        let mut skip_ddc_lower: HashSet<String> = HashSet::new();
+        for gdi in &gdi_displays {
+            if let Some(wmi_idx) = find_matching_wmi(gdi, &wmi_monitors, &claimed_wmi) {
+                claimed_wmi.insert(wmi_idx);
+                skip_ddc_lower.insert(gdi.device_name.to_ascii_lowercase());
+            }
+        }
+
+        let has_non_wmi_gdi = gdi_displays
+            .iter()
+            .any(|g| !skip_ddc_lower.contains(&g.device_name.to_ascii_lowercase()));
+        let ddc_monitors = if has_non_wmi_gdi {
+            ddcci::enumerate_monitors_excluding(&skip_ddc_lower)
+        } else {
+            Vec::new()
+        };
 
         let (monitors, bindings) =
-            aggregate_displays(gdi_displays, wmi_monitors, ddc_monitors, &edid_names);
+            aggregate_displays(gdi_displays, wmi_monitors, ddc_monitors, &self.edid_cache);
 
         self.monitors = monitors;
         self.bindings = bindings;

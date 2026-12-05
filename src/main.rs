@@ -19,7 +19,7 @@ use crate::cli::{
 };
 use crate::types::{
     AudioError, AudioInfo, BrightnessError, CleanCategory, CleanExecutionResult, CleanerError,
-    DriveInfo, MonitorInfo, ScanProgress,
+    DriveInfo, MonitorInfo, OneClickCleanResult, OneClickOptions, ScanProgress,
 };
 
 /// Lazily initializes [`BrightnessManager`] only when a CLI command actually touches displays.
@@ -117,6 +117,10 @@ impl CleanerBackend for RealCleaner {
         cleaner::clean_categories(categories, selected_ids, dry_run, None)
     }
 
+    fn one_click_clean(&mut self, options: OneClickOptions) -> OneClickCleanResult {
+        cleaner::run_one_click_clean(options, None, |_| {})
+    }
+
     fn analyze_path(&mut self, path: &Path) -> Result<AnalyzeSummary, CleanerError> {
         let progress = Arc::new(Mutex::new(ScanProgress::default()));
         let cancel = Arc::new(AtomicBool::new(false));
@@ -180,6 +184,48 @@ fn detach_console_if_sole_owner() {
         unsafe {
             let _ = FreeConsole();
         }
+        reset_std_handles_to_nul();
+    }
+}
+
+/// After `FreeConsole` the process std handles still point at the destroyed
+/// console, so every later `std::process::Command::spawn` that inherits them
+/// fails with `ERROR_NOT_SUPPORTED` / `ERROR_INVALID_HANDLE`
+/// (rust-lang/rust#100884). That broke opening Explorer/Recycle Bin, launching
+/// uninstallers, and helper tools (cleanmgr, dism, powershell) in GUI mode.
+/// Re-pointing the handles at the NUL device makes spawns work again.
+#[cfg(windows)]
+fn reset_std_handles_to_nul() {
+    use std::fs::OpenOptions;
+    use std::mem::forget;
+    use std::os::windows::io::AsRawHandle;
+
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::Console::{
+        SetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    };
+
+    // Leak the wrappers on purpose: the OS handles must stay valid for the
+    // lifetime of the process and are closed by the OS at exit.
+    let input = OpenOptions::new().read(true).open("NUL").ok().map(|file| {
+        let handle = HANDLE(file.as_raw_handle());
+        forget(file);
+        handle
+    });
+    let output = OpenOptions::new().write(true).open("NUL").ok().map(|file| {
+        let handle = HANDLE(file.as_raw_handle());
+        forget(file);
+        handle
+    });
+
+    unsafe {
+        if let Some(handle) = input {
+            let _ = SetStdHandle(STD_INPUT_HANDLE, handle);
+        }
+        if let Some(handle) = output {
+            let _ = SetStdHandle(STD_OUTPUT_HANDLE, handle);
+            let _ = SetStdHandle(STD_ERROR_HANDLE, handle);
+        }
     }
 }
 
@@ -205,8 +251,12 @@ fn run() -> anyhow::Result<()> {
         )
     } else {
         detach_console_if_sole_owner();
-        let brightness = BrightnessManager::new();
-        let audio = AudioManager::new();
+        let (brightness, audio) = std::thread::scope(|s| {
+            let audio_handle = s.spawn(AudioManager::new);
+            let brightness = BrightnessManager::new();
+            let audio = audio_handle.join().unwrap_or_else(|_| AudioManager::new());
+            (brightness, audio)
+        });
         ui::run_gui_with_tab(brightness, audio, args.tab.as_deref())
     }
 }

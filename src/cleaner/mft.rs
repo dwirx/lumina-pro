@@ -321,9 +321,19 @@ pub(crate) fn decode_data_runs(runs: &[u8]) -> Result<Vec<DataRun>, MftError> {
     Ok(result)
 }
 
-/// Extracts unnamed non-resident `$DATA` (`0x80`) runs and optional `$ATTRIBUTE_LIST` (`0x20`)
-/// `$DATA` extension record IDs from a fixup-applied MFT record (used on `$MFT` Record 0).
+type VcnRunList = Vec<(u64, Vec<DataRun>)>;
+
+/// Extracts unnamed non-resident `$DATA` (`0x80`) runs (tagged with their `LowestVcn`) and
+/// optional `$ATTRIBUTE_LIST` (`0x20`) `$DATA` extension record IDs from a fixup-applied MFT
+/// record (used on `$MFT` Record 0).
+#[cfg(test)]
 fn extract_mft_data_runs_and_ext_ids(record: &[u8]) -> Result<(Vec<DataRun>, Vec<u64>), MftError> {
+    let (vcn_runs, ext_ids) = extract_mft_vcn_runs_and_ext_ids(record)?;
+    let runs = vcn_runs.into_iter().flat_map(|(_, runs)| runs).collect();
+    Ok((runs, ext_ids))
+}
+
+fn extract_mft_vcn_runs_and_ext_ids(record: &[u8]) -> Result<(VcnRunList, Vec<u64>), MftError> {
     if record.len() < 48 || record[0..4] != MFT_RECORD_MAGIC {
         return Err(MftError::NotNtfs);
     }
@@ -340,7 +350,7 @@ fn extract_mft_data_runs_and_ext_ids(record: &[u8]) -> Result<(Vec<DataRun>, Vec
         return Err(MftError::Io("invalid $MFT Record 0 attribute offset".into()));
     }
 
-    let mut runs = Vec::new();
+    let mut vcn_runs = Vec::new();
     let mut ext_record_ids = Vec::new();
     let mut offset = first_attr_offset;
 
@@ -369,10 +379,11 @@ fn extract_mft_data_runs_and_ext_ids(record: &[u8]) -> Result<(Vec<DataRun>, Vec
         let name_len = attr[0x09];
 
         if attr_type == ATTR_TYPE_DATA && name_len == 0 && non_resident != 0 && attr.len() >= 64 {
+            let lowest_vcn = read_u64_le(attr, 0x10).unwrap_or(0);
             let mapping_offset = read_u16_le(attr, 0x20).unwrap_or(0) as usize;
             if mapping_offset >= 64 && mapping_offset < attr.len() {
-                let mut decoded = decode_data_runs(&attr[mapping_offset..])?;
-                runs.append(&mut decoded);
+                let decoded = decode_data_runs(&attr[mapping_offset..])?;
+                vcn_runs.push((lowest_vcn, decoded));
             }
         } else if attr_type == ATTR_TYPE_ATTRIBUTE_LIST && non_resident == 0 && attr.len() >= 24 {
             let val_len = read_u32_le(attr, 0x10).unwrap_or(0) as usize;
@@ -405,7 +416,8 @@ fn extract_mft_data_runs_and_ext_ids(record: &[u8]) -> Result<(Vec<DataRun>, Vec
         offset = attr_end;
     }
 
-    Ok((runs, ext_record_ids))
+    vcn_runs.sort_by_key(|(vcn, _)| *vcn);
+    Ok((vcn_runs, ext_record_ids))
 }
 
 /// Parses a single raw MFT record buffer (applies USA fixups on a local copy so the caller's
@@ -551,13 +563,14 @@ fn parse_fixed_mft_record(record: &[u8], record_id: u64) -> Option<ParsedRecord>
                                         parent_id =
                                             read_u64_le(val, 0x00).unwrap_or(0) & FILE_REF_RECORD_MASK;
                                         let utf16_slice = &val[0x42..name_end];
-                                        let units: Vec<u16> = utf16_slice
-                                            .as_chunks::<2>()
-                                            .0
-                                            .iter()
-                                            .map(|&c| u16::from_le_bytes(c))
-                                            .collect();
-                                        name = String::from_utf16_lossy(&units);
+                                        // NTFS `$FILE_NAME` length is a u8 (<= 255 UTF-16 code units).
+                                        let mut units = [0u16; 256];
+                                        let chunks = utf16_slice.as_chunks::<2>().0;
+                                        let count = chunks.len().min(units.len());
+                                        for (dst, &c) in units[..count].iter_mut().zip(&chunks[..count]) {
+                                            *dst = u16::from_le_bytes(c);
+                                        }
+                                        name = String::from_utf16_lossy(&units[..count]);
                                         name_priority = prio;
 
                                         fn_allocated_bytes = read_u64_le(val, 0x28).unwrap_or(0);
@@ -892,17 +905,21 @@ pub fn scan_ntfs_volume(
     let mut mft_extents = if rec0_read >= record_size
         && apply_usa_fixups(&mut rec0_buf[..record_size], bytes_per_sector)
     {
-        match extract_mft_data_runs_and_ext_ids(&rec0_buf[..record_size]) {
-            Ok((mut runs, ext_ids)) => {
+        match extract_mft_vcn_runs_and_ext_ids(&rec0_buf[..record_size]) {
+            Ok((mut vcn_runs, ext_ids)) => {
                 // If `$MFT` is heavily fragmented and spills runs into extension records via
-                // `$ATTRIBUTE_LIST`, resolve those extension records directly from the volume.
-                if !ext_ids.is_empty() && !runs.is_empty() {
+                // `$ATTRIBUTE_LIST`, resolve those extension records and sort all runs by LowestVcn.
+                if !ext_ids.is_empty() && !vcn_runs.is_empty() {
+                    let initial_runs: Vec<DataRun> = vcn_runs
+                        .iter()
+                        .flat_map(|(_, r)| r.iter().copied())
+                        .collect();
                     let mut ext_buf = vec![0u8; rec0_read_len];
                     for ext_id in ext_ids {
                         let vcn_off = ext_id.saturating_mul(record_size as u64);
                         if let Ok(n) = read_from_extents(
                             handle.0,
-                            &runs,
+                            &initial_runs,
                             bytes_per_cluster,
                             vcn_off,
                             &mut ext_buf,
@@ -911,15 +928,16 @@ pub fn scan_ntfs_volume(
                                 && apply_usa_fixups(&mut ext_buf[..record_size], bytes_per_sector)
                             {
                                 if let Ok((mut more_runs, _)) =
-                                    extract_mft_data_runs_and_ext_ids(&ext_buf[..record_size])
+                                    extract_mft_vcn_runs_and_ext_ids(&ext_buf[..record_size])
                                 {
-                                    runs.append(&mut more_runs);
+                                    vcn_runs.append(&mut more_runs);
                                 }
                             }
                         }
                     }
+                    vcn_runs.sort_by_key(|(vcn, _)| *vcn);
                 }
-                runs
+                vcn_runs.into_iter().flat_map(|(_, r)| r).collect()
             }
             Err(_) => Vec::new(),
         }
@@ -942,7 +960,7 @@ pub fn scan_ntfs_volume(
     let mut read_buf = vec![0u8; chunk_cap];
     let mut carry = Vec::<u8>::new();
 
-    let estimated_records = (mft_valid_data_length / record_size as u64) as usize;
+    let estimated_records = ((mft_valid_data_length / record_size as u64) as usize).min(4_000_000);
     let mut base_records = Vec::<ParsedRecord>::with_capacity(estimated_records / 2);
     let mut extension_records = Vec::<ParsedRecord>::new();
 

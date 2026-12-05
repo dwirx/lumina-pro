@@ -1,10 +1,39 @@
 # Changelog
 
-All notable changes to **Lumina Pro (`win-brightness`)** are documented in this file.
+All notable changes to **Lumina Pro (`lumina-pro`)** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.2.0-beta.13] - 2026-12-05
+
+### Added
+
+- **One-Click Clean All (GUI & CLI)**: Run a fast, safe single-click cleanup across recommended `Safe` categories with live scan/clean progress, cancellation, opt-in `Moderate` and `Recycle Bin` controls, safety tier badges (`Safe`, `Moderate`, `Caution`), expandable per-target details, and a detailed post-clean report showing freed bytes, deleted counts, and typed skipped/locked item reasons. Added `--clean-all` (with `--include-dev`/`--include-moderate`, `--include-recycle-bin`, and `--dry-run`) to the CLI.
+- **Upgraded Project Purge**: Expanded manifest-backed artifact detection across 12 developer ecosystems (Rust, JS/TS, Python with `pyvenv.cfg` check, Java/Gradle/Maven, .NET, C/C++/CMake with `CMakeCache.txt` or git-ignore verification, Flutter/Dart, PHP, Swift, Go, Unity/Godot, and Elixir/Haskell/OCaml) with smart default workspace root discovery, monorepo grouping without double-counting, Recycle Bin (default) and confirmed permanent delete modes, live progress/cancel, and a redesigned aligned UI with ecosystem/stale-age filters and expandable per-artifact breakdown.
+- Clean adds a Game Launcher Caches category for Steam, Epic Games Launcher, EA app, Origin, Ubisoft Connect and Battle.net browser, content and download caches. Installed games and login state are never touched.
+- Communication App Caches now covers Telegram dumps, temp folders and webview caches, WhatsApp desktop web caches and Zoom data logs alongside Discord, Slack and Signal.
+- A new Virtualization Logs & Download Caches category clears Docker Desktop diagnostics and VMware download, telemetry and Unity caches. Container disks (.vhdx), WSL distros and Hyper-V state are excluded.
+- Developer cleanup adds the Java deployment cache and old JVM crash reports, the NuGet plugin cache and the Visual Studio Roslyn cache.
+- Android Studio cleanup adds the SDK metadata cache, the Gradle build cache, IDE logs and winget diagnostic logs.
+- Old staged installers now include .exe and .msi downloads, and NVIDIA Installer2 extracted packages can be cleared while keeping the folder.
+- Apps leftover detection now covers LocalLow app data, Start menu folders, desktop shortcuts, product-specific folders for popular apps, vendor registry keys, and install folders inferred from DisplayIcon or UninstallString. Shared vendor roots, game libraries, VM stores, and Windows installer caches are excluded.
+- App uninstall now tracks helper processes with a job object, waits briefly for delayed removals, and accepts the standard MSI exit codes for cancelled, already-removed, and reboot-required results before verifying the inventory.
+
+### Changed
+
+- **Major Performance Optimizations**:
+  - Replaced periodic PowerShell sensor polling, `Get-NetIPConfiguration`, and `curl.exe` update checks with native Rust WinRT, WMI COM, Win32 `GetAdaptersAddresses`, and WinHTTP.
+  - Parallelized GUI startup display/audio initialization, AI tool scanning, System Doctor checks, Apps Store + registry enumeration, Optimize previews, and cleaner category discovery/inner cleanup; skipped redundant DDC/CI I2C probes on WMI panels and cached EDID names by display topology.
+  - Enabled SQLite WAL mode with deferred startup pruning and indexed empty-search queries; added O(log N) binary search in Network Monitor history, reusable GPU/process/ETW buffers, leaf-first zero-alloc Win32 path/reparse checks, and UI frame-loop caching + virtualized `show_rows` tables across Clean, WizTree, Status, Apps, Storage, and Project Purge.
+- Registry leftovers are detected in both `HKCU\Software\<product>` and `HKCU\Software\<publisher>\<product>` forms. Keys claimed by another installed app are skipped and every key is exported before deletion.
+- Leftover cleanup can now recycle individual shortcut files alongside folders. The summary reports items instead of folders.
+- The executable is now `lumina-pro.exe` (previously `win-brightness.exe`). CLI flags and behavior are unchanged.
+
+### Fixed
+
+- GUI mode no longer fails to start external tools with "The request is not supported (os error 50)". Detaching the startup console left the process standard handles pointing at the destroyed console, so every later process launch (opening Explorer or the Recycle Bin, Windows Disk Cleanup) failed. Standard handles are now re-pointed at the NUL device after detaching, and Explorer/Disk Cleanup launches no longer inherit them.
+- Hardened cleaner deletion safety and edge cases: preserved `TargetRule` across case-insensitive deduplication, locked ancestors with `FILE_READ_ATTRIBUTES` without `FILE_SHARE_DELETE`, separated `NotFound` from locked/denied/reparse skip reasons, sorted fragmented `$MFT` runs by `LowestVcn`, and made Delivery Optimization probes cancellable and timeout-bounded.
+- Fixed backend and UI bugs including skipping `PermissionDenied` uninstall registry subkeys instead of failing Desktop app inventory, guarding zero-window division in network history and zero-total drive bars, cleaning up failed Optimize temp files, handling disconnected worker channels and poison-safe locks, and bounding UI slice indexing.
 
 ## [0.2.0-beta.12] - 2026-12-01
 

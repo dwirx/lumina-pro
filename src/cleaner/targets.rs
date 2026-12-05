@@ -1,24 +1,30 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use rayon::prelude::*;
 
 use crate::cleaner::cache_catalog::{
-    browser_paths, child_directories, desktop_paths, is_local_absolute, is_plain_path,
-    supported_locations,
+    browser_paths, child_directories, desktop_paths, is_local_absolute, is_plain_dir,
+    is_plain_path, supported_locations,
 };
 use crate::cleaner::drives::{drive_free_bytes, is_elevated, system_volume, volume_root};
 use crate::cleaner::scanner::{
-    find_matching_files, merge_top_samples, normalize_display_path, scan_path_stats_with_samples,
+    cmp_ascii_ignore_case, find_matching_files, merge_top_samples, normalize_display_path,
+    scan_path_stats_with_samples,
 };
 use crate::types::{
-    CleanCategory, CleanExecutionResult, CleanFileSample, CleanGroup, CleanerError, VolumeSpaceChange,
+    classify_category_safety_tier, CategoryCleanReport, CategoryCleanStatus, CleanCategory,
+    CleanCategoryDetails, CleanExecutionResult, CleanFileSample, CleanGroup, CleanPhase,
+    CleanRunProgress, CleanSafetyTier, CleanScanProgress, CleanScanReport, CleanTargetDetail,
+    CleanerError, DetailedCleanResult, OneClickCleanResult, OneClickOptions, SkippedItemDetail,
+    SkippedItemReason, VolumeSpaceChange,
 };
 
 const TOP_ITEMS_PER_CATEGORY: usize = 25;
+const MAX_SKIPPED_DETAILS_PER_CATEGORY: usize = 50;
 const DELIVERY_ID: &str = "delivery-optimization";
 const OLD_AI_SCOOP_IDS: [&str; 2] = ["ai-scoop-versions", "ai-global-scoop-versions"];
 
@@ -173,26 +179,134 @@ fn partition_temp(root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
         })
 }
 
-/// Builds the full list of CCleaner+ Drive C: cleanup category definitions dynamically.
+/// Builds the full list of CCleaner+ Drive C: cleanup category definitions dynamically,
+/// parallelizing independent discovery branches (system, browser/app, developer, deep/AI/Scoop).
+#[cfg(test)]
 fn discover_category_specs() -> Vec<CategorySpec> {
+    discover_category_specs_cancellable(None)
+}
+
+fn discover_category_specs_cancellable(cancel: Option<&AtomicBool>) -> Vec<CategorySpec> {
     let sys_root = system_root();
     let prog_data = program_data();
     let local_app_data = env_path("LOCALAPPDATA");
     let app_data = env_path("APPDATA");
     let user_profile = env_path("USERPROFILE");
+    let program_files_x86 = env_path("ProgramFiles(x86)");
+    let program_files = env_path("ProgramFiles");
 
     // An arbitrary TEMP/TMP override can point at personal folders.
     let user_temp = local_app_data
         .as_ref()
         .map_or_else(std::env::temp_dir, |local| local.join("Temp"));
 
-    let (aged_temp, other_temp) = if local_app_data.is_some() {
-        partition_temp(&user_temp)
-    } else {
-        Default::default()
-    };
-    let win_temp = sys_root.join("Temp");
+    // Run independent discovery workloads concurrently across Rayon workers.
+    let ((aged_and_other, browser_app_store), (dev_and_msi, deep_ai_scoop)) = rayon::join(
+        || {
+            rayon::join(
+                || {
+                    if local_app_data.is_some()
+                        && !cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+                    {
+                        partition_temp(&user_temp)
+                    } else {
+                        Default::default()
+                    }
+                },
+                || {
+                    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                        return (
+                            super::cache_catalog::CachePaths::default(),
+                            super::cache_catalog::CachePaths::default(),
+                            Vec::new(),
+                        );
+                    }
+                    let browser = browser_paths(local_app_data.as_deref());
+                    let mut app = desktop_paths(local_app_data.as_deref(), app_data.as_deref());
+                    if let Some(pf86) = &program_files_x86 {
+                        for leaf in [r"Steam\appcache\httpcache", r"Steam\config\htmlcache"] {
+                            let path = pf86.join(leaf);
+                            if is_plain_dir(&path) {
+                                app.rebuildable.push(path);
+                            }
+                        }
+                    }
+                    let store_paths = discover_store_temp_states(local_app_data.as_deref());
+                    (browser, app, store_paths)
+                },
+            )
+        },
+        || {
+            rayon::join(
+                || {
+                    let developer = super::developer::discover(
+                        local_app_data.as_deref(),
+                        app_data.as_deref(),
+                        user_profile.as_deref(),
+                        cancel,
+                    );
+                    let old_msi = if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                        Vec::new()
+                    } else {
+                        local_app_data.as_ref().map_or_else(Vec::new, |local| {
+                            [r"Temp\WinGet", r"Microsoft\WinGet\Temp", "SquirrelTemp"]
+                                .iter()
+                                .flat_map(|leaf| {
+                                    let root = local.join(leaf);
+                                    let level1: Vec<PathBuf> = child_directories(&root).collect();
+                                    let level2: Vec<PathBuf> = level1
+                                        .iter()
+                                        .flat_map(|path| child_directories(path))
+                                        .collect();
+                                    std::iter::once(root)
+                                        .chain(level1)
+                                        .chain(level2)
+                                        .take(500)
+                                        .flat_map(|folder| {
+                                            super::developer::old_matching_files(
+                                                &folder, "msi", 30, false,
+                                            )
+                                        })
+                                })
+                                .collect()
+                        })
+                    };
+                    (developer, old_msi)
+                },
+                || {
+                    let deep = super::deep_catalog::discover(
+                        local_app_data.as_deref(),
+                        app_data.as_deref(),
+                        user_profile.as_deref(),
+                        Some(prog_data.as_path()),
+                        program_files_x86.as_deref(),
+                        cancel,
+                    );
+                    let ai = if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                        super::cache_catalog::CachePaths::default()
+                    } else {
+                        super::cache_catalog::ai_paths(
+                            local_app_data.as_deref(),
+                            app_data.as_deref(),
+                        )
+                    };
+                    let scoop_ai = if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                        [Vec::new(), Vec::new()]
+                    } else {
+                        super::cache_catalog::old_scoop_ai_versions()
+                    };
+                    (deep, ai, scoop_ai)
+                },
+            )
+        },
+    );
 
+    let (aged_temp, other_temp) = aged_and_other;
+    let (browser, app, store_paths) = browser_app_store;
+    let (developer, old_msi) = dev_and_msi;
+    let (deep_categories, ai, scoop_ai) = deep_ai_scoop;
+
+    let win_temp = sys_root.join("Temp");
     let wu_download = sys_root.join(r"SoftwareDistribution\Download");
 
     // 5. Thumbnail & Icon Cache (`thumbcache_*.db`, `iconcache_*.db` only!)
@@ -329,22 +443,10 @@ fn discover_category_specs() -> Vec<CategorySpec> {
         Vec::new()
     };
 
-    // Product-specific cache roots are partitioned by whether they can hold offline data.
-    let browser = browser_paths(local_app_data.as_deref());
-    let mut app = desktop_paths(local_app_data.as_deref(), app_data.as_deref());
-    if let Some(program_files) = env_path("ProgramFiles(x86)") {
-        for leaf in [r"Steam\appcache\httpcache", r"Steam\config\htmlcache"] {
-            let path = program_files.join(leaf);
-            if is_plain_path(&path) && path.is_dir() {
-                app.rebuildable.push(path);
-            }
-        }
-    }
     let cache_open = app_data
         .as_ref()
         .or(local_app_data.as_ref())
         .unwrap_or(&sys_root);
-    let store_paths = discover_store_temp_states(local_app_data.as_deref());
     let store_open = local_app_data
         .as_ref()
         .map_or_else(|| sys_root.clone(), |local| local.join("Packages"));
@@ -353,6 +455,13 @@ fn discover_category_specs() -> Vec<CategorySpec> {
     let mut nvidia_installers = vec![nvidia_downloader.clone()];
     if let Some(root) = sys_root.ancestors().last() {
         nvidia_installers.push(root.join(r"NVIDIA\DisplayDriver"));
+    }
+    // Installer2 keeps extracted driver packages; only its contents are removed.
+    if let Some(pf) = &program_files {
+        let installer2 = pf.join(r"NVIDIA Corporation\Installer2");
+        if is_plain_dir(&installer2) {
+            nvidia_installers.push(installer2);
+        }
     }
 
     // 12. GPU Driver Shader Caches (NVIDIA, AMD, Intel)
@@ -383,7 +492,7 @@ fn discover_category_specs() -> Vec<CategorySpec> {
                 ["DXCache", "GLCache"]
                     .iter()
                     .map(|leaf| driver.join(leaf))
-                    .filter(|path| is_plain_path(path) && path.is_dir()),
+                    .filter(|path| is_plain_dir(path)),
             );
         }
     }
@@ -400,28 +509,6 @@ fn discover_category_specs() -> Vec<CategorySpec> {
             .unwrap_or_else(|| sys_root.clone()),
     );
 
-    let developer = super::developer::discover(
-        local_app_data.as_deref(),
-        app_data.as_deref(),
-        user_profile.as_deref(),
-    );
-    let ai = super::cache_catalog::ai_paths(local_app_data.as_deref(), app_data.as_deref());
-    let old_msi = local_app_data.as_ref().map_or_else(Vec::new, |local| {
-        [r"Temp\WinGet", r"Microsoft\WinGet\Temp", "SquirrelTemp"]
-            .iter()
-            .flat_map(|leaf| {
-                let root = local.join(leaf);
-                std::iter::once(root.clone())
-                    .chain(child_directories(&root))
-                    .chain(child_directories(&root).flat_map(|path| child_directories(&path)))
-                    .take(500)
-                    .flat_map(|folder| {
-                        super::developer::old_matching_files(&folder, "msi", 30, false)
-                    })
-            })
-            .collect()
-    });
-
     // 14. Extracted Driver & App Update Installers (C:\AMD, EdgeUpdate, Google Update, WinGet)
     let mut installer_paths = Vec::new();
     if let Some(root) = sys_root.ancestors().last() {
@@ -436,7 +523,7 @@ fn discover_category_specs() -> Vec<CategorySpec> {
             installer_paths.push(path);
         }
     }
-    if let Some(pf86) = env_path("ProgramFiles(x86)") {
+    if let Some(pf86) = &program_files_x86 {
         for rel in [r"Google\Update\Download", r"Microsoft\EdgeUpdate\Download"] {
             let p = pf86.join(rel);
             if p.is_dir() {
@@ -709,12 +796,19 @@ fn discover_category_specs() -> Vec<CategorySpec> {
             requires_admin_hint: false,
         });
     }
-    for category in super::deep_catalog::discover(local_app_data.as_deref(), app_data.as_deref()) {
+    for category in deep_categories {
         specs.push(CategorySpec {
             id: category.id,
             name: category.name,
             description: category.description,
-            group: if category.id == "deep-android" { CleanGroup::GpuDev } else { CleanGroup::BrowsersApps },
+            group: if matches!(
+                category.id,
+                "deep-android" | super::deep_catalog::VIRTUALIZATION_ID
+            ) {
+                CleanGroup::GpuDev
+            } else {
+                CleanGroup::BrowsersApps
+            },
             open_path: first_existing_or(&category.paths, cache_open.clone()),
             paths: category.paths,
             is_advanced: true,
@@ -754,10 +848,7 @@ fn discover_category_specs() -> Vec<CategorySpec> {
             requires_admin_hint: false,
         });
     }
-    for (index, paths) in super::cache_catalog::old_scoop_ai_versions()
-        .into_iter()
-        .enumerate()
-    {
+    for (index, paths) in scoop_ai.into_iter().enumerate() {
         specs.push(CategorySpec {
             id: OLD_AI_SCOOP_IDS[index],
             name: if index == 0 { "Older Scoop AI App Versions" } else { "Older System-wide Scoop AI App Versions" },
@@ -781,7 +872,7 @@ pub fn supported_cache_locations() -> usize {
 /// Open Windows Disk Cleanup on the Windows drive.
 #[cfg(windows)]
 pub fn open_windows_disk_cleanup() -> Result<(), CleanerError> {
-    use std::process::Command;
+    use std::process::{Command, Stdio};
 
     let system = super::drives::windows_system_directory()?;
     let mut command = Command::new(system.join("cleanmgr.exe"));
@@ -789,6 +880,9 @@ pub fn open_windows_disk_cleanup() -> Result<(), CleanerError> {
         command.arg("/d").arg(&root[..1]);
     }
     command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .spawn()
         .map(|_| ())
         .map_err(|error| CleanerError::Io(format!("Could not open Windows Disk Cleanup: {error}")))
@@ -868,25 +962,171 @@ fn empty_recycle_bin(_dry_run: bool) -> (u64, u64, u64, Option<String>) {
     (0, 0, 0, None)
 }
 
-/// Discovers and scans all Windows cleanup categories in parallel using native Win32 enumeration,
-/// collecting the top 15 largest files per category for CCleaner-style inline inspection.
-pub fn scan_clean_categories(cancel: Option<&AtomicBool>) -> Vec<CleanCategory> {
-    let specs = discover_category_specs();
+/// Builds a concise, human-readable label for a target path inside a cleanup category.
+fn describe_target_label(path: &Path) -> String {
+    let norm = normalize_display_path(path);
+    let raw = norm.to_string_lossy();
+    let lower = raw.to_ascii_lowercase();
 
-    specs
+    for marker in [
+        r"\appdata\local\packages\",
+        r"\appdata\local\",
+        r"\appdata\roaming\",
+        r"\appdata\locallow\",
+        r"\programdata\",
+        r"\program files (x86)\",
+        r"\program files\",
+        r"\windows\",
+    ] {
+        if let Some(pos) = lower.find(marker) {
+            let tail = &raw[pos + marker.len()..];
+            if !tail.is_empty() {
+                let parts: Vec<&str> = tail
+                    .split('\\')
+                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("user data"))
+                    .collect();
+                if !parts.is_empty() {
+                    if parts.len() <= 3 {
+                        return parts.join(" · ");
+                    }
+                    let drop_vendor = matches!(
+                        parts[0].to_ascii_lowercase().as_str(),
+                        "google"
+                            | "microsoft"
+                            | "bravesoftware"
+                            | "mozilla"
+                            | "opera software"
+                            | "electronic arts"
+                            | "blackmagic design"
+                            | "nvidia corporation"
+                    );
+                    if drop_vendor {
+                        return format!(
+                            "{} · {} · {}",
+                            parts[1],
+                            parts[parts.len() - 2],
+                            parts[parts.len() - 1]
+                        );
+                    }
+                    return format!(
+                        "{} · {} · {}",
+                        parts[0],
+                        parts[parts.len() - 2],
+                        parts[parts.len() - 1]
+                    );
+                }
+            }
+        }
+    }
+
+    let parts: Vec<&str> = raw.split('\\').filter(|s| !s.is_empty()).collect();
+    match parts.len() {
+        0 => raw.into_owned(),
+        1 => parts[0].to_owned(),
+        2 => format!("{} · {}", parts[0], parts[1]),
+        n => format!("{} · {}", parts[n - 2], parts[n - 1]),
+    }
+}
+
+/// Explains why a `Moderate` or `Caution` category is separated from default One-Click Clean All.
+fn category_risk_note(
+    id: &str,
+    tier: CleanSafetyTier,
+    requires_admin_hint: bool,
+    is_recycle_bin: bool,
+) -> Option<String> {
+    if is_recycle_bin {
+        return Some("Permanently removes items from the Recycle Bin across all drives.".into());
+    }
+    if requires_admin_hint {
+        return Some(
+            "Requires Administrator privileges to clean protected Windows folders.".into(),
+        );
+    }
+    match id {
+        "user-temp" => Some("May contain active downloads or in-progress app files.".into()),
+        "inet-cache" => Some("Can hold temporary browser or Office attachment copies.".into()),
+        "browser-offline-cache" => {
+            Some("Service worker caches may store offline web apps or saved media.".into())
+        }
+        "app-offline-cache" => {
+            Some("Offline downloads (e.g. Spotify/Telegram) will need to be fetched again.".into())
+        }
+        "store-temp-state" => {
+            Some("Store apps may use TempState for pending downloads or updates.".into())
+        }
+        "ai-scoop-versions" | "ai-global-scoop-versions" => {
+            Some("Removes older installed Scoop package versions; rollback will be unavailable.".into())
+        }
+        _ if tier == CleanSafetyTier::Moderate => Some(
+            "Safe to remove, but tools or IDEs may re-download packages or rebuild indexes on next run."
+                .into(),
+        ),
+        _ => None,
+    }
+}
+
+/// Discovers and scans all Windows cleanup categories in parallel, returning a rich
+/// [`CleanScanReport`] with per-target breakdowns, safety tiers, tier totals, and live
+/// [`CleanScanProgress`] callbacks.
+pub fn scan_clean_report(
+    cancel: Option<&AtomicBool>,
+    on_progress: impl Fn(CleanScanProgress) + Sync,
+) -> CleanScanReport {
+    let started = Instant::now();
+    let specs = discover_category_specs_cancellable(cancel);
+    let total_categories = specs.len();
+
+    let completed = AtomicUsize::new(0);
+    let bytes_found = AtomicU64::new(0);
+    let files_found = AtomicU64::new(0);
+
+    on_progress(CleanScanProgress {
+        completed_categories: 0,
+        total_categories,
+        current_category: "Discovering cleanup locations...".into(),
+        bytes_found: 0,
+        files_found: 0,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+    });
+
+    let results: Vec<(CleanCategory, CleanCategoryDetails)> = specs
         .into_par_iter()
         .map(|mut spec| {
+            let cat_started = Instant::now();
             spec.paths
                 .retain(|path| !is_protected_root(path) && is_plain_path(path));
             spec.paths = dedup_nested_paths(spec.paths);
+
+            let safety_tier = classify_category_safety_tier(
+                spec.id,
+                spec.is_advanced,
+                spec.requires_admin_hint,
+                spec.is_recycle_bin,
+            );
             let mut volume_bytes = Vec::new();
             let mut scan_note = None;
+            let mut target_details = Vec::new();
+
             let (size_bytes, file_count, top_items) =
                 if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                     (0, 0, Vec::new())
                 } else if spec.id == DELIVERY_ID {
-                    match super::delivery::delivery_cache(false) {
-                        Ok(report) => (report.bytes, report.files, Vec::new()),
+                    match super::delivery::delivery_cache(false, cancel) {
+                        Ok(report) => {
+                            if report.bytes > 0 || report.files > 0 {
+                                target_details.push(CleanTargetDetail {
+                                    label: "Windows Delivery Optimization Cache".into(),
+                                    path: PathBuf::from("DeliveryOptimization"),
+                                    size_bytes: report.bytes,
+                                    file_count: report.files,
+                                    is_dir: true,
+                                    note: None,
+                                });
+                            }
+                            (report.bytes, report.files, Vec::new())
+                        }
+                        Err(CleanerError::Cancelled) => (0, 0, Vec::new()),
                         Err(error) => {
                             scan_note = Some(error.to_string());
                             (0, 0, Vec::new())
@@ -898,6 +1138,14 @@ pub fn scan_clean_categories(cancel: Option<&AtomicBool>) -> Vec<CleanCategory> 
                         (0, 0)
                     });
                     let samples = if b > 0 || c > 0 {
+                        target_details.push(CleanTargetDetail {
+                            label: format!("Windows Recycle Bin ({c} items)"),
+                            path: PathBuf::from("shell:RecycleBinFolder"),
+                            size_bytes: b,
+                            file_count: c,
+                            is_dir: true,
+                            note: None,
+                        });
                         vec![CleanFileSample {
                             name: format!("Recycle Bin ({c} items)"),
                             path: PathBuf::from("shell:RecycleBinFolder"),
@@ -909,25 +1157,79 @@ pub fn scan_clean_categories(cancel: Option<&AtomicBool>) -> Vec<CleanCategory> 
                     };
                     (b, c, samples)
                 } else {
-                    let mut by_volume = BTreeMap::<_, Vec<_>>::new();
-                    for path in &spec.paths {
-                        by_volume.entry(volume_root(path)).or_default().push(path);
-                    }
-                    let mut totals = (0, 0, Vec::new());
-                    for (root, paths) in by_volume {
-                        let stats = paths
-                            .par_iter()
-                            .map(|path| scan_path_stats_with_samples(path, TOP_ITEMS_PER_CATEGORY, cancel))
-                            .reduce(|| (0, 0, Vec::new()), merge_scan_stats);
-                        if let Some(root) = root.filter(|_| stats.0 > 0) {
-                            volume_bytes.push((root, stats.0));
+                    // Scan each target path once (in parallel when multiple targets exist) and build
+                    // per-target CleanTargetDetail alongside volume totals and category top items.
+                    let per_target: Vec<(Option<String>, CleanTargetDetail, Vec<CleanFileSample>)> =
+                        if spec.paths.len() > 1 {
+                            spec.paths
+                                .par_iter()
+                                .map(|path| scan_single_target_detail(path, cancel))
+                                .collect()
+                        } else {
+                            spec.paths
+                                .iter()
+                                .map(|path| scan_single_target_detail(path, cancel))
+                                .collect()
+                        };
+
+                    let mut by_volume = BTreeMap::<String, u64>::new();
+                    let mut total_bytes = 0u64;
+                    let mut total_files = 0u64;
+                    let mut merged_samples = Vec::new();
+
+                    for (vol, detail, samples) in per_target {
+                        total_bytes = total_bytes.saturating_add(detail.size_bytes);
+                        total_files = total_files.saturating_add(detail.file_count);
+                        if let Some(root) = vol.filter(|_| detail.size_bytes > 0) {
+                            let entry = by_volume.entry(root).or_default();
+                            *entry = entry.saturating_add(detail.size_bytes);
                         }
-                        totals = merge_scan_stats(totals, stats);
+                        merged_samples =
+                            merge_top_samples(merged_samples, samples, TOP_ITEMS_PER_CATEGORY);
+                        target_details.push(detail);
                     }
-                    totals
+
+                    target_details.sort_by(|a, b| {
+                        b.size_bytes
+                            .cmp(&a.size_bytes)
+                            .then_with(|| b.file_count.cmp(&a.file_count))
+                            .then_with(|| cmp_ascii_ignore_case(&a.label, &b.label))
+                    });
+                    volume_bytes.extend(by_volume);
+                    (total_bytes, total_files, merged_samples)
                 };
 
-            CleanCategory {
+            let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
+            let total_b = bytes_found.fetch_add(size_bytes, Ordering::Relaxed) + size_bytes;
+            let total_f = files_found.fetch_add(file_count, Ordering::Relaxed) + file_count;
+            on_progress(CleanScanProgress {
+                completed_categories: done,
+                total_categories,
+                current_category: spec.name.to_string(),
+                bytes_found: total_b,
+                files_found: total_f,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+            });
+
+            let recommended_one_click = safety_tier.is_one_click_default()
+                && scan_note.is_none()
+                && (size_bytes > 0 || file_count > 0);
+            let risk_note = category_risk_note(
+                spec.id,
+                safety_tier,
+                spec.requires_admin_hint,
+                spec.is_recycle_bin,
+            );
+            let details = CleanCategoryDetails {
+                category_id: spec.id.to_string(),
+                safety_tier,
+                targets: target_details,
+                scan_duration_ms: cat_started.elapsed().as_millis() as u64,
+                recommended_one_click,
+                risk_note,
+            };
+
+            let category = CleanCategory {
                 id: spec.id.to_string(),
                 name: spec.name.to_string(),
                 description: spec.description.to_string(),
@@ -942,20 +1244,233 @@ pub fn scan_clean_categories(cancel: Option<&AtomicBool>) -> Vec<CleanCategory> 
                 is_advanced: spec.is_advanced,
                 is_recycle_bin: spec.is_recycle_bin,
                 requires_admin_hint: spec.requires_admin_hint,
-            }
+            };
+            (category, details)
         })
-        .collect()
+        .collect();
+
+    let mut categories = Vec::with_capacity(results.len());
+    let mut details = HashMap::with_capacity(results.len());
+    let mut total_bytes = 0u64;
+    let mut total_files = 0u64;
+    let mut safe_bytes = 0u64;
+    let mut safe_files = 0u64;
+    let mut moderate_bytes = 0u64;
+    let mut moderate_files = 0u64;
+    let mut caution_bytes = 0u64;
+    let mut caution_files = 0u64;
+
+    for (cat, det) in results {
+        total_bytes = total_bytes.saturating_add(cat.size_bytes);
+        total_files = total_files.saturating_add(cat.file_count);
+        match det.safety_tier {
+            CleanSafetyTier::Safe => {
+                safe_bytes = safe_bytes.saturating_add(cat.size_bytes);
+                safe_files = safe_files.saturating_add(cat.file_count);
+            }
+            CleanSafetyTier::Moderate => {
+                moderate_bytes = moderate_bytes.saturating_add(cat.size_bytes);
+                moderate_files = moderate_files.saturating_add(cat.file_count);
+            }
+            CleanSafetyTier::Caution => {
+                caution_bytes = caution_bytes.saturating_add(cat.size_bytes);
+                caution_files = caution_files.saturating_add(cat.file_count);
+            }
+        }
+        details.insert(cat.id.clone(), det);
+        categories.push(cat);
+    }
+
+    let one_click_ids = recommended_one_click_ids(&categories, false, false, is_elevated());
+
+    CleanScanReport {
+        categories,
+        details,
+        duration_ms: started.elapsed().as_millis() as u64,
+        total_bytes,
+        total_files,
+        safe_bytes,
+        safe_files,
+        moderate_bytes,
+        moderate_files,
+        caution_bytes,
+        caution_files,
+        one_click_ids,
+        cancelled: cancel.is_some_and(|c| c.load(Ordering::Relaxed)),
+    }
 }
 
-fn merge_scan_stats(
-    (bytes, files, samples): (u64, u64, Vec<CleanFileSample>),
-    (more_bytes, more_files, more_samples): (u64, u64, Vec<CleanFileSample>),
-) -> (u64, u64, Vec<CleanFileSample>) {
-    (
-        bytes.saturating_add(more_bytes),
-        files.saturating_add(more_files),
-        merge_top_samples(samples, more_samples, TOP_ITEMS_PER_CATEGORY),
-    )
+fn scan_single_target_detail(
+    path: &Path,
+    cancel: Option<&AtomicBool>,
+) -> (Option<String>, CleanTargetDetail, Vec<CleanFileSample>) {
+    let (bytes, files, samples) = scan_path_stats_with_samples(path, TOP_ITEMS_PER_CATEGORY, cancel);
+    let is_dir = path.is_dir();
+    let detail = CleanTargetDetail {
+        label: describe_target_label(path),
+        path: normalize_display_path(path),
+        size_bytes: bytes,
+        file_count: files,
+        is_dir,
+        note: None,
+    };
+    (volume_root(path), detail, samples)
+}
+
+/// Discovers and scans all Windows cleanup categories in parallel using native Win32 enumeration,
+/// collecting the top 25 largest files per category for CCleaner-style inline inspection.
+pub fn scan_clean_categories(cancel: Option<&AtomicBool>) -> Vec<CleanCategory> {
+    scan_clean_report(cancel, |_| {}).categories
+}
+
+/// Returns the ordered list of category IDs recommended for **One-Click Clean All**.
+///
+/// - Always includes non-empty [`CleanSafetyTier::Safe`] categories (automatically regenerated
+///   caches and aged `.tmp` files).
+/// - Includes [`CleanSafetyTier::Moderate`] (developer/IDE/media caches) only when `include_moderate`
+///   is `true`.
+/// - Includes the Windows Recycle Bin only when `include_recycle_bin` is `true`.
+/// - Never includes other [`CleanSafetyTier::Caution`] items (active temp, offline content,
+///   servicing logs, superseded Scoop versions) or admin-only categories when `!elevated`.
+pub fn recommended_one_click_ids(
+    categories: &[CleanCategory],
+    include_moderate: bool,
+    include_recycle_bin: bool,
+    elevated: bool,
+) -> Vec<String> {
+    let mut picked: Vec<(&String, u64)> = categories
+        .iter()
+        .filter(|cat| cat.scan_note.is_none() && (cat.size_bytes > 0 || cat.file_count > 0))
+        .filter(|cat| !cat.requires_admin_hint || elevated)
+        .filter(|cat| match cat.safety_tier() {
+            CleanSafetyTier::Safe => true,
+            CleanSafetyTier::Moderate => include_moderate,
+            CleanSafetyTier::Caution => cat.is_recycle_bin && include_recycle_bin,
+        })
+        .map(|cat| (&cat.id, cat.size_bytes))
+        .collect();
+
+    picked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    picked.into_iter().map(|(id, _)| id.clone()).collect()
+}
+
+/// Runs the safe **One-Click Clean All** workflow:
+/// 1. Scans categories (unless `options.existing_categories` was provided).
+/// 2. Selects only recommended safe categories via [`recommended_one_click_ids`].
+/// 3. Cleans them in parallel with live [`CleanRunProgress`] updates, cancellation support,
+///    and a full [`DetailedCleanResult`] per-category report.
+pub fn run_one_click_clean(
+    options: OneClickOptions,
+    cancel: Option<&AtomicBool>,
+    on_progress: impl Fn(CleanRunProgress) + Sync,
+) -> OneClickCleanResult {
+    let started = Instant::now();
+    let (scan_report, categories, scan_duration_ms) = match options.existing_categories {
+        Some(existing) => (None, existing, 0),
+        None => {
+            let report = scan_clean_report(cancel, |sp| {
+                on_progress(CleanRunProgress {
+                    phase: CleanPhase::Scanning,
+                    completed_categories: sp.completed_categories,
+                    total_categories: sp.total_categories,
+                    current_category_id: String::new(),
+                    current_category_name: sp.current_category,
+                    freed_bytes_so_far: sp.bytes_found,
+                    deleted_files_so_far: sp.files_found,
+                    skipped_files_so_far: 0,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                });
+            });
+            let ms = report.duration_ms;
+            let cats = report.categories.clone();
+            (Some(report), cats, ms)
+        }
+    };
+
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        on_progress(CleanRunProgress {
+            phase: CleanPhase::Finished,
+            elapsed_ms,
+            ..Default::default()
+        });
+        return OneClickCleanResult {
+            scan_duration_ms,
+            scan_report,
+            selected_ids: Vec::new(),
+            execution: DetailedCleanResult {
+                summary: CleanExecutionResult {
+                    duration_ms: elapsed_ms,
+                    notes: vec!["One-Click Clean All was cancelled during scan.".into()],
+                    ..Default::default()
+                },
+                dry_run: options.dry_run,
+                cancelled: true,
+                ..Default::default()
+            },
+        };
+    }
+
+    let selected_ids = recommended_one_click_ids(
+        &categories,
+        options.include_moderate,
+        options.include_recycle_bin,
+        is_elevated(),
+    );
+
+    if selected_ids.is_empty() {
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        on_progress(CleanRunProgress {
+            phase: CleanPhase::Finished,
+            elapsed_ms,
+            ..Default::default()
+        });
+        return OneClickCleanResult {
+            scan_duration_ms,
+            scan_report,
+            selected_ids,
+            execution: DetailedCleanResult {
+                summary: CleanExecutionResult {
+                    duration_ms: elapsed_ms,
+                    notes: vec!["System is already clean — no recommended caches found.".into()],
+                    ..Default::default()
+                },
+                dry_run: options.dry_run,
+                cancelled: false,
+                ..Default::default()
+            },
+        };
+    }
+
+    let execution = clean_categories_detailed(
+        &categories,
+        &selected_ids,
+        options.dry_run,
+        cancel,
+        |mut cp| {
+            cp.elapsed_ms = started.elapsed().as_millis() as u64;
+            on_progress(cp);
+        },
+    );
+
+    on_progress(CleanRunProgress {
+        phase: CleanPhase::Finished,
+        completed_categories: execution.total_categories_attempted,
+        total_categories: execution.total_categories_attempted,
+        current_category_id: String::new(),
+        current_category_name: "Complete".into(),
+        freed_bytes_so_far: execution.summary.freed_bytes,
+        deleted_files_so_far: execution.summary.deleted_files,
+        skipped_files_so_far: execution.summary.skipped_files,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+    });
+
+    OneClickCleanResult {
+        scan_duration_ms,
+        scan_report,
+        selected_ids,
+        execution,
+    }
 }
 
 pub(crate) fn volume_estimates<'a>(
@@ -1028,9 +1543,10 @@ struct CleanStats {
     deleted_files: u64,
     deleted_dirs: u64,
     skipped_files: u64,
+    skipped_items: Vec<SkippedItemDetail>,
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum TargetRule {
     #[default]
     Any,
@@ -1082,9 +1598,14 @@ impl TargetRule {
 }
 
 impl CleanStats {
-    fn skipped() -> Self {
+    fn skipped(path: &Path, reason: SkippedItemReason, detail: impl Into<String>) -> Self {
         Self {
             skipped_files: 1,
+            skipped_items: vec![SkippedItemDetail {
+                path: normalize_display_path(path),
+                reason,
+                detail: detail.into(),
+            }],
             ..Self::default()
         }
     }
@@ -1094,6 +1615,439 @@ impl CleanStats {
         self.deleted_files = self.deleted_files.saturating_add(other.deleted_files);
         self.deleted_dirs = self.deleted_dirs.saturating_add(other.deleted_dirs);
         self.skipped_files = self.skipped_files.saturating_add(other.skipped_files);
+        if self.skipped_items.len() < MAX_SKIPPED_DETAILS_PER_CATEGORY {
+            let remaining = MAX_SKIPPED_DETAILS_PER_CATEGORY - self.skipped_items.len();
+            self.skipped_items
+                .extend(other.skipped_items.into_iter().take(remaining));
+        }
+    }
+}
+
+/// Deduplicates target entries across selected categories case-insensitively while preserving each
+/// target's owning category index and [`TargetRule`] (fixing case-mismatch rule drops and
+/// preventing parallel double-deletion of nested paths).
+struct AssignedTarget {
+    category_idx: usize,
+    path: PathBuf,
+    rule: TargetRule,
+}
+
+fn deduplicate_assigned_targets(entries: Vec<AssignedTarget>) -> Vec<AssignedTarget> {
+    let make_key = |path: &Path| {
+        normalize_display_path(path)
+            .to_string_lossy()
+            .trim_end_matches('\\')
+            .to_ascii_lowercase()
+    };
+
+    // Keep first occurrence per exact case-insensitive path, preferring more restrictive rules
+    // if the exact same path appears twice across categories.
+    let mut exact: Vec<(String, AssignedTarget)> = Vec::with_capacity(entries.len());
+    let mut index_by_key: HashMap<String, usize> = HashMap::with_capacity(entries.len());
+    for item in entries {
+        let key = make_key(&item.path);
+        if let Some(&existing_idx) = index_by_key.get(&key) {
+            if exact[existing_idx].1.rule == TargetRule::Any && item.rule != TargetRule::Any {
+                exact[existing_idx].1.rule = item.rule;
+            }
+        } else {
+            index_by_key.insert(key.clone(), exact.len());
+            exact.push((key, item));
+        }
+    }
+
+    // Only drop a descendant if an ancestor with TargetRule::Any (full directory clean) is present.
+    let dir_any_keys: HashSet<&str> = exact
+        .iter()
+        .filter(|(_, item)| item.rule == TargetRule::Any)
+        .map(|(key, _)| key.as_str())
+        .collect();
+
+    exact
+        .iter()
+        .filter(|(key, _)| {
+            !key.rmatch_indices('\\')
+                .any(|(end, _)| dir_any_keys.contains(&key[..end]))
+        })
+        .map(|(_, item)| AssignedTarget {
+            category_idx: item.category_idx,
+            path: item.path.clone(),
+            rule: item.rule,
+        })
+        .collect()
+}
+
+/// Executes cleanup (or dry-run preview) across the selected categories in parallel with live
+/// [`CleanRunProgress`] callbacks and rich per-category + per-skipped-item reporting.
+///
+/// Never follows symlinks/reparse points, keeps root target directories intact,
+/// and gracefully skips locked/in-use/permission-denied files with detailed reasons.
+pub fn clean_categories_detailed(
+    categories: &[CleanCategory],
+    selected_ids: &[String],
+    dry_run: bool,
+    cancel: Option<&AtomicBool>,
+    on_progress: impl Fn(CleanRunProgress) + Sync,
+) -> DetailedCleanResult {
+    let started = Instant::now();
+    let selected_set: HashSet<String> = selected_ids
+        .iter()
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+
+    let mut notes = Vec::new();
+    let allow_system_cleanup = dry_run || is_elevated();
+
+    let mut admin_skipped_reports = Vec::new();
+    let mut chosen: Vec<&CleanCategory> = Vec::new();
+    for cat in categories {
+        if !selected_set.contains(&cat.id.to_ascii_lowercase()) {
+            continue;
+        }
+        if cat.requires_admin_hint && !allow_system_cleanup {
+            let note = format!("{} requires Administrator and was skipped.", cat.name);
+            notes.push(note.clone());
+            admin_skipped_reports.push(CategoryCleanReport {
+                id: cat.id.clone(),
+                name: cat.name.clone(),
+                group: cat.group,
+                safety_tier: cat.safety_tier(),
+                freed_bytes: 0,
+                deleted_files: 0,
+                deleted_dirs: 0,
+                skipped_files: 0,
+                skipped_items: Vec::new(),
+                duration_ms: 0,
+                status: CategoryCleanStatus::SkippedRequiresAdmin,
+                note: Some(note),
+            });
+            continue;
+        }
+        chosen.push(cat);
+    }
+
+    let total_attempted = chosen.len() + admin_skipped_reports.len();
+    if chosen.is_empty() {
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        return DetailedCleanResult {
+            summary: CleanExecutionResult {
+                duration_ms: elapsed_ms,
+                notes,
+                ..CleanExecutionResult::default()
+            },
+            categories: admin_skipped_reports,
+            dry_run,
+            cancelled: cancel.is_some_and(|c| c.load(Ordering::Relaxed)),
+            total_categories_attempted: total_attempted,
+            categories_cleaned: 0,
+            categories_with_skips: 0,
+        };
+    }
+
+    let system_before = (!dry_run)
+        .then(system_volume)
+        .flatten()
+        .and_then(|root| drive_free_bytes(&root).map(|before| (root, before)));
+
+    // Pre-assign deduplicated filesystem targets back to their owning category index so
+    // nested paths never race AND every byte/file/skip is accurately attributed per category.
+    let mut raw_targets = Vec::new();
+    let mut needs_scoop_procs = false;
+    for (idx, cat) in chosen.iter().enumerate() {
+        if !cat.is_recycle_bin && cat.id != DELIVERY_ID {
+            let rule = TargetRule::from_category(&cat.id);
+            if rule == TargetRule::ScoopAiVersion {
+                needs_scoop_procs = true;
+            }
+            for p in &cat.paths {
+                raw_targets.push(AssignedTarget {
+                    category_idx: idx,
+                    path: p.clone(),
+                    rule,
+                });
+            }
+        }
+    }
+    let deduped = deduplicate_assigned_targets(raw_targets);
+    let mut targets_by_cat: Vec<Vec<(PathBuf, TargetRule)>> = vec![Vec::new(); chosen.len()];
+    for item in deduped {
+        targets_by_cat[item.category_idx].push((item.path, item.rule));
+    }
+
+    // Snapshot running process exe paths once if any Scoop AI version cleanup is requested.
+    #[cfg(windows)]
+    let running_exes: Option<Vec<String>> = needs_scoop_procs.then(snapshot_running_exe_paths);
+    #[cfg(not(windows))]
+    let running_exes: Option<Vec<String>> = {
+        let _ = needs_scoop_procs;
+        None
+    };
+
+    let completed = AtomicUsize::new(0);
+    let freed_so_far = AtomicU64::new(0);
+    let deleted_so_far = AtomicU64::new(0);
+    let skipped_so_far = AtomicU64::new(0);
+    let total_to_clean = chosen.len();
+
+    on_progress(CleanRunProgress {
+        phase: CleanPhase::Cleaning,
+        completed_categories: 0,
+        total_categories: total_to_clean,
+        current_category_id: String::new(),
+        current_category_name: "Starting cleanup...".into(),
+        freed_bytes_so_far: 0,
+        deleted_files_so_far: 0,
+        skipped_files_so_far: 0,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+    });
+
+    let per_cat_work: Vec<(CategoryCleanReport, Vec<String>)> = chosen
+        .par_iter()
+        .zip(targets_by_cat.into_par_iter())
+        .map(|(cat, targets)| {
+            let cat_started = Instant::now();
+            let mut cat_notes = Vec::new();
+            let mut stats = CleanStats::default();
+            let mut failed_reason: Option<String> = None;
+
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
+                on_progress(CleanRunProgress {
+                    phase: CleanPhase::Cleaning,
+                    completed_categories: done,
+                    total_categories: total_to_clean,
+                    current_category_id: cat.id.clone(),
+                    current_category_name: cat.name.clone(),
+                    freed_bytes_so_far: freed_so_far.load(Ordering::Relaxed),
+                    deleted_files_so_far: deleted_so_far.load(Ordering::Relaxed),
+                    skipped_files_so_far: skipped_so_far.load(Ordering::Relaxed),
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                });
+                return (
+                    CategoryCleanReport {
+                        id: cat.id.clone(),
+                        name: cat.name.clone(),
+                        group: cat.group,
+                        safety_tier: cat.safety_tier(),
+                        freed_bytes: 0,
+                        deleted_files: 0,
+                        deleted_dirs: 0,
+                        skipped_files: 0,
+                        skipped_items: Vec::new(),
+                        duration_ms: cat_started.elapsed().as_millis() as u64,
+                        status: CategoryCleanStatus::SkippedCancelled,
+                        note: Some("Cancelled before cleaning started.".into()),
+                    },
+                    cat_notes,
+                );
+            }
+
+            if cat.id == DELIVERY_ID {
+                match super::delivery::delivery_cache(!dry_run, cancel) {
+                    Ok(report) => {
+                        stats.freed_bytes = report.bytes;
+                        stats.deleted_files = report.files;
+                        stats.skipped_files = report.skipped;
+                        if report.skipped != 0 {
+                            cat_notes.push(format!(
+                                "Windows retained {} Delivery Optimization entries.",
+                                report.skipped
+                            ));
+                        }
+                    }
+                    Err(CleanerError::Cancelled) => {}
+                    Err(error) => {
+                        let msg = error.to_string();
+                        stats.skipped_files = stats.skipped_files.saturating_add(1);
+                        stats.skipped_items.push(SkippedItemDetail {
+                            path: PathBuf::from("DeliveryOptimization"),
+                            reason: SkippedItemReason::Other(msg.clone()),
+                            detail: msg.clone(),
+                        });
+                        failed_reason = Some(msg.clone());
+                        cat_notes.push(msg);
+                    }
+                }
+            } else if cat.is_recycle_bin {
+                let (freed, removed, skipped, note) = empty_recycle_bin(dry_run);
+                stats.freed_bytes = freed;
+                stats.deleted_files = removed;
+                stats.skipped_files = skipped;
+                if let Some(n) = note {
+                    if skipped > 0 && removed == 0 {
+                        failed_reason = Some(n.clone());
+                        stats.skipped_items.push(SkippedItemDetail {
+                            path: PathBuf::from("shell:RecycleBinFolder"),
+                            reason: SkippedItemReason::Other(n.clone()),
+                            detail: n.clone(),
+                        });
+                    }
+                    cat_notes.push(n);
+                }
+            } else {
+                stats = if targets.len() > 1 {
+                    targets
+                        .par_iter()
+                        .map(|(path, rule)| {
+                            clean_target_path_with_procs(
+                                path,
+                                dry_run,
+                                cancel,
+                                *rule,
+                                running_exes.as_deref(),
+                            )
+                        })
+                        .reduce(CleanStats::default, |mut a, b| {
+                            a.merge(b);
+                            a
+                        })
+                } else {
+                    let mut acc = CleanStats::default();
+                    for (path, rule) in &targets {
+                        acc.merge(clean_target_path_with_procs(
+                            path,
+                            dry_run,
+                            cancel,
+                            *rule,
+                            running_exes.as_deref(),
+                        ));
+                    }
+                    acc
+                };
+            }
+
+            let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
+            let freed_total =
+                freed_so_far.fetch_add(stats.freed_bytes, Ordering::Relaxed) + stats.freed_bytes;
+            let deleted_total = deleted_so_far.fetch_add(stats.deleted_files, Ordering::Relaxed)
+                + stats.deleted_files;
+            let skipped_total = skipped_so_far.fetch_add(stats.skipped_files, Ordering::Relaxed)
+                + stats.skipped_files;
+
+            on_progress(CleanRunProgress {
+                phase: CleanPhase::Cleaning,
+                completed_categories: done,
+                total_categories: total_to_clean,
+                current_category_id: cat.id.clone(),
+                current_category_name: cat.name.clone(),
+                freed_bytes_so_far: freed_total,
+                deleted_files_so_far: deleted_total,
+                skipped_files_so_far: skipped_total,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+            });
+
+            let was_cancelled = cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+            let status = if let Some(err) = failed_reason {
+                CategoryCleanStatus::Failed(err)
+            } else if was_cancelled && stats.deleted_files == 0 && stats.deleted_dirs == 0 {
+                CategoryCleanStatus::SkippedCancelled
+            } else if stats.deleted_files == 0 && stats.deleted_dirs == 0 && stats.skipped_files == 0
+            {
+                CategoryCleanStatus::AlreadyClean
+            } else if stats.skipped_files > 0 {
+                CategoryCleanStatus::PartiallyCleaned
+            } else {
+                CategoryCleanStatus::Cleaned
+            };
+
+            let note = if !cat_notes.is_empty() {
+                Some(cat_notes.join(" "))
+            } else if stats.skipped_files > 0 {
+                Some(format!(
+                    "{} item(s) skipped (in use, protected, or inaccessible).",
+                    stats.skipped_files
+                ))
+            } else {
+                None
+            };
+
+            (
+                CategoryCleanReport {
+                    id: cat.id.clone(),
+                    name: cat.name.clone(),
+                    group: cat.group,
+                    safety_tier: cat.safety_tier(),
+                    freed_bytes: stats.freed_bytes,
+                    deleted_files: stats.deleted_files,
+                    deleted_dirs: stats.deleted_dirs,
+                    skipped_files: stats.skipped_files,
+                    skipped_items: stats.skipped_items,
+                    duration_ms: cat_started.elapsed().as_millis() as u64,
+                    status,
+                    note,
+                },
+                cat_notes,
+            )
+        })
+        .collect();
+
+    let mut total_freed = 0u64;
+    let mut total_deleted_files = 0u64;
+    let mut total_deleted_dirs = 0u64;
+    let mut total_skipped_files = 0u64;
+    let mut categories_cleaned = 0usize;
+    let mut categories_with_skips = 0usize;
+    let mut category_reports = Vec::with_capacity(per_cat_work.len() + admin_skipped_reports.len());
+
+    for (report, cat_notes) in per_cat_work {
+        total_freed = total_freed.saturating_add(report.freed_bytes);
+        total_deleted_files = total_deleted_files.saturating_add(report.deleted_files);
+        total_deleted_dirs = total_deleted_dirs.saturating_add(report.deleted_dirs);
+        total_skipped_files = total_skipped_files.saturating_add(report.skipped_files);
+        if report.deleted_files > 0 || report.deleted_dirs > 0 || report.freed_bytes > 0 {
+            categories_cleaned += 1;
+        }
+        if report.skipped_files > 0 {
+            categories_with_skips += 1;
+        }
+        notes.extend(cat_notes);
+        category_reports.push(report);
+    }
+    category_reports.extend(admin_skipped_reports);
+
+    category_reports.sort_by(|a, b| {
+        b.freed_bytes
+            .cmp(&a.freed_bytes)
+            .then_with(|| b.deleted_files.cmp(&a.deleted_files))
+            .then_with(|| b.skipped_files.cmp(&a.skipped_files))
+            .then_with(|| cmp_ascii_ignore_case(&a.name, &b.name))
+    });
+
+    let cancelled = cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+    if cancelled {
+        notes.push("Cleanup was cancelled before all categories finished.".to_string());
+    }
+    if total_skipped_files > 0 {
+        notes.push("Some in-use, inaccessible or redirected items were skipped.".to_string());
+    }
+
+    let system_space = system_before.and_then(|(root, before)| {
+        let after = drive_free_bytes(&root)?;
+        Some(VolumeSpaceChange {
+            root,
+            before,
+            after,
+        })
+    });
+
+    let summary = CleanExecutionResult {
+        freed_bytes: total_freed,
+        deleted_files: total_deleted_files,
+        deleted_dirs: total_deleted_dirs,
+        skipped_files: total_skipped_files,
+        duration_ms: started.elapsed().as_millis() as u64,
+        notes,
+        system_space,
+    };
+
+    DetailedCleanResult {
+        summary,
+        categories: category_reports,
+        dry_run,
+        cancelled,
+        total_categories_attempted: total_attempted,
+        categories_cleaned,
+        categories_with_skips,
     }
 }
 
@@ -1107,149 +2061,82 @@ pub fn clean_categories(
     dry_run: bool,
     cancel: Option<&AtomicBool>,
 ) -> CleanExecutionResult {
-    let started = Instant::now();
-    let selected_set: HashSet<String> = selected_ids
-        .iter()
-        .map(|s| s.to_ascii_lowercase())
-        .collect();
-
-    let mut notes = Vec::new();
-    let allow_system_cleanup = dry_run || is_elevated();
-    let chosen: Vec<&CleanCategory> = categories
-        .iter()
-        .filter(|cat| selected_set.contains(&cat.id.to_ascii_lowercase()))
-        .filter(|cat| {
-            if cat.requires_admin_hint && !allow_system_cleanup {
-                notes.push(format!(
-                    "{} requires Administrator and was skipped.",
-                    cat.name
-                ));
-                return false;
-            }
-            true
-        })
-        .collect();
-
-    if chosen.is_empty() {
-        return CleanExecutionResult {
-            duration_ms: started.elapsed().as_millis() as u64,
-            notes,
-            ..CleanExecutionResult::default()
-        };
-    }
-    let include_recycle = chosen.iter().any(|c| c.is_recycle_bin);
-    let include_delivery = chosen.iter().any(|c| c.id == DELIVERY_ID);
-    let system_before = (!dry_run).then(system_volume).flatten()
-        .and_then(|root| drive_free_bytes(&root).map(|before| (root, before)));
-
-    let mut rules = HashMap::new();
-    let mut target_paths = Vec::new();
-    for cat in &chosen {
-        if !cat.is_recycle_bin {
-            for p in &cat.paths {
-                let rule = TargetRule::from_category(&cat.id);
-                if rule != TargetRule::Any {
-                    rules.insert(p.clone(), rule);
-                }
-                target_paths.push(p.clone());
-            }
-        }
-    }
-    let target_paths = dedup_nested_paths(target_paths);
-
-    let mut total = target_paths
-        .par_iter()
-        .map(|path| {
-            clean_target_path(
-                path,
-                dry_run,
-                cancel,
-                rules.get(path).copied().unwrap_or_default(),
-            )
-        })
-        .reduce(CleanStats::default, |mut a, b| {
-            a.merge(b);
-            a
-        });
-
-    if include_delivery && !cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-        match super::delivery::delivery_cache(!dry_run) {
-            Ok(report) => {
-                total.freed_bytes = total.freed_bytes.saturating_add(report.bytes);
-                total.deleted_files = total.deleted_files.saturating_add(report.files);
-                total.skipped_files = total.skipped_files.saturating_add(report.skipped);
-                if report.skipped != 0 {
-                    notes.push(format!(
-                        "Windows retained {} Delivery Optimization entries.",
-                        report.skipped
-                    ));
-                }
-            }
-            Err(error) => {
-                total.skipped_files = total.skipped_files.saturating_add(1);
-                notes.push(error.to_string());
-            }
-        }
-    }
-    if include_recycle && !cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-        let (freed, removed, skipped, note) = empty_recycle_bin(dry_run);
-        total.freed_bytes = total.freed_bytes.saturating_add(freed);
-        total.deleted_files = total.deleted_files.saturating_add(removed);
-        total.skipped_files = total.skipped_files.saturating_add(skipped);
-        if let Some(n) = note {
-            notes.push(n);
-        }
-    }
-
-    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-        notes.push("Cleanup was cancelled before all categories finished.".to_string());
-    }
-
-    if total.skipped_files > 0 {
-        notes.push("Some in-use, inaccessible or redirected items were skipped.".to_string());
-    }
-
-    let system_space = system_before.and_then(|(root, before)| {
-        let after = drive_free_bytes(&root)?;
-        Some(VolumeSpaceChange { root, before, after })
-    });
-
-    CleanExecutionResult {
-        freed_bytes: total.freed_bytes,
-        deleted_files: total.deleted_files,
-        deleted_dirs: total.deleted_dirs,
-        skipped_files: total.skipped_files,
-        duration_ms: started.elapsed().as_millis() as u64,
-        notes,
-        system_space,
-    }
+    clean_categories_detailed(categories, selected_ids, dry_run, cancel, |_| {}).summary
 }
 
+#[cfg(windows)]
+fn snapshot_running_exe_paths() -> Vec<String> {
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+    let mut processes = System::new();
+    processes.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::nothing().with_exe(UpdateKind::Always),
+    );
+    processes
+        .processes()
+        .values()
+        .filter_map(|process| process.exe())
+        .map(|exe| {
+            normalize_display_path(exe)
+                .to_string_lossy()
+                .to_ascii_lowercase()
+        })
+        .collect()
+}
+
+#[cfg(test)]
 fn clean_target_path(
     path: &Path,
     dry_run: bool,
     cancel: Option<&AtomicBool>,
     rule: TargetRule,
 ) -> CleanStats {
+    clean_target_path_with_procs(path, dry_run, cancel, rule, None)
+}
+
+fn clean_target_path_with_procs(
+    path: &Path,
+    dry_run: bool,
+    cancel: Option<&AtomicBool>,
+    rule: TargetRule,
+    running_exes: Option<&[String]>,
+) -> CleanStats {
     if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
         return CleanStats::default();
     }
     if is_protected_root(path) || !is_local_absolute(path) {
-        return CleanStats::skipped();
+        return CleanStats::skipped(
+            path,
+            SkippedItemReason::ProtectedPath,
+            "Blocked by protected root safety rail.",
+        );
     }
 
     #[cfg(windows)]
     {
-        windows_clean::clean(path, dry_run, cancel, rule)
+        windows_clean::clean(path, dry_run, cancel, rule, running_exes)
     }
 
     #[cfg(not(windows))]
     {
+        let _ = running_exes;
         let Ok(meta) = std::fs::symlink_metadata(path) else {
             return CleanStats::default();
         };
-        if !is_plain_path(path) || !rule.allows_file(path, &meta) {
-            return CleanStats::skipped();
+        if !is_plain_path(path) {
+            return CleanStats::skipped(
+                path,
+                SkippedItemReason::ReparsePoint,
+                "Target or ancestor is a symlink/redirect.",
+            );
+        }
+        if !rule.allows_file(path, &meta) {
+            return CleanStats::skipped(
+                path,
+                SkippedItemReason::RuleNotMatched,
+                "File did not match age/safety criteria.",
+            );
         }
         if meta.is_dir() {
             clean_dir_contents(path, dry_run, cancel, false)
@@ -1260,7 +2147,83 @@ fn clean_target_path(
                 ..CleanStats::default()
             }
         } else {
-            CleanStats::skipped()
+            CleanStats::skipped(path, SkippedItemReason::InUseLocked, "Could not remove file.")
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct PermanentDeleteStats {
+    pub freed_bytes: u64,
+    pub deleted_files: u64,
+    pub deleted_dirs: u64,
+    pub skipped_items: Vec<SkippedItemDetail>,
+    pub removed_root: bool,
+}
+
+/// Permanently deletes a verified, non-reparse directory tree (emptying contents in parallel and
+/// removing the directory itself if all children succeeded). Used by Project Purge permanent mode.
+pub(super) fn delete_directory_tree_permanently(
+    path: &Path,
+    cancel: Option<&AtomicBool>,
+) -> PermanentDeleteStats {
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return PermanentDeleteStats::default();
+    }
+    if is_protected_root(path) || !is_local_absolute(path) {
+        return PermanentDeleteStats {
+            skipped_items: vec![SkippedItemDetail {
+                path: normalize_display_path(path),
+                reason: SkippedItemReason::ProtectedPath,
+                detail: "Blocked by protected root safety rail.".into(),
+            }],
+            ..Default::default()
+        };
+    }
+    #[cfg(windows)]
+    {
+        windows_clean::delete_tree_permanently(path, cancel)
+    }
+    #[cfg(not(windows))]
+    {
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            return PermanentDeleteStats {
+                removed_root: true,
+                ..Default::default()
+            };
+        };
+        if !is_plain_path(path) || !meta.is_dir() {
+            return PermanentDeleteStats {
+                skipped_items: vec![SkippedItemDetail {
+                    path: normalize_display_path(path),
+                    reason: SkippedItemReason::ReparsePoint,
+                    detail: "Target or ancestor is not a plain directory.".into(),
+                }],
+                ..Default::default()
+            };
+        }
+        let stats = clean_dir_contents(path, false, cancel, false);
+        let mut removed_root = false;
+        let mut deleted_dirs = stats.deleted_dirs;
+        let mut skipped_items = stats.skipped_items;
+        if stats.skipped_files == 0 && !cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            if std::fs::remove_dir(path).is_ok() {
+                deleted_dirs = deleted_dirs.saturating_add(1);
+                removed_root = true;
+            } else {
+                skipped_items.push(SkippedItemDetail {
+                    path: normalize_display_path(path),
+                    reason: SkippedItemReason::NotEmpty,
+                    detail: "Could not remove folder.".into(),
+                });
+            }
+        }
+        PermanentDeleteStats {
+            freed_bytes: stats.freed_bytes,
+            deleted_files: stats.deleted_files,
+            deleted_dirs,
+            skipped_items,
+            removed_root,
         }
     }
 }
@@ -1268,6 +2231,8 @@ fn clean_target_path(
 #[cfg(windows)]
 mod windows_clean {
     use super::{CleanStats, TargetRule};
+    use crate::types::SkippedItemReason;
+    use rayon::prelude::*;
     use std::fs;
     use std::mem::size_of;
     use std::os::windows::ffi::OsStrExt;
@@ -1276,7 +2241,10 @@ mod windows_clean {
     use std::path::Path;
     use std::sync::atomic::{AtomicBool, Ordering};
     use windows::core::PCWSTR;
-    use windows::Win32::Foundation::{BOOLEAN, HANDLE};
+    use windows::Win32::Foundation::{
+        BOOLEAN, ERROR_ACCESS_DENIED, ERROR_DIR_NOT_EMPTY, ERROR_FILE_NOT_FOUND,
+        ERROR_LOCK_VIOLATION, ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION, HANDLE,
+    };
     use windows::Win32::Storage::FileSystem::{
         CreateFileW, FileDispositionInfo, FileDispositionInfoEx, GetFileInformationByHandle,
         SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_DIRECTORY,
@@ -1287,37 +2255,222 @@ mod windows_clean {
         FILE_SHARE_NONE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
     };
 
-    pub(super) fn clean(
+    const PARALLEL_ENTRY_THRESHOLD: usize = 16;
+
+    enum OpenError {
+        NotFound,
+        InUseLocked,
+        AccessDenied,
+        ReparsePoint,
+        NotDirectory,
+        Other(u32),
+    }
+
+    impl OpenError {
+        fn into_skip(self, path: &Path) -> CleanStats {
+            match self {
+                Self::NotFound => CleanStats::default(),
+                Self::InUseLocked => CleanStats::skipped(
+                    path,
+                    SkippedItemReason::InUseLocked,
+                    "File or folder is currently in use by another application.",
+                ),
+                Self::AccessDenied => CleanStats::skipped(
+                    path,
+                    SkippedItemReason::AccessDenied,
+                    "Access denied (may require Administrator privileges).",
+                ),
+                Self::ReparsePoint => CleanStats::skipped(
+                    path,
+                    SkippedItemReason::ReparsePoint,
+                    "Skipped symlink, junction, or reparse point for safety.",
+                ),
+                Self::NotDirectory => CleanStats::skipped(
+                    path,
+                    SkippedItemReason::RuleNotMatched,
+                    "Expected a directory.",
+                ),
+                Self::Other(code) => CleanStats::skipped(
+                    path,
+                    SkippedItemReason::Other(format!("Windows error {code}")),
+                    format!("Windows returned error code {code}."),
+                ),
+            }
+        }
+    }
+
+    enum DeleteError {
+        Open(OpenError),
+        RuleNotMatched,
+        NotEmpty,
+        SetDispositionFailed(u32),
+    }
+
+    impl DeleteError {
+        fn into_skip(self, path: &Path) -> CleanStats {
+            match self {
+                Self::Open(err) => err.into_skip(path),
+                Self::RuleNotMatched => CleanStats::skipped(
+                    path,
+                    SkippedItemReason::RuleNotMatched,
+                    "Item changed or no longer met safety criteria.",
+                ),
+                Self::NotEmpty => CleanStats::skipped(
+                    path,
+                    SkippedItemReason::NotEmpty,
+                    "Directory still contains locked or skipped items.",
+                ),
+                Self::SetDispositionFailed(code) => CleanStats::skipped(
+                    path,
+                    if code == ERROR_ACCESS_DENIED.0 {
+                        SkippedItemReason::AccessDenied
+                    } else if code == ERROR_SHARING_VIOLATION.0 || code == ERROR_LOCK_VIOLATION.0 {
+                        SkippedItemReason::InUseLocked
+                    } else {
+                        SkippedItemReason::Other(format!("Windows error {code}"))
+                    },
+                    format!("Could not mark for deletion (Windows error {code})."),
+                ),
+            }
+        }
+    }
+
+    pub(super) fn delete_tree_permanently(
         path: &Path,
-        dry_run: bool,
         cancel: Option<&AtomicBool>,
-        rule: TargetRule,
-    ) -> CleanStats {
-        // Hold parent directories without FILE_SHARE_DELETE so a junction cannot replace a
-        // previously checked ancestor between validation and deletion.
+    ) -> super::PermanentDeleteStats {
         let parents: Vec<_> = path
             .ancestors()
             .skip(1)
             .filter(|parent| parent.has_root())
             .collect();
-        let Some(_parents) = parents
-            .into_iter()
-            .rev()
-            .map(lock_directory)
-            .collect::<Option<Vec<_>>>()
-        else {
-            return CleanStats::skipped();
-        };
+        let mut locked_parents = Vec::with_capacity(parents.len());
+        for parent in parents.into_iter().rev() {
+            match lock_ancestor(parent) {
+                Ok(handle) => locked_parents.push(handle),
+                Err(err) => {
+                    let s = err.into_skip(parent);
+                    return super::PermanentDeleteStats {
+                        skipped_items: s.skipped_items,
+                        ..Default::default()
+                    };
+                }
+            }
+        }
+        let _parents = locked_parents;
 
-        let Ok(metadata) = fs::symlink_metadata(path) else {
-            return CleanStats::skipped();
+        let metadata = match fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return super::PermanentDeleteStats {
+                    removed_root: true,
+                    ..Default::default()
+                };
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                let s = OpenError::AccessDenied.into_skip(path);
+                return super::PermanentDeleteStats {
+                    skipped_items: s.skipped_items,
+                    ..Default::default()
+                };
+            }
+            Err(_) => {
+                let s = CleanStats::skipped(
+                    path,
+                    SkippedItemReason::Other("Metadata unavailable".into()),
+                    "Could not inspect folder metadata.",
+                );
+                return super::PermanentDeleteStats {
+                    skipped_items: s.skipped_items,
+                    ..Default::default()
+                };
+            }
         };
         if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
-            return CleanStats::skipped();
+            let s = OpenError::ReparsePoint.into_skip(path);
+            return super::PermanentDeleteStats {
+                skipped_items: s.skipped_items,
+                ..Default::default()
+            };
+        }
+        if !metadata.is_dir() {
+            let s = OpenError::NotDirectory.into_skip(path);
+            return super::PermanentDeleteStats {
+                skipped_items: s.skipped_items,
+                ..Default::default()
+            };
+        }
+
+        let mut stats = clean_contents(path, false, cancel, false);
+        let mut removed_root = false;
+        if stats.skipped_files == 0 && !cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            match delete_path(path, true, false, TargetRule::Any) {
+                Ok(_) => {
+                    stats.deleted_dirs = stats.deleted_dirs.saturating_add(1);
+                    removed_root = true;
+                }
+                Err(DeleteError::Open(OpenError::NotFound)) => {
+                    removed_root = true;
+                }
+                Err(err) => {
+                    stats.merge(err.into_skip(path));
+                }
+            }
+        }
+
+        super::PermanentDeleteStats {
+            freed_bytes: stats.freed_bytes,
+            deleted_files: stats.deleted_files,
+            deleted_dirs: stats.deleted_dirs,
+            skipped_items: stats.skipped_items,
+            removed_root,
+        }
+    }
+
+    pub(super) fn clean(
+        path: &Path,
+        dry_run: bool,
+        cancel: Option<&AtomicBool>,
+        rule: TargetRule,
+        running_exes: Option<&[String]>,
+    ) -> CleanStats {
+        // Hold parent directories with FILE_READ_ATTRIBUTES (no FILE_SHARE_DELETE) so a junction
+        // cannot replace a previously checked ancestor between validation and deletion, while still
+        // working even when an ancestor denies directory listing.
+        let parents: Vec<_> = path
+            .ancestors()
+            .skip(1)
+            .filter(|parent| parent.has_root())
+            .collect();
+        let mut locked_parents = Vec::with_capacity(parents.len());
+        for parent in parents.into_iter().rev() {
+            match lock_ancestor(parent) {
+                Ok(handle) => locked_parents.push(handle),
+                Err(err) => return err.into_skip(parent),
+            }
+        }
+        let _parents = locked_parents;
+
+        let metadata = match fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return CleanStats::default(),
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                return OpenError::AccessDenied.into_skip(path);
+            }
+            Err(_) => {
+                return CleanStats::skipped(
+                    path,
+                    SkippedItemReason::Other("Metadata unavailable".into()),
+                    "Could not inspect item metadata.",
+                );
+            }
+        };
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+            return OpenError::ReparsePoint.into_skip(path);
         }
 
         if rule == TargetRule::ScoopAiVersion {
-            return clean_scoop_version(path, dry_run, cancel);
+            return clean_scoop_version(path, dry_run, cancel, running_exes);
         }
         if rule != TargetRule::Any {
             return clean_file(path, dry_run, rule);
@@ -1329,9 +2482,18 @@ mod windows_clean {
         }
     }
 
-    fn clean_scoop_version(path: &Path, dry_run: bool, cancel: Option<&AtomicBool>) -> CleanStats {
+    fn clean_scoop_version(
+        path: &Path,
+        dry_run: bool,
+        cancel: Option<&AtomicBool>,
+        running_exes: Option<&[String]>,
+    ) -> CleanStats {
         let Some(app) = path.parent() else {
-            return CleanStats::skipped();
+            return CleanStats::skipped(
+                path,
+                SkippedItemReason::RuleNotMatched,
+                "Invalid Scoop version path.",
+            );
         };
         // Keep the active junction stable until the obsolete directory has been cleaned.
         let Ok(_active) = fs::OpenOptions::new()
@@ -1340,40 +2502,44 @@ mod windows_clean {
             .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0)
             .open(app.join("current"))
         else {
-            return CleanStats::skipped();
+            return CleanStats::skipped(
+                path,
+                SkippedItemReason::RuleNotMatched,
+                "Could not verify active Scoop current junction.",
+            );
         };
         if !super::super::cache_catalog::is_old_scoop_ai_version(path)
             || !super::super::cache_catalog::plain_scoop_tree(path)
         {
-            return CleanStats::skipped();
+            return CleanStats::skipped(
+                path,
+                SkippedItemReason::RuleNotMatched,
+                "Not a verified superseded Scoop version.",
+            );
         }
         // Check executable locations before touching files in a superseded installation.
-        use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
-        let mut processes = System::new();
-        processes.refresh_processes_specifics(
-            ProcessesToUpdate::All,
-            true,
-            ProcessRefreshKind::nothing().with_exe(UpdateKind::Always),
-        );
+        let owned_exes;
+        let exes: &[String] = match running_exes {
+            Some(list) => list,
+            None => {
+                owned_exes = super::snapshot_running_exe_paths();
+                &owned_exes
+            }
+        };
         let root = crate::cleaner::scanner::normalize_display_path(path)
             .to_string_lossy()
             .to_ascii_lowercase()
             + "\\";
-        if processes
-            .processes()
-            .values()
-            .filter_map(|process| process.exe())
-            .any(|exe| {
-                crate::cleaner::scanner::normalize_display_path(exe)
-                    .to_string_lossy()
-                    .to_ascii_lowercase()
-                    .starts_with(&root)
-            })
-        {
-            return CleanStats::skipped();
+        if exes.iter().any(|exe| exe.starts_with(&root)) {
+            return CleanStats::skipped(
+                path,
+                SkippedItemReason::InUseLocked,
+                "An executable inside this Scoop version is currently running.",
+            );
         }
-        let Some(version_folder) = lock_directory(path) else {
-            return CleanStats::skipped();
+        let version_folder = match lock_directory(path) {
+            Ok(h) => h,
+            Err(err) => return err.into_skip(path),
         };
         let mut stats = clean_contents(path, dry_run, cancel, true);
         if stats.skipped_files == 0 && !cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
@@ -1392,13 +2558,64 @@ mod windows_clean {
                 return stats;
             }
             drop(version_folder);
-            if delete_path(path, true, dry_run, TargetRule::Any).is_some() {
-                stats.deleted_dirs += 1;
-            } else {
-                stats.merge(CleanStats::skipped());
+            match delete_path(path, true, dry_run, TargetRule::Any) {
+                Ok(_) => {
+                    stats.deleted_dirs = stats.deleted_dirs.saturating_add(1);
+                }
+                Err(err) => stats.merge(err.into_skip(path)),
             }
         }
         stats
+    }
+
+    fn clean_entry(
+        entry: std::io::Result<fs::DirEntry>,
+        parent_dir: &Path,
+        dry_run: bool,
+        cancel: Option<&AtomicBool>,
+        keep_scoop_metadata: bool,
+    ) -> CleanStats {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return CleanStats::default();
+        }
+        let Ok(entry) = entry else {
+            return CleanStats::skipped(
+                parent_dir,
+                SkippedItemReason::AccessDenied,
+                "Could not read directory entry.",
+            );
+        };
+        if keep_scoop_metadata
+            && ["install.json", "manifest.json"]
+                .iter()
+                .any(|name| entry.file_name().eq_ignore_ascii_case(name))
+        {
+            return CleanStats::default();
+        }
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            return OpenError::AccessDenied.into_skip(&path);
+        };
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+            return OpenError::ReparsePoint.into_skip(&path);
+        }
+
+        if meta.is_dir() {
+            let mut child = clean_contents(&path, dry_run, cancel, false);
+            let can_remove = child.skipped_files == 0
+                && !cancel.is_some_and(|flag| flag.load(Ordering::Relaxed));
+            if can_remove {
+                match delete_path(&path, true, dry_run, TargetRule::Any) {
+                    Ok(_) => {
+                        child.deleted_dirs = child.deleted_dirs.saturating_add(1);
+                    }
+                    Err(err) => child.merge(err.into_skip(&path)),
+                }
+            }
+            child
+        } else {
+            clean_file(&path, dry_run, TargetRule::Any)
+        }
     }
 
     fn clean_contents(
@@ -1407,84 +2624,95 @@ mod windows_clean {
         cancel: Option<&AtomicBool>,
         keep_scoop_metadata: bool,
     ) -> CleanStats {
-        let Some(_directory) = lock_directory(dir) else {
-            return CleanStats::skipped();
+        let _directory = match lock_directory(dir) {
+            Ok(h) => h,
+            Err(err) => return err.into_skip(dir),
         };
-        let Ok(entries) = fs::read_dir(dir) else {
-            return CleanStats::skipped();
+        let entries = match fs::read_dir(dir) {
+            Ok(rd) => rd,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return CleanStats::default(),
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                return OpenError::AccessDenied.into_skip(dir);
+            }
+            Err(_) => {
+                return CleanStats::skipped(
+                    dir,
+                    SkippedItemReason::AccessDenied,
+                    "Could not enumerate directory contents.",
+                );
+            }
         };
 
         // Materialize names before modifying this directory. DirEntry preserves exact UTF-16 names.
         let entries: Vec<_> = entries.collect();
-        let mut stats = CleanStats::default();
-        for entry in entries {
-            if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-                return stats;
-            }
-            let Ok(entry) = entry else {
-                stats.merge(CleanStats::skipped());
-                continue;
-            };
-            if keep_scoop_metadata
-                && ["install.json", "manifest.json"]
-                    .iter()
-                    .any(|name| entry.file_name().eq_ignore_ascii_case(name))
-            {
-                continue;
-            }
-            let Ok(meta) = entry.metadata() else {
-                stats.merge(CleanStats::skipped());
-                continue;
-            };
-            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
-                stats.merge(CleanStats::skipped());
-                continue;
-            }
-
-            let path = entry.path();
-            if meta.is_dir() {
-                let child = clean_contents(&path, dry_run, cancel, false);
-                let can_remove = child.skipped_files == 0
-                    && !cancel.is_some_and(|flag| flag.load(Ordering::Relaxed));
-                stats.merge(child);
-                if can_remove {
-                    if delete_path(&path, true, dry_run, TargetRule::Any).is_some() {
-                        stats.deleted_dirs = stats.deleted_dirs.saturating_add(1);
-                    } else {
-                        stats.merge(CleanStats::skipped());
-                    }
+        if !keep_scoop_metadata && entries.len() >= PARALLEL_ENTRY_THRESHOLD {
+            // `_directory` stays alive for the entire parallel scope, keeping `dir` pinned.
+            entries
+                .into_par_iter()
+                .map(|entry| clean_entry(entry, dir, dry_run, cancel, false))
+                .reduce(CleanStats::default, |mut a, b| {
+                    a.merge(b);
+                    a
+                })
+        } else {
+            let mut stats = CleanStats::default();
+            for entry in entries {
+                if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                    return stats;
                 }
-            } else {
-                stats.merge(clean_file(&path, dry_run, TargetRule::Any));
+                stats.merge(clean_entry(entry, dir, dry_run, cancel, keep_scoop_metadata));
             }
+            stats
         }
-        stats
     }
 
     fn clean_file(path: &Path, dry_run: bool, rule: TargetRule) -> CleanStats {
-        delete_path(path, false, dry_run, rule).map_or_else(CleanStats::skipped, |bytes| {
-            CleanStats {
+        match delete_path(path, false, dry_run, rule) {
+            Ok(bytes) => CleanStats {
                 freed_bytes: bytes,
                 deleted_files: 1,
                 ..CleanStats::default()
-            }
-        })
+            },
+            Err(err) => err.into_skip(path),
+        }
     }
 
-    fn lock_directory(path: &Path) -> Option<OwnedHandle> {
+    fn lock_ancestor(path: &Path) -> Result<OwnedHandle, OpenError> {
+        let (handle, info) = open_path(
+            path,
+            FILE_READ_ATTRIBUTES.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+        )?;
+        if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0 {
+            Ok(handle)
+        } else {
+            Err(OpenError::NotDirectory)
+        }
+    }
+
+    fn lock_directory(path: &Path) -> Result<OwnedHandle, OpenError> {
         let (handle, info) = open_path(
             path,
             (FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES).0,
             FILE_SHARE_READ | FILE_SHARE_WRITE,
         )?;
-        (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0).then_some(handle)
+        if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0 {
+            Ok(handle)
+        } else {
+            Err(OpenError::NotDirectory)
+        }
+    }
+
+    fn win32_code(err: &windows::core::Error) -> u32 {
+        (err.code().0 as u32) & 0xFFFF
     }
 
     fn open_path(
         path: &Path,
         desired_access: u32,
         share_mode: FILE_SHARE_MODE,
-    ) -> Option<(OwnedHandle, BY_HANDLE_FILE_INFORMATION)> {
+    ) -> Result<(OwnedHandle, BY_HANDLE_FILE_INFORMATION), OpenError> {
+        const PREFIX: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
         let mut wide: Vec<u16> = path
             .as_os_str()
             .encode_wide()
@@ -1496,9 +2724,8 @@ mod windows_clean {
                 }
             })
             .collect();
-        let prefix: Vec<u16> = r"\\?\".encode_utf16().collect();
-        if !wide.starts_with(&prefix) {
-            wide.splice(0..0, prefix);
+        if !wide.starts_with(&PREFIX) {
+            wide.splice(0..0, PREFIX);
         }
         wide.push(0);
         let raw = unsafe {
@@ -1512,11 +2739,26 @@ mod windows_clean {
                 None,
             )
         }
-        .ok()?;
+        .map_err(|err| {
+            let code = win32_code(&err);
+            if code == ERROR_FILE_NOT_FOUND.0 || code == ERROR_PATH_NOT_FOUND.0 {
+                OpenError::NotFound
+            } else if code == ERROR_SHARING_VIOLATION.0 || code == ERROR_LOCK_VIOLATION.0 {
+                OpenError::InUseLocked
+            } else if code == ERROR_ACCESS_DENIED.0 {
+                OpenError::AccessDenied
+            } else {
+                OpenError::Other(code)
+            }
+        })?;
         let handle = unsafe { OwnedHandle::from_raw_handle(raw.0) };
         let mut info = BY_HANDLE_FILE_INFORMATION::default();
-        unsafe { GetFileInformationByHandle(raw, &mut info) }.ok()?;
-        (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0).then_some((handle, info))
+        unsafe { GetFileInformationByHandle(raw, &mut info) }
+            .map_err(|err| OpenError::Other(win32_code(&err)))?;
+        if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+            return Err(OpenError::ReparsePoint);
+        }
+        Ok((handle, info))
     }
 
     fn delete_path(
@@ -1524,16 +2766,22 @@ mod windows_clean {
         is_directory: bool,
         dry_run: bool,
         rule: TargetRule,
-    ) -> Option<u64> {
+    ) -> Result<u64, DeleteError> {
         // Exclusive open also skips files in use by apps that allow shared deletion.
-        let (handle, info) = open_path(path, DELETE.0 | FILE_READ_ATTRIBUTES.0, FILE_SHARE_NONE)?;
+        let (handle, info) = open_path(path, DELETE.0 | FILE_READ_ATTRIBUTES.0, FILE_SHARE_NONE)
+            .map_err(DeleteError::Open)?;
         if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0) != is_directory {
-            return None;
+            return Err(DeleteError::RuleNotMatched);
         }
 
         let handle = fs::File::from(handle);
-        if rule != TargetRule::Any && !rule.allows_file(path, &handle.metadata().ok()?) {
-            return None;
+        if rule != TargetRule::Any {
+            let meta = handle
+                .metadata()
+                .map_err(|_| DeleteError::RuleNotMatched)?;
+            if !rule.allows_file(path, &meta) {
+                return Err(DeleteError::RuleNotMatched);
+            }
         }
         if !dry_run {
             let raw_handle = HANDLE(handle.as_raw_handle());
@@ -1551,7 +2799,10 @@ mod windows_clean {
                     size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
                 )
             };
-            if status.is_err() {
+            if let Err(first_err) = status {
+                if win32_code(&first_err) == ERROR_DIR_NOT_EMPTY.0 {
+                    return Err(DeleteError::NotEmpty);
+                }
                 // Older filesystems can support basic disposition without the extended flags.
                 let basic = FILE_DISPOSITION_INFO {
                     DeleteFile: BOOLEAN(1),
@@ -1564,14 +2815,21 @@ mod windows_clean {
                         size_of::<FILE_DISPOSITION_INFO>() as u32,
                     )
                 }
-                .ok()?;
+                .map_err(|err| {
+                    let code = win32_code(&err);
+                    if code == ERROR_DIR_NOT_EMPTY.0 {
+                        DeleteError::NotEmpty
+                    } else {
+                        DeleteError::SetDispositionFailed(code)
+                    }
+                })?;
             }
         }
 
         if is_directory || info.nNumberOfLinks > 1 {
-            Some(0)
+            Ok(0)
         } else {
-            Some((u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow))
+            Ok((u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow))
         }
     }
 }
@@ -1594,10 +2852,15 @@ fn clean_dir_contents(
         let Ok(ft) = entry.file_type() else {
             continue;
         };
+        let path = entry.path();
         if ft.is_symlink() {
+            stats.merge(CleanStats::skipped(
+                &path,
+                SkippedItemReason::ReparsePoint,
+                "Skipped symlink.",
+            ));
             continue;
         }
-        let path = entry.path();
         if ft.is_dir() {
             let child = clean_dir_contents(&path, dry_run, cancel, true);
             let skipped = child.skipped_files > 0;
@@ -1611,7 +2874,11 @@ fn clean_dir_contents(
                 stats.freed_bytes = stats.freed_bytes.saturating_add(size);
                 stats.deleted_files = stats.deleted_files.saturating_add(1);
             } else {
-                stats.skipped_files = stats.skipped_files.saturating_add(1);
+                stats.merge(CleanStats::skipped(
+                    &path,
+                    SkippedItemReason::InUseLocked,
+                    "Could not remove file.",
+                ));
             }
         }
     }
@@ -1848,7 +3115,8 @@ mod tests {
         let desktop = desktop_paths(Some(&local), Some(&roaming));
         assert!(desktop.rebuildable.is_empty());
         assert_eq!(desktop.review, vec![spotify_media]);
-        let developer = super::super::developer::discover(Some(&local), Some(&roaming), None);
+        let developer =
+            super::super::developer::discover(Some(&local), Some(&roaming), None, None);
         assert_eq!(
             developer
                 .iter()
@@ -2148,6 +3416,283 @@ mod tests {
                 .find(|s| s.id == "recycle-bin")
                 .unwrap()
                 .is_recycle_bin
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn synthetic_cat(
+        id: &str,
+        group: CleanGroup,
+        paths: Vec<PathBuf>,
+        size_bytes: u64,
+        file_count: u64,
+        is_advanced: bool,
+        is_recycle_bin: bool,
+        requires_admin_hint: bool,
+    ) -> CleanCategory {
+        CleanCategory {
+            id: id.into(),
+            name: format!("Cat {id}"),
+            description: format!("Desc {id}"),
+            group,
+            open_path: paths.first().cloned().unwrap_or_default(),
+            paths,
+            size_bytes,
+            file_count,
+            volume_bytes: Vec::new(),
+            scan_note: None,
+            top_items: Vec::new(),
+            is_advanced,
+            is_recycle_bin,
+            requires_admin_hint,
+        }
+    }
+
+    #[test]
+    fn recommended_one_click_ids_safely_gates_moderate_caution_admin_and_recycle_bin() {
+        let cats = vec![
+            synthetic_cat("browser-cache", CleanGroup::BrowsersApps, vec![], 5000, 10, false, false, false),
+            synthetic_cat("aged-user-temp", CleanGroup::WindowsSystem, vec![], 2000, 4, false, false, false),
+            synthetic_cat("directx-cache", CleanGroup::WindowsSystem, vec![], 0, 0, false, false, false),
+            synthetic_cat("dev-cargo", CleanGroup::GpuDev, vec![], 9000, 50, true, false, false),
+            synthetic_cat("user-temp", CleanGroup::WindowsSystem, vec![], 8000, 20, true, false, false),
+            synthetic_cat("browser-offline-cache", CleanGroup::BrowsersApps, vec![], 7000, 12, true, false, false),
+            synthetic_cat("recycle-bin", CleanGroup::WindowsSystem, vec![], 6000, 5, true, true, false),
+            synthetic_cat("win-temp", CleanGroup::WindowsSystem, vec![], 4000, 8, true, false, true),
+        ];
+
+        // Default One-Click: Safe non-empty only, sorted descending by size.
+        let safe_only = recommended_one_click_ids(&cats, false, false, false);
+        assert_eq!(safe_only, vec!["browser-cache", "aged-user-temp"]);
+
+        // Opt-in Moderate includes dev-cargo, still excludes Caution/Recycle/Admin.
+        let with_mod = recommended_one_click_ids(&cats, true, false, false);
+        assert_eq!(with_mod, vec!["dev-cargo", "browser-cache", "aged-user-temp"]);
+
+        // Opt-in Recycle Bin adds recycle-bin, still excludes active user-temp & offline caches.
+        let with_bin = recommended_one_click_ids(&cats, false, true, true);
+        assert_eq!(
+            with_bin,
+            vec!["recycle-bin", "browser-cache", "aged-user-temp"]
+        );
+    }
+
+    #[test]
+    fn deduplicate_assigned_targets_preserves_restrictive_rule_across_case_variants() {
+        let entries = vec![
+            AssignedTarget {
+                category_idx: 0,
+                path: PathBuf::from(r"C:\Temp\old.tmp"),
+                rule: TargetRule::Any,
+            },
+            AssignedTarget {
+                category_idx: 1,
+                path: PathBuf::from(r"c:\temp\OLD.TMP"),
+                rule: TargetRule::OldTemp,
+            },
+        ];
+        let out = deduplicate_assigned_targets(entries);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].rule, TargetRule::OldTemp);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn clean_categories_detailed_reports_per_category_stats_locked_reasons_and_progress() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::{
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+
+        let root_safe = make_temp_dir("detailed_safe");
+        let root_locked = make_temp_dir("detailed_locked");
+        let external = make_temp_dir("detailed_external");
+        fs::write(external.join("keep.txt"), b"external").unwrap();
+
+        fs::write(root_safe.join("a.bin"), vec![1u8; 1024]).unwrap();
+        fs::write(root_safe.join("b.bin"), vec![2u8; 2048]).unwrap();
+        let locked_file = root_locked.join("busy.dat");
+        fs::write(&locked_file, vec![3u8; 512]).unwrap();
+        fs::write(root_locked.join("free.dat"), vec![4u8; 256]).unwrap();
+        let junction = root_locked.join("junc");
+        make_junction(&junction, &external);
+
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
+            .open(&locked_file)
+            .unwrap();
+
+        let cats = vec![
+            synthetic_cat(
+                "browser-cache",
+                CleanGroup::BrowsersApps,
+                vec![root_safe.clone()],
+                3072,
+                2,
+                false,
+                false,
+                false,
+            ),
+            synthetic_cat(
+                "app-caches",
+                CleanGroup::BrowsersApps,
+                vec![root_locked.clone()],
+                768,
+                2,
+                false,
+                false,
+                false,
+            ),
+        ];
+
+        let progress_calls = AtomicUsize::new(0);
+        let detailed = clean_categories_detailed(
+            &cats,
+            &["browser-cache".into(), "app-caches".into()],
+            false,
+            None,
+            |_| {
+                progress_calls.fetch_add(1, Ordering::Relaxed);
+            },
+        );
+
+        assert!(!detailed.cancelled);
+        assert!(!detailed.dry_run);
+        assert_eq!(detailed.total_categories_attempted, 2);
+        assert_eq!(detailed.categories_cleaned, 2);
+        assert_eq!(detailed.categories_with_skips, 1);
+        assert_eq!(detailed.summary.freed_bytes, 3072 + 256);
+        assert_eq!(detailed.summary.deleted_files, 3);
+        assert_eq!(detailed.summary.skipped_files, 2); // locked file + junction
+        assert!(progress_calls.load(Ordering::Relaxed) >= 2);
+
+        let browser_rep = detailed
+            .categories
+            .iter()
+            .find(|c| c.id == "browser-cache")
+            .unwrap();
+        assert_eq!(browser_rep.status, CategoryCleanStatus::Cleaned);
+        assert_eq!(browser_rep.freed_bytes, 3072);
+        assert!(browser_rep.skipped_items.is_empty());
+
+        let app_rep = detailed
+            .categories
+            .iter()
+            .find(|c| c.id == "app-caches")
+            .unwrap();
+        assert_eq!(app_rep.status, CategoryCleanStatus::PartiallyCleaned);
+        assert_eq!(app_rep.freed_bytes, 256);
+        assert!(app_rep
+            .skipped_items
+            .iter()
+            .any(|item| item.reason == SkippedItemReason::InUseLocked));
+        assert!(app_rep
+            .skipped_items
+            .iter()
+            .any(|item| item.reason == SkippedItemReason::ReparsePoint));
+        assert!(external.join("keep.txt").exists());
+
+        drop(lock);
+        let _ = fs::remove_dir(&junction);
+        let _ = fs::remove_dir_all(&root_safe);
+        let _ = fs::remove_dir_all(&root_locked);
+        let _ = fs::remove_dir_all(&external);
+    }
+
+    #[test]
+    fn run_one_click_clean_cleans_only_safe_targets_and_supports_dry_run_and_cancel() {
+        let safe_dir = make_temp_dir("oneclick_safe");
+        let caution_dir = make_temp_dir("oneclick_caution");
+        fs::write(safe_dir.join("cache.dat"), vec![7u8; 4096]).unwrap();
+        fs::write(caution_dir.join("active.dat"), vec![9u8; 8192]).unwrap();
+
+        let cats = vec![
+            synthetic_cat(
+                "browser-cache",
+                CleanGroup::BrowsersApps,
+                vec![safe_dir.clone()],
+                4096,
+                1,
+                false,
+                false,
+                false,
+            ),
+            synthetic_cat(
+                "user-temp",
+                CleanGroup::WindowsSystem,
+                vec![caution_dir.clone()],
+                8192,
+                1,
+                true,
+                false,
+                false,
+            ),
+        ];
+
+        // 1. Pre-cancelled run deletes nothing.
+        let cancel = AtomicBool::new(true);
+        let cancelled = run_one_click_clean(
+            OneClickOptions {
+                existing_categories: Some(cats.clone()),
+                ..Default::default()
+            },
+            Some(&cancel),
+            |_| {},
+        );
+        assert!(cancelled.execution.cancelled);
+        assert!(safe_dir.join("cache.dat").exists());
+
+        // 2. Dry-run previews safe only and preserves all files.
+        let preview = run_one_click_clean(
+            OneClickOptions {
+                dry_run: true,
+                existing_categories: Some(cats.clone()),
+                ..Default::default()
+            },
+            None,
+            |_| {},
+        );
+        assert_eq!(preview.selected_ids, vec!["browser-cache"]);
+        assert_eq!(preview.execution.summary.freed_bytes, 4096);
+        assert!(safe_dir.join("cache.dat").exists());
+        assert!(caution_dir.join("active.dat").exists());
+
+        // 3. Real One-Click cleans safe_dir while leaving caution_dir completely untouched!
+        let phases = std::sync::Mutex::new(Vec::new());
+        let res = run_one_click_clean(
+            OneClickOptions {
+                dry_run: false,
+                existing_categories: Some(cats),
+                ..Default::default()
+            },
+            None,
+            |p| {
+                phases.lock().unwrap().push(p.phase);
+            },
+        );
+        assert_eq!(res.selected_ids, vec!["browser-cache"]);
+        assert_eq!(res.execution.summary.freed_bytes, 4096);
+        assert_eq!(res.execution.summary.deleted_files, 1);
+        assert!(!safe_dir.join("cache.dat").exists());
+        assert!(caution_dir.join("active.dat").exists());
+        assert_eq!(phases.lock().unwrap().last().copied(), Some(CleanPhase::Finished));
+
+        let _ = fs::remove_dir_all(&safe_dir);
+        let _ = fs::remove_dir_all(&caution_dir);
+    }
+
+    #[test]
+    fn describe_target_label_formats_appdata_paths_cleanly() {
+        assert_eq!(
+            describe_target_label(Path::new(
+                r"C:\Users\alice\AppData\Local\Google\Chrome\User Data\Default\Cache"
+            )),
+            "Chrome · Default · Cache"
+        );
+        assert_eq!(
+            describe_target_label(Path::new(r"C:\Users\alice\AppData\Local\D3DSCache")),
+            "D3DSCache"
         );
     }
 }

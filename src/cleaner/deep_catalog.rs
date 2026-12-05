@@ -1,9 +1,11 @@
 use std::fs::{self, Metadata};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::cache_catalog::{child_directories, is_plain_path};
+use super::cache_catalog::{child_directories, is_plain_dir};
 use super::developer::old_file_metadata;
 
+/// Chromium/CEF cache leaves shared by every Electron and webview product below.
 const WEB_LEAVES: &[&str] = &[
     "Cache",
     "Code Cache",
@@ -19,18 +21,45 @@ const AI_LOCAL: &[&str] = &[
 ];
 pub(super) const CHAT_ROAMING: &[&str] =
     &["discord", "discordcanary", "discordptb", "Slack", "Signal"];
+/// Chat clients whose only safe cache leaves are the Chromium ones.
+const CHAT_WEB_ROAMING: &[&str] = &["WhatsApp"];
 const CHAT_LOCAL: &[&str] = &[
     r"Packages\5319275A.WhatsAppDesktop_cv1g1gvanyjgm\LocalCache\Roaming\WhatsApp",
     r"Packages\5319275A.WhatsAppDesktop_cv1g1gvanyjgm\LocalCache\Local\WhatsApp\EBWebView\Default",
     r"WhatsApp",
 ];
+/// Telegram stores the account database beside these folders, so only the named leaves are used.
+const TELEGRAM_ROAMING: &[&str] = &[
+    r"Telegram Desktop\tdata\dumps",
+    r"Telegram Desktop\tdata\temp",
+];
+const TELEGRAM_WEB_ROAMING: &[&str] = &["Telegram Desktop\\tdata\\webview\\EBWebView\\Default"];
 const GAMES_LOCAL: &[&str] = &[
     r"Steam\htmlcache",
     r"EpicGamesLauncher\Saved\webcache",
     r"Electronic Arts\EA Desktop\WebCache",
+    r"Electronic Arts\EA app\WebCache",
     r"Ubisoft Game Launcher\webcache",
     r"Battle.net\BrowserCache",
+    r"Battle.net\Cache",
 ];
+const GAMES_ROAMING: &[&str] = &["Origin"];
+/// Launcher content/download caches that are a single directory instead of an engine profile.
+const GAMES_LOCAL_CACHE: &[&str] = &[
+    r"Electronic Arts\EA app\CMCache",
+    r"Electronic Arts\EA Desktop\CMCache",
+];
+/// Machine-wide launcher caches. Game content (Origin LocalContent, Battle.net games) is never listed.
+const GAMES_PROGRAMDATA: &[&str] = &[
+    r"Battle.net\Cache",
+    r"Battle.net\Agent\data\cache",
+    r"Blizzard Entertainment\Battle.net\Cache",
+    r"EA Desktop\CMCache",
+    r"EA Desktop\Logs",
+    r"Origin\CMCache",
+];
+/// Ubisoft Connect stores its launcher web cache inside Program Files.
+const UBISOFT_CACHE: &[&str] = &[r"Ubisoft\Ubisoft Game Launcher\cache"];
 const VIDEO_ROAMING: &[&str] = &[
     r"Adobe\Common\Media Cache",
     r"Adobe\Common\Media Cache Files",
@@ -49,18 +78,27 @@ const INSTALLER_ROOTS: &[&str] = &[r"Temp\WinGet", r"Microsoft\WinGet\Temp", "Sq
 const LOG_ROAMING: &[&str] = &[
     r"obs-studio\logs",
     r"Zoom\logs",
+    r"Zoom\data\logs",
     r"Blackmagic Design\DaVinci Resolve\Support\logs",
 ];
 const LOG_LOCAL: &[&str] = &[
-    r"Docker\log\host",
     r"Discord\logs",
     r"Roblox\logs",
     r"Riot Games\Riot Client\Logs",
+    r"EpicGamesLauncher\Saved\Logs",
+    r"Packages\Microsoft.DesktopAppInstaller_8wekyb3d8bbwe\LocalState\DiagOutputDir",
+    "VMware",
 ];
-const ANDROID_STUDIO_LEAVES: &[&str] = &["caches", "index"];
+/// Docker keeps only diagnostics here; container, image and volume data lives in .vhdx disks.
+const VIRTUALIZATION_LOCAL: &[&str] = &[r"Docker\log"];
+const VIRTUALIZATION_ROAMING: &[&str] = &[r"VMware\caches"];
+const VIRTUALIZATION_LOCAL_EXTRA: &[&str] = &[r"VMware\Roaming VM cache"];
+const ANDROID_STUDIO_LEAVES: &[&str] = &["caches", "index", "log"];
+const ANDROID_HOME_LEAVES: &[&str] = &[r".android\cache", r".android\build-cache"];
 
 pub(super) const LARGE_LOG_ID: &str = "deep-large-logs";
 pub(super) const INSTALLER_ID: &str = "deep-installers";
+pub(super) const VIRTUALIZATION_ID: &str = "deep-virtualization";
 
 pub(super) struct Category {
     pub id: &'static str,
@@ -69,12 +107,29 @@ pub(super) struct Category {
     pub paths: Vec<PathBuf>,
 }
 
-pub(super) fn discover(local: Option<&Path>, roaming: Option<&Path>) -> Vec<Category> {
+pub(super) fn discover(
+    local: Option<&Path>,
+    roaming: Option<&Path>,
+    home: Option<&Path>,
+    program_data: Option<&Path>,
+    program_files_x86: Option<&Path>,
+    cancel: Option<&AtomicBool>,
+) -> Vec<Category> {
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Vec::new();
+    }
     let mut coding = web_caches(local, AI_LOCAL);
     coding.extend(web_caches(roaming, AI_ROAMING));
     let mut communication = web_caches(local, CHAT_LOCAL);
     communication.extend(web_caches(roaming, CHAT_ROAMING));
+    communication.extend(web_caches(roaming, CHAT_WEB_ROAMING));
+    communication.extend(web_caches(roaming, TELEGRAM_WEB_ROAMING));
+    communication.extend(directories(roaming, TELEGRAM_ROAMING));
     let mut games = web_caches(local, GAMES_LOCAL);
+    games.extend(web_caches(roaming, GAMES_ROAMING));
+    games.extend(directories(local, GAMES_LOCAL_CACHE));
+    games.extend(directories(program_data, GAMES_PROGRAMDATA));
+    games.extend(directories(program_files_x86, UBISOFT_CACHE));
     games.extend(directories(local, &[r"Steam\appcache\httpcache"]));
     if let Some(local) = local {
         for profile in child_directories(&local.join(r"EpicGamesLauncher\Saved")) {
@@ -85,10 +140,13 @@ pub(super) fn discover(local: Option<&Path>, roaming: Option<&Path>) -> Vec<Cate
                 games.extend(directories(Some(&profile), WEB_LEAVES));
             }
         }
+        for profile in child_directories(&local.join(r"Battle.net\BrowserCaches")) {
+            games.extend(directories(Some(&profile), WEB_LEAVES));
+        }
     }
     let mut video = directories(local, VIDEO_LOCAL);
     video.extend(directories(roaming, VIDEO_ROAMING));
-    let mut android = Vec::new();
+    let mut android = directories(home, ANDROID_HOME_LEAVES);
     let mut installers = Vec::new();
     if let Some(local) = local {
         for profile in child_directories(&local.join("Google")) {
@@ -108,6 +166,19 @@ pub(super) fn discover(local: Option<&Path>, roaming: Option<&Path>) -> Vec<Cate
             }
         }
     }
+    let mut virtualization = directories(local, VIRTUALIZATION_LOCAL);
+    virtualization.extend(directories(roaming, VIRTUALIZATION_ROAMING));
+    virtualization.extend(directories(local, VIRTUALIZATION_LOCAL_EXTRA));
+    if let Some(local) = local {
+        // VMware keeps per-run download and telemetry folders beside its logs.
+        virtualization.extend(child_directories(&local.join("VMware")).filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| {
+                    name.starts_with("vmware-download-") || name.starts_with("vmware-custData-")
+                })
+        }));
+    }
     let mut logs = Vec::new();
     for (base, roots) in [(local, LOG_LOCAL), (roaming, LOG_ROAMING)] {
         for folder in directories(base, roots) {
@@ -118,34 +189,45 @@ pub(super) fn discover(local: Option<&Path>, roaming: Option<&Path>) -> Vec<Cate
         ("deep-ai-coding", "AI Coding Runtime Caches", "Selected desktop UI and shader caches. CLI sessions and user settings are managed in Storage.", coding),
         ("deep-video", "Video Editor Caches", "Default Adobe media accelerators and CapCut runtime caches.", video),
         ("deep-graphics", "Graphics Application Caches", "Blender asset indexing and supported graphics UI caches.", directories(local, GRAPHICS_LOCAL)),
-        ("deep-games", "Game Launcher Web Caches", "Browser rendering caches and Steam HTTP cache under supported launchers.", games),
-        ("deep-communication", "Communication App Caches", "Browser rendering caches for supported chat clients.", communication),
-        ("deep-android", "Android Studio Caches", "IDE caches and indexes. SDK packages and emulator data are managed in Storage.", android),
+        ("deep-games", "Game Launcher Caches", "Browser, content and download caches for Steam, Epic, EA app, Origin, Ubisoft Connect and Battle.net. Installed games and login state are never touched.", games),
+        ("deep-communication", "Communication App Caches", "Browser rendering caches, Telegram media/dump caches and supported chat client runtime caches.", communication),
+        ("deep-android", "Android Studio & SDK Caches", "IDE caches and indexes, the SDK metadata cache and the Gradle build cache. SDK packages, emulator images and app signing keys are managed in Storage.", android),
+        (VIRTUALIZATION_ID, "Virtualization Logs & Download Caches", "Docker Desktop diagnostics and VMware download, telemetry and Unity caches. Container disks (.vhdx), WSL distros, Hyper-V state and VM disks are never touched.", virtualization),
         (INSTALLER_ID, "Old Staged App Installers", "Package installers older than 45 days in verified WinGet and updater staging folders.", installers),
         (LARGE_LOG_ID, "Large Old Diagnostic Logs", "Selected application logs at least 10 MB and older than 30 days.", logs),
     ].into_iter().map(|(id, name, description, paths)| Category { id, name, description, paths }).collect()
 }
 
 pub(super) fn rule_count() -> usize {
-    (AI_LOCAL.len()
+    (GAMES_LOCAL.len()
+        + GAMES_ROAMING.len()
+        + CHAT_WEB_ROAMING.len()
+        + TELEGRAM_WEB_ROAMING.len()
+        + TELEGRAM_ROAMING.len()
+        + AI_LOCAL.len()
         + AI_ROAMING.len()
         + CHAT_LOCAL.len()
-        + CHAT_ROAMING.len()
-        + GAMES_LOCAL.len()
-        + 1)
+        + CHAT_ROAMING.len())
         * WEB_LEAVES.len()
+        + GAMES_LOCAL_CACHE.len()
+        + GAMES_PROGRAMDATA.len()
+        + UBISOFT_CACHE.len()
+        + 1
         + VIDEO_ROAMING.len()
         + VIDEO_LOCAL.len()
         + GRAPHICS_LOCAL.len()
-        + 1
+        + ANDROID_STUDIO_LEAVES.len()
+        + ANDROID_HOME_LEAVES.len()
+        + VIRTUALIZATION_LOCAL.len()
+        + VIRTUALIZATION_ROAMING.len()
+        + VIRTUALIZATION_LOCAL_EXTRA.len()
         + INSTALLER_ROOTS.len()
         + LOG_ROAMING.len()
         + LOG_LOCAL.len()
-        + ANDROID_STUDIO_LEAVES.len()
 }
 
 pub(super) fn old_installer(path: &Path, metadata: &Metadata) -> bool {
-    ["msix", "msixbundle", "appx", "appxbundle"]
+    ["msix", "msixbundle", "appx", "appxbundle", "exe", "msi"]
         .into_iter()
         .any(|extension| old_file_metadata(path, metadata, extension, 45))
 }
@@ -157,9 +239,7 @@ pub(super) fn old_large_log(path: &Path, metadata: &Metadata) -> bool {
 fn directories(base: Option<&Path>, leaves: &[&str]) -> Vec<PathBuf> {
     base.into_iter()
         .flat_map(|base| leaves.iter().map(move |leaf| base.join(leaf)))
-        .filter(|path| {
-            super::storage_review::on_fixed_drive(path) && is_plain_path(path) && path.is_dir()
-        })
+        .filter(|path| super::storage_review::on_fixed_drive(path) && is_plain_dir(path))
         .collect()
 }
 
@@ -202,7 +282,18 @@ mod tests {
         let studio = root.join(r"Google\AndroidStudio2026.1\caches");
         let sdk = root.join(r"Android\Sdk\system-images");
         let logs = root.join(r"obs-studio\logs");
-        for path in [&cache, &studio, &sdk, &logs] {
+        let telegram = root.join(r"Telegram Desktop\tdata\temp");
+        let vmware = root.join(r"VMware\vmware-download-1680");
+        let android_cache = root.join(r".android\cache");
+        for path in [
+            &cache,
+            &studio,
+            &sdk,
+            &logs,
+            &telegram,
+            &vmware,
+            &android_cache,
+        ] {
             fs::create_dir_all(path).unwrap();
         }
         fs::write(&cookies, b"account data").unwrap();
@@ -217,7 +308,14 @@ mod tests {
             file.set_modified(SystemTime::now() - Duration::from_secs(days * 86_400))
                 .unwrap();
         }
-        let categories = discover(Some(&root), Some(&root));
+        let categories = discover(
+            Some(&root),
+            Some(&root),
+            Some(&root),
+            Some(&root),
+            Some(&root),
+            None,
+        );
         let paths = |id| {
             &categories
                 .iter()
@@ -225,8 +323,11 @@ mod tests {
                 .unwrap()
                 .paths
         };
-        assert_eq!(paths("deep-games"), &[cache]);
-        assert_eq!(paths("deep-android"), &[studio]);
+        assert!(paths("deep-games").contains(&cache));
+        assert!(paths("deep-android").contains(&studio));
+        assert!(paths("deep-android").contains(&android_cache));
+        assert!(paths("deep-communication").contains(&telegram));
+        assert!(paths(VIRTUALIZATION_ID).contains(&vmware));
         assert_eq!(paths(LARGE_LOG_ID), &[old]);
         assert!(cookies.exists() && sdk.is_dir());
         fs::remove_dir_all(root).unwrap();

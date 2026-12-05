@@ -80,7 +80,7 @@ mod platform {
     use windows::Win32::System::Variant::{VT_ARRAY, VT_I2, VT_I4, VT_UI1, VT_UI2, VT_UI4};
     use windows::Win32::System::Wmi::{
         IWbemClassObject, IWbemLocator, IWbemServices, WbemLocator, WBEM_FLAG_FORWARD_ONLY,
-        WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_GENERIC_FLAG_TYPE, WBEM_INFINITE,
+        WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_GENERIC_FLAG_TYPE,
     };
 
     /// Standard Win32 `rpcdce.h` authentication constants for `CoSetProxyBlanket`.
@@ -126,29 +126,34 @@ mod platform {
     }
 
     fn connect_root_wmi() -> Result<(ComGuard, IWbemServices), BrightnessError> {
+        use std::sync::OnceLock;
+
         let com = ComGuard::init()?;
 
         // Initialize process-wide COM security once; `RPC_E_TOO_LATE` is normal if already set.
-        // SAFETY: Standard WMI COM security setup with default credentials.
-        let sec = unsafe {
-            CoInitializeSecurity(
-                None,
-                -1,
-                None,
-                None,
-                RPC_C_AUTHN_LEVEL_DEFAULT,
-                RPC_C_IMP_LEVEL_IMPERSONATE,
-                None,
-                EOAC_NONE,
-                None,
-            )
-        };
-        if let Err(err) = sec {
-            if err.code() != RPC_E_TOO_LATE {
-                return Err(BrightnessError::Backend(format!(
-                    "CoInitializeSecurity failed: {err}"
-                )));
+        static COM_SECURITY: OnceLock<Result<(), String>> = OnceLock::new();
+        let sec_res = COM_SECURITY.get_or_init(|| {
+            // SAFETY: Standard WMI COM security setup with default credentials.
+            match unsafe {
+                CoInitializeSecurity(
+                    None,
+                    -1,
+                    None,
+                    None,
+                    RPC_C_AUTHN_LEVEL_DEFAULT,
+                    RPC_C_IMP_LEVEL_IMPERSONATE,
+                    None,
+                    EOAC_NONE,
+                    None,
+                )
+            } {
+                Ok(()) => Ok(()),
+                Err(err) if err.code() == RPC_E_TOO_LATE => Ok(()),
+                Err(err) => Err(format!("CoInitializeSecurity failed: {err}")),
             }
+        });
+        if let Err(msg) = sec_res {
+            return Err(BrightnessError::Backend(msg.clone()));
         }
 
         // SAFETY: COM is initialized by `com`.
@@ -326,7 +331,7 @@ mod platform {
             let mut objects: [Option<IWbemClassObject>; 1] = [None];
             let mut returned: u32 = 0;
             // SAFETY: `objects` has capacity 1 and `returned` is valid.
-            let hr = unsafe { enumerator.Next(WBEM_INFINITE, &mut objects, &mut returned) };
+            let hr = unsafe { enumerator.Next(5000, &mut objects, &mut returned) };
             if hr.is_err() || returned == 0 {
                 break;
             }
@@ -356,12 +361,20 @@ mod platform {
     }
 
     /// Enumerates active WMI brightness-capable displays from `WmiMonitorBrightness`.
-    pub fn enumerate_wmi_monitors() -> (Vec<WmiMonitor>, HashMap<String, String>) {
+    /// When `cached_edid` is `Some`, reuses those friendly names without re-querying `WmiMonitorID`.
+    pub fn enumerate_wmi_monitors_with_edid(
+        cached_edid: Option<&HashMap<String, String>>,
+    ) -> (Vec<WmiMonitor>, Option<HashMap<String, String>>) {
         let Ok((_com, services)) = connect_root_wmi() else {
-            return (Vec::new(), HashMap::new());
+            return (Vec::new(), None);
         };
 
-        let friendly_names = query_friendly_names_with_services(&services);
+        let fresh_edid = if cached_edid.is_none() {
+            Some(query_friendly_names_with_services(&services))
+        } else {
+            None
+        };
+        let names_ref = cached_edid.or(fresh_edid.as_ref());
         let mut monitors = Vec::new();
 
         let enumerator = unsafe {
@@ -376,14 +389,14 @@ mod platform {
         };
 
         let Ok(enumerator) = enumerator else {
-            return (monitors, friendly_names);
+            return (monitors, fresh_edid);
         };
 
         loop {
             let mut objects: [Option<IWbemClassObject>; 1] = [None];
             let mut returned: u32 = 0;
             // SAFETY: `objects` has capacity 1 and `returned` is valid.
-            let hr = unsafe { enumerator.Next(WBEM_INFINITE, &mut objects, &mut returned) };
+            let hr = unsafe { enumerator.Next(5000, &mut objects, &mut returned) };
             if hr.is_err() || returned == 0 {
                 break;
             }
@@ -398,7 +411,7 @@ mod platform {
                     .unwrap_or(100)
                     .min(100);
                 let key = normalize_instance_key(&instance_name);
-                let friendly_name = friendly_names.get(&key).cloned();
+                let friendly_name = names_ref.and_then(|map| map.get(&key).cloned());
 
                 monitors.push(WmiMonitor {
                     instance_name,
@@ -408,7 +421,13 @@ mod platform {
             }
         }
 
-        (monitors, friendly_names)
+        (monitors, fresh_edid)
+    }
+
+    /// Enumerates active WMI brightness-capable displays from `WmiMonitorBrightness`.
+    pub fn enumerate_wmi_monitors() -> (Vec<WmiMonitor>, HashMap<String, String>) {
+        let (monitors, edid) = enumerate_wmi_monitors_with_edid(None);
+        (monitors, edid.unwrap_or_default())
     }
 
     /// Sets brightness (`0..=100`) on a WMI display using
@@ -508,6 +527,12 @@ mod platform {
         HashMap::new()
     }
 
+    pub fn enumerate_wmi_monitors_with_edid(
+        _cached_edid: Option<&HashMap<String, String>>,
+    ) -> (Vec<WmiMonitor>, Option<HashMap<String, String>>) {
+        (Vec::new(), None)
+    }
+
     pub fn enumerate_wmi_monitors() -> (Vec<WmiMonitor>, HashMap<String, String>) {
         (Vec::new(), HashMap::new())
     }
@@ -523,8 +548,17 @@ mod platform {
 }
 
 /// Enumerates WMI brightness monitors alongside an EDID friendly-name lookup map.
+#[allow(dead_code)]
 pub fn enumerate_monitors() -> (Vec<WmiMonitor>, HashMap<String, String>) {
     platform::enumerate_wmi_monitors()
+}
+
+/// Enumerates WMI brightness monitors, skipping the `WmiMonitorID` EDID query when
+/// `cached_edid` is provided.
+pub fn enumerate_monitors_with_edid(
+    cached_edid: Option<&HashMap<String, String>>,
+) -> (Vec<WmiMonitor>, Option<HashMap<String, String>>) {
+    platform::enumerate_wmi_monitors_with_edid(cached_edid)
 }
 
 /// Queries EDID user-friendly monitor names from `WmiMonitorID` (best-effort).

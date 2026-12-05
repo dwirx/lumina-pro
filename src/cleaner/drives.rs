@@ -43,6 +43,32 @@ pub(super) fn list_fixed_drives() -> Vec<DriveInfo> {
     list_drives_impl(true)
 }
 
+/// Fast enumeration of fixed local drive roots (e.g. `"C:\\"`, `"D:\\"`) without querying
+/// volume labels or free-space counters.
+#[cfg(windows)]
+pub(super) fn list_fixed_drive_roots() -> Vec<String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDriveStringsW};
+
+    let mut buf = [0u16; 256];
+    let len = unsafe { GetLogicalDriveStringsW(Some(&mut buf)) } as usize;
+    if len == 0 || len > buf.len() {
+        return Vec::new();
+    }
+    let mut roots = Vec::new();
+    for slice in buf[..len].split(|&c| c == 0) {
+        if slice.is_empty() || slice.len() > 8 {
+            continue;
+        }
+        let mut root_w = [0u16; 9];
+        root_w[..slice.len()].copy_from_slice(slice);
+        if unsafe { GetDriveTypeW(PCWSTR(root_w.as_ptr())) } == DRIVE_FIXED {
+            roots.push(String::from_utf16_lossy(slice));
+        }
+    }
+    roots
+}
+
 #[cfg(windows)]
 fn list_drives_impl(fixed_only: bool) -> Vec<DriveInfo> {
     use windows::core::PCWSTR;
@@ -154,6 +180,11 @@ pub fn list_drives() -> Vec<DriveInfo> {
 
 #[cfg(not(windows))]
 pub(super) fn list_fixed_drives() -> Vec<DriveInfo> {
+    Vec::new()
+}
+
+#[cfg(not(windows))]
+pub(super) fn list_fixed_drive_roots() -> Vec<String> {
     Vec::new()
 }
 
@@ -504,11 +535,14 @@ pub fn move_to_recycle_bin(_path: &Path) -> Result<(), CleanerError> {
 #[cfg(windows)]
 pub fn open_recycle_bin() -> Result<(), CleanerError> {
     use std::os::windows::process::CommandExt;
-    use std::process::Command;
+    use std::process::{Command, Stdio};
 
     Command::new("explorer.exe")
         .arg("shell:RecycleBinFolder")
         .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .spawn()
         .map(|_| ())
         .map_err(|e| CleanerError::Io(format!("failed to open Recycle Bin: {e}")))
@@ -526,7 +560,17 @@ pub fn open_recycle_bin() -> Result<(), CleanerError> {
 #[cfg(windows)]
 pub fn open_in_explorer(path: &Path) -> Result<(), CleanerError> {
     use std::os::windows::process::CommandExt;
-    use std::process::Command;
+    use std::process::{Command, Stdio};
+
+    fn detached_explorer() -> Command {
+        let mut command = Command::new("explorer.exe");
+        command
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        command
+    }
 
     let raw = path.to_string_lossy();
     let trimmed = raw.trim();
@@ -548,22 +592,16 @@ pub fn open_in_explorer(path: &Path) -> Result<(), CleanerError> {
     })?;
 
     if meta.is_dir() {
-        Command::new("explorer.exe")
-            .arg(&normalized)
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| {
-                CleanerError::Io(format!(
-                    "failed to open folder {}: {e}",
-                    normalized.display()
-                ))
-            })
+        detached_explorer().arg(&normalized).spawn().map(|_| ()).map_err(|e| {
+            CleanerError::Io(format!(
+                "failed to open folder {}: {e}",
+                normalized.display()
+            ))
+        })
     } else {
         let display_str = normalized.to_string_lossy().replace('"', "");
-        Command::new("explorer.exe")
+        detached_explorer()
             .raw_arg(format!("/select,\"{display_str}\""))
-            .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .map(|_| ())
             .map_err(|e| {

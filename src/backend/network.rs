@@ -155,12 +155,25 @@ impl NetworkMonitor {
     }
 
     pub fn history(&self, minutes: u64, count: usize) -> HistoryView {
+        if minutes == 0 || count == 0 {
+            return HistoryView {
+                bins: vec![HistoryBand::default(); count],
+                totals: HistoryBand::default(),
+            };
+        }
         let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         let now = epoch_minute();
         let start = now.saturating_add(1).saturating_sub(minutes);
         let mut bins = vec![HistoryBand::default(); count];
         let mut totals = HistoryBand::default();
-        for sample in state.history.iter().chain(std::iter::once(&state.current)) {
+        // `state.history` is maintained in ascending `minute` order, so binary search
+        // directly to the first relevant minute instead of scanning up to 43,200 entries.
+        let first_idx = state.history.partition_point(|sample| sample.minute < start);
+        for sample in state
+            .history
+            .range(first_idx..)
+            .chain(std::iter::once(&state.current))
+        {
             if sample.minute < start || sample.minute > now || sample.seconds == 0.0 {
                 continue;
             }
@@ -218,11 +231,11 @@ fn sample_loop(
 ) {
     let mut store = match HistoryStore::open() {
         Ok((store, history)) => {
-            state.lock().unwrap().history = history;
+            state.lock().unwrap_or_else(|e| e.into_inner()).history = history;
             Some(store)
         }
         Err(error) => {
-            state.lock().unwrap().storage_error =
+            state.lock().unwrap_or_else(|e| e.into_inner()).storage_error =
                 Some(format!("History storage unavailable: {error}"));
             None
         }
@@ -234,7 +247,7 @@ fn sample_loop(
             stop.recv_timeout(Duration::from_secs(1)),
             Err(mpsc::RecvTimeoutError::Timeout)
         ) {
-            let current = state.lock().unwrap().current;
+            let current = state.lock().unwrap_or_else(|e| e.into_inner()).current;
             persist(&mut store, state, current);
             break;
         }
@@ -257,12 +270,14 @@ fn sample_loop(
         let minute = epoch_minute();
         let sampled_at = Instant::now();
         let finished = {
-            let mut state = state.lock().unwrap();
+            let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
             state.interface = interface;
             state.rate = None;
-            state.recent.retain(|(time, _)| {
-                sampled_at.duration_since(*time).as_secs() < LIVE_HISTORY_SECONDS
-            });
+            while state.recent.front().is_some_and(|(time, _)| {
+                sampled_at.saturating_duration_since(*time).as_secs() >= LIVE_HISTORY_SECONDS
+            }) {
+                state.recent.pop_front();
+            }
             let mut finished = Minute::default();
             if state.current.minute != minute {
                 finished = state.current;
@@ -271,12 +286,34 @@ fn sample_loop(
                     ..Minute::default()
                 };
                 if finished.seconds > 0.0 {
-                    state.history.push_back(finished);
+                    if state
+                        .history
+                        .back()
+                        .is_some_and(|last| last.minute > finished.minute)
+                    {
+                        let pos = state
+                            .history
+                            .partition_point(|s| s.minute <= finished.minute);
+                        state.history.insert(pos, finished);
+                    } else {
+                        state.history.push_back(finished);
+                    }
                 }
                 let cutoff = minute.saturating_sub(MAX_HISTORY_MINUTES - 1);
-                state
+                while state
                     .history
-                    .retain(|sample| sample.minute >= cutoff && sample.minute <= minute);
+                    .front()
+                    .is_some_and(|sample| sample.minute < cutoff)
+                {
+                    state.history.pop_front();
+                }
+                while state
+                    .history
+                    .back()
+                    .is_some_and(|sample| sample.minute > minute)
+                {
+                    state.history.pop_back();
+                }
             }
             if let Some((down, up, seconds)) = bytes.filter(|(_, _, seconds)| *seconds <= 5.0) {
                 state.rate = Some(Traffic {
@@ -308,7 +345,7 @@ fn persist(store: &mut Option<HistoryStore>, state: &Mutex<State>, minute: Minut
     if let Some(store) = store.as_mut() {
         if minute.seconds > 0.0 {
             if let Err(error) = store.append(minute) {
-                state.lock().unwrap().storage_error =
+                state.lock().unwrap_or_else(|e| e.into_inner()).storage_error =
                     Some(format!("History could not be saved: {error}"));
             }
         }
@@ -462,5 +499,38 @@ mod tests {
         for invalid in ["1,2,3,NaN", "1,2,3,0", "1,2,3,90", "1,2,3,5,4", "1,2,3"] {
             assert!(Minute::parse(invalid).is_none(), "{invalid}");
         }
+    }
+
+    #[test]
+    fn history_handles_zero_window_or_bins_and_binary_searches_sorted_samples() {
+        let monitor = NetworkMonitor::with_test_sample(Traffic { down: 100, up: 50 });
+        let zero_min = monitor.history(0, 12);
+        assert_eq!(zero_min.bins.len(), 12);
+        assert_eq!(zero_min.totals.traffic.total(), 0);
+
+        let zero_bins = monitor.history(60, 0);
+        assert!(zero_bins.bins.is_empty());
+        assert_eq!(zero_bins.totals.traffic.total(), 0);
+
+        let now = epoch_minute();
+        {
+            let mut state = monitor.state.lock().unwrap();
+            state.history = VecDeque::from([
+                Minute {
+                    minute: now.saturating_sub(120),
+                    traffic: Traffic { down: 999, up: 0 },
+                    seconds: 60.0,
+                },
+                Minute {
+                    minute: now.saturating_sub(10),
+                    traffic: Traffic { down: 400, up: 100 },
+                    seconds: 60.0,
+                },
+            ]);
+        }
+        let view = monitor.history(60, 6);
+        // Includes the -10m sample (500) + current sample (150), excludes -120m (999).
+        assert_eq!(view.totals.traffic.down, 500);
+        assert_eq!(view.totals.traffic.up, 150);
     }
 }

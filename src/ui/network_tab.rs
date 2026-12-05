@@ -1,13 +1,13 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use egui::{
     Align, Color32, Context, FontFamily, Frame, Layout, Margin, RichText, ScrollArea, Stroke, Ui,
 };
 
-use crate::backend::network::{NetworkMonitor, MAX_HISTORY_MINUTES};
+use crate::backend::network::{HistoryView, NetworkMonitor, MAX_HISTORY_MINUTES};
 #[cfg(windows)]
 use crate::backend::network::{ProcessRow, ProcessTraffic};
 use crate::backend::speed_test::{self, Measurement, Phase, ServerChoice, SpeedTestProgress};
@@ -76,6 +76,8 @@ pub struct NetworkTab {
     applications: Vec<ProcessRow>,
     capture_error: Option<String>,
     application_filter: String,
+    is_elevated: bool,
+    cached_history: Option<(usize, Instant, HistoryView)>,
 }
 
 impl NetworkTab {
@@ -105,6 +107,8 @@ impl NetworkTab {
             applications: Vec::new(),
             capture_error: None,
             application_filter: String::new(),
+            is_elevated: crate::cleaner::is_elevated(),
+            cached_history: None,
         }
     }
 
@@ -332,13 +336,25 @@ impl NetworkTab {
             });
             ui.add_space(6.0);
             let range = WINDOWS[self.range].1;
-            let history = match range {
-                ChartRange::Live => self.monitor.live_history(),
-                ChartRange::History(minutes) => {
-                    self.monitor.history(minutes, minutes.min(100) as usize)
-                }
+            let ttl = match range {
+                ChartRange::Live => Duration::from_millis(400),
+                ChartRange::History(_) => Duration::from_millis(900),
             };
-            chart(ui, &history, range);
+            let now = Instant::now();
+            let needs_refresh = self.cached_history.as_ref().is_none_or(|(idx, at, _)| {
+                *idx != self.range || now.saturating_duration_since(*at) >= ttl
+            });
+            if needs_refresh {
+                let fresh = match range {
+                    ChartRange::Live => self.monitor.live_history(),
+                    ChartRange::History(minutes) => {
+                        self.monitor.history(minutes, minutes.min(100) as usize)
+                    }
+                };
+                self.cached_history = Some((self.range, now, fresh));
+            }
+            let history = &self.cached_history.as_ref().unwrap().2;
+            chart(ui, history, range);
             ui.add_space(5.0);
             ui.horizontal_wrapped(|ui| {
                 let totals = history.totals;
@@ -650,7 +666,7 @@ impl NetworkTab {
         if let Some(error) = &self.capture_error {
             ui.add_space(6.0);
             ui.colored_label(theme::STATUS_ERR, error);
-            if !crate::cleaner::is_elevated()
+            if !self.is_elevated
                 && action(ui, "Run as Administrator", false, true).clicked()
             {
                 match crate::cleaner::relaunch_as_admin_for_tab(Some(APPLICATIONS_TAB_ARG)) {

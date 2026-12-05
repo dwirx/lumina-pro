@@ -8,15 +8,15 @@ use crate::backend::{AudioManager, BrightnessManager};
 use crate::types::{
     format_bytes, AudioError, AudioInfo, BrightnessError, CleanCategory, CleanExecutionResult,
     CleanGroup, CleanerError, DiskEntry, DriveInfo, ExtensionStat, FileSearchItem, MonitorInfo,
-    ScanEngineKind,
+    OneClickCleanResult, OneClickOptions, ScanEngineKind,
 };
 
-/// Command-line options for `win-brightness`.
+/// Command-line options for `lumina-pro`.
 ///
 /// Running with no arguments launches the desktop GUI.
 #[derive(Debug, Clone, Parser)]
 #[command(
-    name = "win-brightness",
+    name = "lumina-pro",
     version,
     about = "Lumina Pro — Windows Brightness, Volume, CCleaner+ Drive C: Cleaner & WizTree Disk Analyzer"
 )]
@@ -29,7 +29,7 @@ pub struct CliArgs {
             "status", "get", "set", "inc", "dec", "reset", "monitor",
             "volume_get", "volume_set", "volume_inc", "volume_dec",
             "mute", "unmute", "toggle_mute",
-            "drives", "clean_scan", "clean_details", "clean_run",
+            "drives", "clean_scan", "clean_details", "clean_run", "clean_all",
             "analyze", "top_files", "file_types", "open"
         ]
     )]
@@ -42,7 +42,7 @@ pub struct CliArgs {
             "list", "get", "set", "inc", "dec", "reset", "monitor",
             "volume_get", "volume_set", "volume_inc", "volume_dec",
             "mute", "unmute", "toggle_mute",
-            "drives", "clean_scan", "clean_details", "clean_run",
+            "drives", "clean_scan", "clean_details", "clean_run", "clean_all",
             "analyze", "top_files", "file_types", "open"
         ]
     )]
@@ -54,7 +54,7 @@ pub struct CliArgs {
         long,
         conflicts_with_all = [
             "list", "status", "set", "inc", "dec", "reset",
-            "drives", "clean_scan", "clean_details", "clean_run",
+            "drives", "clean_scan", "clean_details", "clean_run", "clean_all",
             "analyze", "top_files", "file_types", "open"
         ]
     )]
@@ -68,7 +68,7 @@ pub struct CliArgs {
         value_parser = clap::value_parser!(u8).range(0..=100),
         conflicts_with_all = [
             "list", "status", "get", "inc", "dec", "reset",
-            "drives", "clean_scan", "clean_details", "clean_run",
+            "drives", "clean_scan", "clean_details", "clean_run", "clean_all",
             "analyze", "top_files", "file_types", "open"
         ]
     )]
@@ -81,7 +81,7 @@ pub struct CliArgs {
         value_parser = clap::value_parser!(u8).range(1..=100),
         conflicts_with_all = [
             "list", "status", "get", "set", "dec", "reset",
-            "drives", "clean_scan", "clean_details", "clean_run",
+            "drives", "clean_scan", "clean_details", "clean_run", "clean_all",
             "analyze", "top_files", "file_types", "open"
         ]
     )]
@@ -94,7 +94,7 @@ pub struct CliArgs {
         value_parser = clap::value_parser!(u8).range(1..=100),
         conflicts_with_all = [
             "list", "status", "get", "set", "inc", "reset",
-            "drives", "clean_scan", "clean_details", "clean_run",
+            "drives", "clean_scan", "clean_details", "clean_run", "clean_all",
             "analyze", "top_files", "file_types", "open"
         ]
     )]
@@ -106,7 +106,7 @@ pub struct CliArgs {
         long,
         conflicts_with_all = [
             "list", "status", "get", "set", "inc", "dec", "monitor",
-            "drives", "clean_scan", "clean_details", "clean_run",
+            "drives", "clean_scan", "clean_details", "clean_run", "clean_all",
             "analyze", "top_files", "file_types", "open"
         ]
     )]
@@ -118,7 +118,7 @@ pub struct CliArgs {
         long,
         value_name = "ID|INDEX",
         conflicts_with_all = [
-            "drives", "clean_scan", "clean_details", "clean_run",
+            "drives", "clean_scan", "clean_details", "clean_run", "clean_all",
             "analyze", "top_files", "file_types", "open"
         ]
     )]
@@ -130,7 +130,7 @@ pub struct CliArgs {
         conflicts_with_all = [
             "list", "status", "volume_set", "volume_inc", "volume_dec",
             "mute", "unmute", "toggle_mute",
-            "drives", "clean_scan", "clean_details", "clean_run",
+            "drives", "clean_scan", "clean_details", "clean_run", "clean_all",
             "analyze", "top_files", "file_types", "open"
         ]
     )]
@@ -143,7 +143,7 @@ pub struct CliArgs {
         value_parser = clap::value_parser!(u8).range(0..=100),
         conflicts_with_all = [
             "list", "status", "volume_get", "volume_inc", "volume_dec",
-            "drives", "clean_scan", "clean_details", "clean_run",
+            "drives", "clean_scan", "clean_details", "clean_run", "clean_all",
             "analyze", "top_files", "file_types", "open"
         ]
     )]
@@ -156,7 +156,7 @@ pub struct CliArgs {
         value_parser = clap::value_parser!(u8).range(1..=100),
         conflicts_with_all = [
             "list", "status", "volume_get", "volume_set", "volume_dec",
-            "drives", "clean_scan", "clean_details", "clean_run",
+            "drives", "clean_scan", "clean_details", "clean_run", "clean_all",
             "analyze", "top_files", "file_types", "open"
         ]
     )]
@@ -169,7 +169,7 @@ pub struct CliArgs {
         value_parser = clap::value_parser!(u8).range(1..=100),
         conflicts_with_all = [
             "list", "status", "volume_get", "volume_set", "volume_inc",
-            "drives", "clean_scan", "clean_details", "clean_run",
+            "drives", "clean_scan", "clean_details", "clean_run", "clean_all",
             "analyze", "top_files", "file_types", "open"
         ]
     )]
@@ -180,7 +180,7 @@ pub struct CliArgs {
         long,
         conflicts_with_all = [
             "list", "status", "volume_get", "unmute", "toggle_mute",
-            "drives", "clean_scan", "clean_details", "clean_run",
+            "drives", "clean_scan", "clean_details", "clean_run", "clean_all",
             "analyze", "top_files", "file_types", "open"
         ]
     )]
@@ -191,7 +191,7 @@ pub struct CliArgs {
         long,
         conflicts_with_all = [
             "list", "status", "volume_get", "mute", "toggle_mute",
-            "drives", "clean_scan", "clean_details", "clean_run",
+            "drives", "clean_scan", "clean_details", "clean_run", "clean_all",
             "analyze", "top_files", "file_types", "open"
         ]
     )]
@@ -202,7 +202,7 @@ pub struct CliArgs {
         long = "toggle-mute",
         conflicts_with_all = [
             "list", "status", "volume_get", "mute", "unmute",
-            "drives", "clean_scan", "clean_details", "clean_run",
+            "drives", "clean_scan", "clean_details", "clean_run", "clean_all",
             "analyze", "top_files", "file_types", "open"
         ]
     )]
@@ -215,7 +215,7 @@ pub struct CliArgs {
             "list", "status", "get", "set", "inc", "dec", "reset", "monitor",
             "volume_get", "volume_set", "volume_inc", "volume_dec",
             "mute", "unmute", "toggle_mute",
-            "clean_scan", "clean_details", "clean_run",
+            "clean_scan", "clean_details", "clean_run", "clean_all",
             "analyze", "top_files", "file_types", "open"
         ]
     )]
@@ -228,7 +228,7 @@ pub struct CliArgs {
             "list", "status", "get", "set", "inc", "dec", "reset", "monitor",
             "volume_get", "volume_set", "volume_inc", "volume_dec",
             "mute", "unmute", "toggle_mute",
-            "drives", "clean_details", "clean_run",
+            "drives", "clean_details", "clean_run", "clean_all",
             "analyze", "top_files", "file_types", "open"
         ]
     )]
@@ -242,7 +242,7 @@ pub struct CliArgs {
             "list", "status", "get", "set", "inc", "dec", "reset", "monitor",
             "volume_get", "volume_set", "volume_inc", "volume_dec",
             "mute", "unmute", "toggle_mute",
-            "drives", "clean_scan", "clean_run",
+            "drives", "clean_scan", "clean_run", "clean_all",
             "analyze", "top_files", "file_types", "open"
         ]
     )]
@@ -251,22 +251,45 @@ pub struct CliArgs {
     /// Run cleanup on Safe Drive C: categories (combine with --include-dev or --dry-run)
     #[arg(
         long = "clean-run",
+        group = "clean_action",
         conflicts_with_all = [
             "list", "status", "get", "set", "inc", "dec", "reset", "monitor",
             "volume_get", "volume_set", "volume_inc", "volume_dec",
             "mute", "unmute", "toggle_mute",
-            "drives", "clean_scan", "clean_details",
+            "drives", "clean_scan", "clean_details", "clean_all",
             "analyze", "top_files", "file_types", "open"
         ]
     )]
     pub clean_run: bool,
 
-    /// Include developer caches when running --clean-run
-    #[arg(long = "include-dev", requires = "clean_run")]
+    /// One-Click Clean All: scan and clean all recommended Safe categories with a detailed report
+    #[arg(
+        long = "clean-all",
+        group = "clean_action",
+        conflicts_with_all = [
+            "list", "status", "get", "set", "inc", "dec", "reset", "monitor",
+            "volume_get", "volume_set", "volume_inc", "volume_dec",
+            "mute", "unmute", "toggle_mute",
+            "drives", "clean_scan", "clean_details", "clean_run",
+            "analyze", "top_files", "file_types", "open"
+        ]
+    )]
+    pub clean_all: bool,
+
+    /// Include Moderate / developer caches when running --clean-run or --clean-all
+    #[arg(
+        long = "include-dev",
+        alias = "include-moderate",
+        requires = "clean_action"
+    )]
     pub include_dev: bool,
 
-    /// Preview what --clean-run would delete without removing any files
-    #[arg(long = "dry-run", requires = "clean_run")]
+    /// Also empty the Windows Recycle Bin when running --clean-all
+    #[arg(long = "include-recycle-bin", requires = "clean_all")]
+    pub include_recycle_bin: bool,
+
+    /// Preview what --clean-run or --clean-all would delete without removing any files
+    #[arg(long = "dry-run", requires = "clean_action")]
     pub dry_run: bool,
 
     /// WizTree-style disk usage breakdown for PATH (defaults to C:\) with top folders & extensions
@@ -279,7 +302,7 @@ pub struct CliArgs {
             "list", "status", "get", "set", "inc", "dec", "reset", "monitor",
             "volume_get", "volume_set", "volume_inc", "volume_dec",
             "mute", "unmute", "toggle_mute",
-            "drives", "clean_scan", "clean_details", "clean_run",
+            "drives", "clean_scan", "clean_details", "clean_run", "clean_all",
             "top_files", "file_types", "open"
         ]
     )]
@@ -295,7 +318,7 @@ pub struct CliArgs {
             "list", "status", "get", "set", "inc", "dec", "reset", "monitor",
             "volume_get", "volume_set", "volume_inc", "volume_dec",
             "mute", "unmute", "toggle_mute",
-            "drives", "clean_scan", "clean_details", "clean_run",
+            "drives", "clean_scan", "clean_details", "clean_run", "clean_all",
             "analyze", "file_types", "open"
         ]
     )]
@@ -328,7 +351,7 @@ pub struct CliArgs {
             "list", "status", "get", "set", "inc", "dec", "reset", "monitor",
             "volume_get", "volume_set", "volume_inc", "volume_dec",
             "mute", "unmute", "toggle_mute",
-            "drives", "clean_scan", "clean_details", "clean_run",
+            "drives", "clean_scan", "clean_details", "clean_run", "clean_all",
             "analyze", "top_files", "open"
         ]
     )]
@@ -342,7 +365,7 @@ pub struct CliArgs {
             "list", "status", "get", "set", "inc", "dec", "reset", "monitor",
             "volume_get", "volume_set", "volume_inc", "volume_dec",
             "mute", "unmute", "toggle_mute",
-            "drives", "clean_scan", "clean_details", "clean_run",
+            "drives", "clean_scan", "clean_details", "clean_run", "clean_all",
             "analyze", "top_files", "file_types"
         ]
     )]
@@ -386,6 +409,7 @@ impl CliArgs {
             || self.clean_scan
             || self.clean_details.is_some()
             || self.clean_run
+            || self.clean_all
             || self.analyze.is_some()
             || self.top_files.is_some()
             || self.file_types.is_some()
@@ -494,6 +518,7 @@ pub trait CleanerBackend {
         selected_ids: &[String],
         dry_run: bool,
     ) -> CleanExecutionResult;
+    fn one_click_clean(&mut self, options: OneClickOptions) -> OneClickCleanResult;
     fn analyze_path(&mut self, path: &Path) -> Result<AnalyzeSummary, CleanerError>;
     fn top_files_in_path(
         &mut self,
@@ -576,6 +601,19 @@ where
 
     if args.clean_run {
         return handle_clean_run(cleaner, args.include_dev, args.dry_run, out);
+    }
+
+    if args.clean_all {
+        return handle_clean_all(
+            cleaner,
+            OneClickOptions {
+                include_moderate: args.include_dev,
+                include_recycle_bin: args.include_recycle_bin,
+                dry_run: args.dry_run,
+                existing_categories: None,
+            },
+            out,
+        );
     }
 
     if let Some(path) = args.analyze.as_deref() {
@@ -729,7 +767,9 @@ fn handle_clean_scan<W: Write>(categories: &[CleanCategory], out: &mut W) -> Res
         }
         printed_any_group = true;
 
-        let group_bytes: u64 = group_cats.iter().map(|c| c.size_bytes).sum();
+        let group_bytes: u64 = group_cats
+            .iter()
+            .fold(0u64, |acc, c| acc.saturating_add(c.size_bytes));
         writeln!(out, "== {} ({}) ==", group, format_bytes(group_bytes))?;
         writeln!(
             out,
@@ -904,6 +944,114 @@ fn handle_clean_run<C: CleanerBackend, W: Write>(
     if let Some(change) = &res.system_space {
         writeln!(out, "  {} free: {} -> {} (observed change {})", change.root,
             format_bytes(change.before), format_bytes(change.after), change.free_space_change())?;
+    }
+    Ok(())
+}
+
+fn handle_clean_all<C: CleanerBackend, W: Write>(
+    cleaner: &mut C,
+    options: OneClickOptions,
+    out: &mut W,
+) -> Result<()> {
+    let dry_run = options.dry_run;
+    let include_moderate = options.include_moderate;
+    let include_recycle_bin = options.include_recycle_bin;
+    let result = cleaner.one_click_clean(options);
+
+    let mut scope_parts = vec!["Safe"];
+    if include_moderate {
+        scope_parts.push("Moderate");
+    }
+    if include_recycle_bin {
+        scope_parts.push("Recycle Bin");
+    }
+    let scope = scope_parts.join(" + ");
+
+    if result.selected_ids.is_empty() && result.execution.categories.is_empty() {
+        writeln!(
+            out,
+            "One-Click Clean All ({scope}): nothing reclaimable found (scanned in {} ms).",
+            result.scan_duration_ms
+        )?;
+        return Ok(());
+    }
+
+    let exec = &result.execution;
+    let summary = &exec.summary;
+    let mode = if dry_run {
+        "One-Click Clean All — Dry run (no files deleted)"
+    } else {
+        "One-Click Clean All — Complete"
+    };
+
+    writeln!(
+        out,
+        "{mode} ({scope}, {}/{} categories, scan {} ms, clean {} ms):",
+        exec.categories_cleaned,
+        exec.total_categories_attempted,
+        result.scan_duration_ms,
+        summary.duration_ms
+    )?;
+    writeln!(
+        out,
+        "  {}: {}  |  Files: {}  |  Dirs: {}  |  Skipped: {}",
+        if dry_run { "Estimated" } else { "Freed" },
+        format_bytes(summary.freed_bytes),
+        summary.deleted_files,
+        summary.deleted_dirs,
+        summary.skipped_files
+    )?;
+
+    if !exec.categories.is_empty() {
+        writeln!(
+            out,
+            "\nCATEGORY           TIER      STATUS             FILES     SKIPPED   {}",
+            if dry_run { "ESTIMATED" } else { "FREED" }
+        )?;
+        for cat in &exec.categories {
+            writeln!(
+                out,
+                "{:<18} {:<9} {:<18} {:>8}  {:>8}  {:>10}",
+                cat.id,
+                cat.safety_tier.label(),
+                cat.status.label(),
+                cat.deleted_files,
+                cat.skipped_files,
+                format_bytes(cat.freed_bytes)
+            )?;
+            for skipped in cat.skipped_items.iter().take(5) {
+                writeln!(
+                    out,
+                    "    skipped [{}]: {}",
+                    skipped.reason.label(),
+                    skipped.path.display()
+                )?;
+            }
+            if cat.skipped_items.len() > 5 {
+                writeln!(
+                    out,
+                    "    ... and {} more skipped item(s)",
+                    cat.skipped_items.len() - 5
+                )?;
+            }
+            if let Some(note) = &cat.note {
+                writeln!(out, "    note: {note}")?;
+            }
+        }
+    }
+
+    for note in &summary.notes {
+        writeln!(out, "  Note: {note}")?;
+    }
+    if let Some(change) = &summary.system_space {
+        writeln!(
+            out,
+            "  {} free: {} -> {} (observed change {})",
+            change.root,
+            format_bytes(change.before),
+            format_bytes(change.after),
+            change.free_space_change()
+        )?;
     }
     Ok(())
 }
@@ -1269,7 +1417,10 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{CleanFileSample, ControlMethod, FileCategory};
+    use crate::types::{
+        CategoryCleanReport, CategoryCleanStatus, CleanFileSample, CleanSafetyTier, ControlMethod,
+        DetailedCleanResult, FileCategory, SkippedItemDetail, SkippedItemReason,
+    };
 
     struct MockBrightness {
         monitors: Vec<MonitorInfo>,
@@ -1417,6 +1568,7 @@ mod tests {
         categories: Vec<CleanCategory>,
         last_cleaned_ids: Vec<String>,
         last_dry_run: Option<bool>,
+        last_one_click: Option<OneClickOptions>,
         last_opened_path: Option<PathBuf>,
         recycle_bin_opened: bool,
         last_top_files_query: Option<(String, Option<String>, usize)>,
@@ -1496,6 +1648,7 @@ mod tests {
                 ],
                 last_cleaned_ids: Vec::new(),
                 last_dry_run: None,
+                last_one_click: None,
                 last_opened_path: None,
                 recycle_bin_opened: false,
                 last_top_files_query: None,
@@ -1538,6 +1691,75 @@ mod tests {
                 duration_ms: 42,
                 notes: vec![],
                 system_space: None,
+            }
+        }
+
+        fn one_click_clean(&mut self, options: OneClickOptions) -> OneClickCleanResult {
+            let dry_run = options.dry_run;
+            let include_moderate = options.include_moderate;
+            self.last_one_click = Some(options);
+            let mut reports = vec![CategoryCleanReport {
+                id: "aged-user-temp".into(),
+                name: "Aged Temp Files".into(),
+                group: CleanGroup::WindowsSystem,
+                safety_tier: CleanSafetyTier::Safe,
+                freed_bytes: 512 * 1024 * 1024,
+                deleted_files: 120,
+                deleted_dirs: 4,
+                skipped_files: 1,
+                skipped_items: vec![SkippedItemDetail {
+                    path: PathBuf::from(r"C:\Users\test\AppData\Local\Temp\locked.tmp"),
+                    reason: SkippedItemReason::InUseLocked,
+                    detail: "in use".into(),
+                }],
+                duration_ms: 15,
+                status: CategoryCleanStatus::PartiallyCleaned,
+                note: None,
+            }];
+            let mut selected_ids = vec!["aged-user-temp".to_string()];
+            if include_moderate {
+                selected_ids.push("dev-cache".to_string());
+                reports.push(CategoryCleanReport {
+                    id: "dev-cache".into(),
+                    name: "Developer Package Caches".into(),
+                    group: CleanGroup::GpuDev,
+                    safety_tier: CleanSafetyTier::Moderate,
+                    freed_bytes: 2 * 1024u64.pow(3),
+                    deleted_files: 900,
+                    deleted_dirs: 10,
+                    skipped_files: 0,
+                    skipped_items: vec![],
+                    duration_ms: 25,
+                    status: CategoryCleanStatus::Cleaned,
+                    note: None,
+                });
+            }
+            let freed_bytes: u64 = reports.iter().map(|r| r.freed_bytes).sum();
+            let deleted_files: u64 = reports.iter().map(|r| r.deleted_files).sum();
+            let deleted_dirs: u64 = reports.iter().map(|r| r.deleted_dirs).sum();
+            let skipped_files: u64 = reports.iter().map(|r| r.skipped_files).sum();
+            let total_categories_attempted = reports.len();
+            OneClickCleanResult {
+                scan_duration_ms: 12,
+                scan_report: None,
+                selected_ids,
+                execution: DetailedCleanResult {
+                    summary: CleanExecutionResult {
+                        freed_bytes,
+                        deleted_files,
+                        deleted_dirs,
+                        skipped_files,
+                        duration_ms: 40,
+                        notes: vec![],
+                        system_space: None,
+                    },
+                    categories: reports,
+                    dry_run,
+                    cancelled: false,
+                    total_categories_attempted,
+                    categories_cleaned: total_categories_attempted,
+                    categories_with_skips: 1,
+                },
             }
         }
 
@@ -1636,7 +1858,7 @@ mod tests {
 
     #[test]
     fn no_args_launches_gui() {
-        let args = CliArgs::try_parse_from(["win-brightness"]).unwrap();
+        let args = CliArgs::try_parse_from(["lumina-pro"]).unwrap();
         assert!(!args.has_cli_mode());
     }
 
@@ -1647,7 +1869,7 @@ mod tests {
         let mut cleaner = MockCleaner::sample();
 
         for flag in ["--list", "--status"] {
-            let args = CliArgs::try_parse_from(["win-brightness", flag]).unwrap();
+            let args = CliArgs::try_parse_from(["lumina-pro", flag]).unwrap();
             let mut out = Vec::new();
             let mut err = Vec::new();
 
@@ -1678,7 +1900,7 @@ mod tests {
         let mut brightness = MockBrightness::sample();
         let mut audio = MockAudio::empty();
         let mut cleaner = MockCleaner::sample();
-        let args = CliArgs::try_parse_from(["win-brightness", "--list"]).unwrap();
+        let args = CliArgs::try_parse_from(["lumina-pro", "--list"]).unwrap();
         let mut out = Vec::new();
         let mut err = Vec::new();
 
@@ -1702,7 +1924,7 @@ mod tests {
         let mut cleaner = MockCleaner::sample();
 
         let args_idx =
-            CliArgs::try_parse_from(["win-brightness", "--get", "--monitor", "1"]).unwrap();
+            CliArgs::try_parse_from(["lumina-pro", "--get", "--monitor", "1"]).unwrap();
         let mut out = Vec::new();
         let mut err = Vec::new();
         execute_cli(
@@ -1717,7 +1939,7 @@ mod tests {
         assert_eq!(String::from_utf8(out).unwrap().trim(), "50%");
 
         let args_id =
-            CliArgs::try_parse_from(["win-brightness", "--get", "--monitor", "WMI-0"]).unwrap();
+            CliArgs::try_parse_from(["lumina-pro", "--get", "--monitor", "WMI-0"]).unwrap();
         let mut out = Vec::new();
         execute_cli(
             &args_id,
@@ -1737,7 +1959,7 @@ mod tests {
         let mut audio = MockAudio::sample();
         let mut cleaner = MockCleaner::sample();
 
-        let args_all = CliArgs::try_parse_from(["win-brightness", "--set", "80"]).unwrap();
+        let args_all = CliArgs::try_parse_from(["lumina-pro", "--set", "80"]).unwrap();
         let mut out = Vec::new();
         let mut err = Vec::new();
         execute_cli(
@@ -1753,7 +1975,7 @@ mod tests {
         assert_eq!(brightness.monitors[1].brightness, 80);
 
         let args_one =
-            CliArgs::try_parse_from(["win-brightness", "--set", "35", "--monitor", "ddc-0"])
+            CliArgs::try_parse_from(["lumina-pro", "--set", "35", "--monitor", "ddc-0"])
                 .unwrap();
         let mut out = Vec::new();
         execute_cli(
@@ -1776,7 +1998,7 @@ mod tests {
         let mut cleaner = MockCleaner::sample();
 
         let args_inc =
-            CliArgs::try_parse_from(["win-brightness", "--inc", "40", "--monitor", "0"]).unwrap();
+            CliArgs::try_parse_from(["lumina-pro", "--inc", "40", "--monitor", "0"]).unwrap();
         let mut out = Vec::new();
         let mut err = Vec::new();
         execute_cli(
@@ -1790,7 +2012,7 @@ mod tests {
         .unwrap();
         assert_eq!(brightness.monitors[0].brightness, 100);
 
-        let args_dec = CliArgs::try_parse_from(["win-brightness", "--dec", "60"]).unwrap();
+        let args_dec = CliArgs::try_parse_from(["lumina-pro", "--dec", "60"]).unwrap();
         let mut out = Vec::new();
         execute_cli(
             &args_dec,
@@ -1810,7 +2032,7 @@ mod tests {
         let mut brightness = MockBrightness::sample();
         let mut audio = MockAudio::sample();
         let mut cleaner = MockCleaner::sample();
-        let args = CliArgs::try_parse_from(["win-brightness", "--reset"]).unwrap();
+        let args = CliArgs::try_parse_from(["lumina-pro", "--reset"]).unwrap();
         let mut out = Vec::new();
         let mut err = Vec::new();
 
@@ -1833,7 +2055,7 @@ mod tests {
         let mut audio = MockAudio::sample();
         let mut cleaner = MockCleaner::sample();
 
-        let args_get = CliArgs::try_parse_from(["win-brightness", "--volume-get"]).unwrap();
+        let args_get = CliArgs::try_parse_from(["lumina-pro", "--volume-get"]).unwrap();
         let mut out = Vec::new();
         let mut err = Vec::new();
         execute_cli(
@@ -1850,7 +2072,7 @@ mod tests {
             "60% (Speakers (Realtek Audio))"
         );
 
-        let args_set = CliArgs::try_parse_from(["win-brightness", "--volume-set", "85"]).unwrap();
+        let args_set = CliArgs::try_parse_from(["lumina-pro", "--volume-set", "85"]).unwrap();
         let mut out = Vec::new();
         execute_cli(
             &args_set,
@@ -1863,7 +2085,7 @@ mod tests {
         .unwrap();
         assert_eq!(audio.info.as_ref().unwrap().volume, 85);
 
-        let args_inc = CliArgs::try_parse_from(["win-brightness", "--volume-inc", "30"]).unwrap();
+        let args_inc = CliArgs::try_parse_from(["lumina-pro", "--volume-inc", "30"]).unwrap();
         let mut out = Vec::new();
         execute_cli(
             &args_inc,
@@ -1876,7 +2098,7 @@ mod tests {
         .unwrap();
         assert_eq!(audio.info.as_ref().unwrap().volume, 100);
 
-        let args_dec = CliArgs::try_parse_from(["win-brightness", "--volume-dec", "45"]).unwrap();
+        let args_dec = CliArgs::try_parse_from(["lumina-pro", "--volume-dec", "45"]).unwrap();
         let mut out = Vec::new();
         execute_cli(
             &args_dec,
@@ -1889,7 +2111,7 @@ mod tests {
         .unwrap();
         assert_eq!(audio.info.as_ref().unwrap().volume, 55);
 
-        let args_mute = CliArgs::try_parse_from(["win-brightness", "--mute"]).unwrap();
+        let args_mute = CliArgs::try_parse_from(["lumina-pro", "--mute"]).unwrap();
         let mut out = Vec::new();
         execute_cli(
             &args_mute,
@@ -1903,7 +2125,7 @@ mod tests {
         assert!(audio.info.as_ref().unwrap().muted);
         assert!(String::from_utf8(out).unwrap().contains("[Muted]"));
 
-        let args_toggle = CliArgs::try_parse_from(["win-brightness", "--toggle-mute"]).unwrap();
+        let args_toggle = CliArgs::try_parse_from(["lumina-pro", "--toggle-mute"]).unwrap();
         let mut out = Vec::new();
         execute_cli(
             &args_toggle,
@@ -1917,7 +2139,7 @@ mod tests {
         assert!(!audio.info.as_ref().unwrap().muted);
 
         let args_unmute =
-            CliArgs::try_parse_from(["win-brightness", "--volume-set", "40", "--unmute"]).unwrap();
+            CliArgs::try_parse_from(["lumina-pro", "--volume-set", "40", "--unmute"]).unwrap();
         let mut out = Vec::new();
         execute_cli(
             &args_unmute,
@@ -1941,7 +2163,7 @@ mod tests {
         let mut brightness = MockBrightness::sample();
         let mut audio = MockAudio::empty();
         let mut cleaner = MockCleaner::sample();
-        let args = CliArgs::try_parse_from(["win-brightness", "--volume-get"]).unwrap();
+        let args = CliArgs::try_parse_from(["lumina-pro", "--volume-get"]).unwrap();
         let mut out = Vec::new();
         let mut err = Vec::new();
         let res = execute_cli(
@@ -1965,7 +2187,7 @@ mod tests {
         let mut audio = MockAudio::sample();
         let mut cleaner = MockCleaner::sample();
 
-        let args_drives = CliArgs::try_parse_from(["win-brightness", "--drives"]).unwrap();
+        let args_drives = CliArgs::try_parse_from(["lumina-pro", "--drives"]).unwrap();
         let mut out = Vec::new();
         let mut err = Vec::new();
         execute_cli(
@@ -1984,7 +2206,7 @@ mod tests {
         assert!(text.contains("E:\\"));
         assert!(text.contains("Projects"));
 
-        let args_scan = CliArgs::try_parse_from(["win-brightness", "--clean-scan"]).unwrap();
+        let args_scan = CliArgs::try_parse_from(["lumina-pro", "--clean-scan"]).unwrap();
         let mut out = Vec::new();
         execute_cli(
             &args_scan,
@@ -2005,7 +2227,7 @@ mod tests {
         assert!(text.contains("512 MB safe"));
 
         let args_details =
-            CliArgs::try_parse_from(["win-brightness", "--clean-details", "USER-TEMP"]).unwrap();
+            CliArgs::try_parse_from(["lumina-pro", "--clean-details", "USER-TEMP"]).unwrap();
         let mut out = Vec::new();
         execute_cli(
             &args_details,
@@ -2023,7 +2245,7 @@ mod tests {
         assert!(text.contains("extract_dir"));
 
         let args_missing =
-            CliArgs::try_parse_from(["win-brightness", "--clean-details", "nonexistent"]).unwrap();
+            CliArgs::try_parse_from(["lumina-pro", "--clean-details", "nonexistent"]).unwrap();
         let mut out = Vec::new();
         assert!(execute_cli(
             &args_missing,
@@ -2043,7 +2265,7 @@ mod tests {
         let mut cleaner = MockCleaner::sample();
 
         let args_safe =
-            CliArgs::try_parse_from(["win-brightness", "--clean-run", "--dry-run"]).unwrap();
+            CliArgs::try_parse_from(["lumina-pro", "--clean-run", "--dry-run"]).unwrap();
         let mut out = Vec::new();
         let mut err = Vec::new();
         execute_cli(
@@ -2062,7 +2284,7 @@ mod tests {
         assert!(text.contains("512 MB"));
 
         let args_dev = CliArgs::try_parse_from([
-            "win-brightness",
+            "lumina-pro",
             "--clean-run",
             "--include-dev",
             "--dry-run",
@@ -2087,12 +2309,69 @@ mod tests {
     }
 
     #[test]
+    fn clean_all_runs_one_click_with_detailed_report_and_options() {
+        let mut brightness = MockBrightness::sample();
+        let mut audio = MockAudio::sample();
+        let mut cleaner = MockCleaner::sample();
+
+        let args = CliArgs::try_parse_from(["lumina-pro", "--clean-all", "--dry-run"]).unwrap();
+        assert!(args.has_cli_mode());
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        execute_cli(
+            &args,
+            &mut brightness,
+            &mut audio,
+            &mut cleaner,
+            &mut out,
+            &mut err,
+        )
+        .unwrap();
+        let opts = cleaner.last_one_click.as_ref().unwrap();
+        assert!(opts.dry_run);
+        assert!(!opts.include_moderate);
+        assert!(!opts.include_recycle_bin);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("One-Click Clean All — Dry run"));
+        assert!(text.contains("aged-user-temp"));
+        assert!(text.contains("In use / locked"));
+        assert!(text.contains("locked.tmp"));
+        assert!(err.is_empty());
+
+        let args_mod = CliArgs::try_parse_from([
+            "lumina-pro",
+            "--clean-all",
+            "--include-moderate",
+            "--include-recycle-bin",
+        ])
+        .unwrap();
+        let mut out = Vec::new();
+        execute_cli(
+            &args_mod,
+            &mut brightness,
+            &mut audio,
+            &mut cleaner,
+            &mut out,
+            &mut err,
+        )
+        .unwrap();
+        let opts = cleaner.last_one_click.as_ref().unwrap();
+        assert!(!opts.dry_run);
+        assert!(opts.include_moderate);
+        assert!(opts.include_recycle_bin);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("One-Click Clean All — Complete"));
+        assert!(text.contains("Safe + Moderate + Recycle Bin"));
+        assert!(text.contains("dev-cache"));
+    }
+
+    #[test]
     fn analyze_top_files_and_file_types_work_end_to_end() {
         let mut brightness = MockBrightness::sample();
         let mut audio = MockAudio::sample();
         let mut cleaner = MockCleaner::sample();
 
-        let args_analyze = CliArgs::try_parse_from(["win-brightness", "--analyze"]).unwrap();
+        let args_analyze = CliArgs::try_parse_from(["lumina-pro", "--analyze"]).unwrap();
         assert_eq!(args_analyze.analyze.as_deref(), Some("C:\\"));
         let mut out = Vec::new();
         let mut err = Vec::new();
@@ -2114,7 +2393,7 @@ mod tests {
         assert!(text.contains("mp4"));
 
         let args_top = CliArgs::try_parse_from([
-            "win-brightness",
+            "lumina-pro",
             "--top-files",
             r"E:\Media",
             "--filter",
@@ -2143,7 +2422,7 @@ mod tests {
         assert!(text.contains("demo.mp4"));
         assert!(text.contains("Video"));
 
-        let args_types = CliArgs::try_parse_from(["win-brightness", "--file-types"]).unwrap();
+        let args_types = CliArgs::try_parse_from(["lumina-pro", "--file-types"]).unwrap();
         assert_eq!(args_types.file_types.as_deref(), Some("C:\\"));
         let mut out = Vec::new();
         execute_cli(
@@ -2167,7 +2446,7 @@ mod tests {
         let mut audio = MockAudio::sample();
         let mut cleaner = MockCleaner::sample();
 
-        let args_path = CliArgs::try_parse_from(["win-brightness", "--open", r"C:\Temp"]).unwrap();
+        let args_path = CliArgs::try_parse_from(["lumina-pro", "--open", r"C:\Temp"]).unwrap();
         let mut out = Vec::new();
         let mut err = Vec::new();
         execute_cli(
@@ -2182,7 +2461,7 @@ mod tests {
         assert_eq!(cleaner.last_opened_path, Some(PathBuf::from(r"C:\Temp")));
 
         let args_rb =
-            CliArgs::try_parse_from(["win-brightness", "--open", "recycle-bin"]).unwrap();
+            CliArgs::try_parse_from(["lumina-pro", "--open", "recycle-bin"]).unwrap();
         let mut out = Vec::new();
         execute_cli(
             &args_rb,
@@ -2198,30 +2477,33 @@ mod tests {
 
     #[test]
     fn rejects_out_of_range_and_conflicting_flags() {
-        assert!(CliArgs::try_parse_from(["win-brightness", "--set", "101"]).is_err());
-        assert!(CliArgs::try_parse_from(["win-brightness", "--inc", "0"]).is_err());
-        assert!(CliArgs::try_parse_from(["win-brightness", "--dec", "101"]).is_err());
-        assert!(CliArgs::try_parse_from(["win-brightness", "--list", "--get"]).is_err());
-        assert!(CliArgs::try_parse_from(["win-brightness", "--list", "--status"]).is_err());
-        assert!(CliArgs::try_parse_from(["win-brightness", "--volume-set", "101"]).is_err());
-        assert!(CliArgs::try_parse_from(["win-brightness", "--volume-inc", "0"]).is_err());
-        assert!(CliArgs::try_parse_from(["win-brightness", "--volume-dec", "101"]).is_err());
-        assert!(CliArgs::try_parse_from(["win-brightness", "--mute", "--unmute"]).is_err());
-        assert!(CliArgs::try_parse_from(["win-brightness", "--mute", "--toggle-mute"]).is_err());
-        assert!(CliArgs::try_parse_from(["win-brightness", "--volume-get", "--mute"]).is_err());
-        assert!(CliArgs::try_parse_from(["win-brightness", "--list", "--volume-get"]).is_err());
-        assert!(CliArgs::try_parse_from(["win-brightness", "--reset", "--monitor", "0"]).is_err());
-        assert!(CliArgs::try_parse_from(["win-brightness", "--dry-run"]).is_err());
-        assert!(CliArgs::try_parse_from(["win-brightness", "--include-dev"]).is_err());
-        assert!(CliArgs::try_parse_from(["win-brightness", "--filter", "*.mp4"]).is_err());
-        assert!(CliArgs::try_parse_from(["win-brightness", "--ext", "mp4"]).is_err());
-        assert!(CliArgs::try_parse_from(["win-brightness", "--limit", "10"]).is_err());
-        assert!(CliArgs::try_parse_from(["win-brightness", "--top-files", "--limit", "0"]).is_err());
-        assert!(CliArgs::try_parse_from(["win-brightness", "--drives", "--clean-scan"]).is_err());
-        assert!(CliArgs::try_parse_from(["win-brightness", "--drives", "--list"]).is_err());
-        assert!(CliArgs::try_parse_from(["win-brightness", "--analyze", "--file-types"]).is_err());
+        assert!(CliArgs::try_parse_from(["lumina-pro", "--set", "101"]).is_err());
+        assert!(CliArgs::try_parse_from(["lumina-pro", "--inc", "0"]).is_err());
+        assert!(CliArgs::try_parse_from(["lumina-pro", "--dec", "101"]).is_err());
+        assert!(CliArgs::try_parse_from(["lumina-pro", "--list", "--get"]).is_err());
+        assert!(CliArgs::try_parse_from(["lumina-pro", "--list", "--status"]).is_err());
+        assert!(CliArgs::try_parse_from(["lumina-pro", "--volume-set", "101"]).is_err());
+        assert!(CliArgs::try_parse_from(["lumina-pro", "--volume-inc", "0"]).is_err());
+        assert!(CliArgs::try_parse_from(["lumina-pro", "--volume-dec", "101"]).is_err());
+        assert!(CliArgs::try_parse_from(["lumina-pro", "--mute", "--unmute"]).is_err());
+        assert!(CliArgs::try_parse_from(["lumina-pro", "--mute", "--toggle-mute"]).is_err());
+        assert!(CliArgs::try_parse_from(["lumina-pro", "--volume-get", "--mute"]).is_err());
+        assert!(CliArgs::try_parse_from(["lumina-pro", "--list", "--volume-get"]).is_err());
+        assert!(CliArgs::try_parse_from(["lumina-pro", "--reset", "--monitor", "0"]).is_err());
+        assert!(CliArgs::try_parse_from(["lumina-pro", "--dry-run"]).is_err());
+        assert!(CliArgs::try_parse_from(["lumina-pro", "--include-dev"]).is_err());
+        assert!(CliArgs::try_parse_from(["lumina-pro", "--include-recycle-bin"]).is_err());
+        assert!(CliArgs::try_parse_from(["lumina-pro", "--clean-run", "--clean-all"]).is_err());
+        assert!(CliArgs::try_parse_from(["lumina-pro", "--list", "--clean-all"]).is_err());
+        assert!(CliArgs::try_parse_from(["lumina-pro", "--filter", "*.mp4"]).is_err());
+        assert!(CliArgs::try_parse_from(["lumina-pro", "--ext", "mp4"]).is_err());
+        assert!(CliArgs::try_parse_from(["lumina-pro", "--limit", "10"]).is_err());
+        assert!(CliArgs::try_parse_from(["lumina-pro", "--top-files", "--limit", "0"]).is_err());
+        assert!(CliArgs::try_parse_from(["lumina-pro", "--drives", "--clean-scan"]).is_err());
+        assert!(CliArgs::try_parse_from(["lumina-pro", "--drives", "--list"]).is_err());
+        assert!(CliArgs::try_parse_from(["lumina-pro", "--analyze", "--file-types"]).is_err());
         assert!(
-            CliArgs::try_parse_from(["win-brightness", "--clean-scan", "--clean-details", "x"])
+            CliArgs::try_parse_from(["lumina-pro", "--clean-scan", "--clean-details", "x"])
                 .is_err()
         );
     }
@@ -2232,7 +2514,7 @@ mod tests {
         let mut audio = MockAudio::sample();
         let mut cleaner = MockCleaner::sample();
 
-        let args_alone = CliArgs::try_parse_from(["win-brightness", "--monitor", "0"]).unwrap();
+        let args_alone = CliArgs::try_parse_from(["lumina-pro", "--monitor", "0"]).unwrap();
         let mut out = Vec::new();
         let mut err = Vec::new();
         assert!(execute_cli(
@@ -2246,7 +2528,7 @@ mod tests {
         .is_err());
 
         let args_with_vol =
-            CliArgs::try_parse_from(["win-brightness", "--monitor", "0", "--volume-get"]).unwrap();
+            CliArgs::try_parse_from(["lumina-pro", "--monitor", "0", "--volume-get"]).unwrap();
         assert!(execute_cli(
             &args_with_vol,
             &mut brightness,

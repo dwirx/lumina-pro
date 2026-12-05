@@ -42,6 +42,7 @@ enum QuickAction {
 #[derive(Default)]
 pub struct OptimizeTab {
     storage: Option<crate::backend::local_storage::LocalStorage>,
+    is_elevated: bool,
     mercury: Option<egui::TextureHandle>,
     custom_open: bool,
     preview: Option<OptimizePreview>,
@@ -60,7 +61,11 @@ pub struct OptimizeTab {
 
 impl OptimizeTab {
     pub(super) fn new(storage: Option<crate::backend::local_storage::LocalStorage>) -> Self {
-        Self { storage, ..Self::default() }
+        Self {
+            storage,
+            is_elevated: cleaner::is_elevated(),
+            ..Self::default()
+        }
     }
 
     pub fn refresh(&mut self, ctx: &Context) {
@@ -578,7 +583,7 @@ impl OptimizeTab {
                     .as_ref()
                     .is_some_and(|run| run.kind == RunKind::Quick)
                 && cfg!(windows)
-                && !cleaner::is_elevated()
+                && !self.is_elevated
             {
                 open_admin = ui
                     .add_enabled(

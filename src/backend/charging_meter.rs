@@ -34,8 +34,21 @@ impl MeterWorker {
         std::thread::Builder::new()
             .name("lumina-wall-meter".into())
             .spawn(move || {
+                let mut client: Option<Client> = None;
                 while let Ok(address) = incoming.recv() {
-                    let reading = Client::shelly_status(&address.to_string(), 80)
+                    let host = address.to_string();
+                    let body = match client.as_ref() {
+                        Some(c) => c.shelly_status_with(&host, 80),
+                        None => match Client::new_no_proxy() {
+                            Ok(c) => {
+                                let res = c.shelly_status_with(&host, 80);
+                                client = Some(c);
+                                res
+                            }
+                            Err(err) => Err(err),
+                        },
+                    };
+                    let reading = body
                         .ok()
                         .and_then(|body| watts(&body))
                         .map(|watts| MeterReading {

@@ -170,6 +170,10 @@ impl Client {
         Self::with_proxy(WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY)
     }
 
+    pub(super) fn new_no_proxy() -> Result<Self, Failure> {
+        Self::with_proxy(WINHTTP_ACCESS_TYPE_NO_PROXY)
+    }
+
     fn with_proxy(proxy: WINHTTP_ACCESS_TYPE) -> Result<Self, Failure> {
         let agent = HSTRING::from(format!("LuminaPro/{APP_VERSION}"));
         let session = Handle::new(unsafe {
@@ -215,9 +219,14 @@ impl Client {
         Ok(response.body)
     }
 
+    #[cfg(test)]
     pub(super) fn shelly_status(host: &str, port: u16) -> Result<Vec<u8>, Failure> {
-        let client = Self::with_proxy(WINHTTP_ACCESS_TYPE_NO_PROXY)?;
-        let response = client.send(
+        let client = Self::new_no_proxy()?;
+        client.shelly_status_with(host, port)
+    }
+
+    pub(super) fn shelly_status_with(&self, host: &str, port: u16) -> Result<Vec<u8>, Failure> {
+        let response = self.send(
             Request {
                 host,
                 path: "/rpc/Switch.GetStatus?id=0",
@@ -236,12 +245,45 @@ impl Client {
         Ok(response.body)
     }
 
+    pub(super) fn github_api_get(path: &str, timeout: Duration) -> Result<Vec<u8>, Failure> {
+        let client = Self::new()?;
+        let response = client.send_with_extra_headers(
+            Request {
+                host: "api.github.com",
+                path,
+                upload: None,
+                limit: 512 * 1024,
+                collect: true,
+                timeout,
+            },
+            &AtomicBool::new(false),
+            w!("GET"),
+            None,
+            Some("Accept: application/vnd.github+json\r\n"),
+        )?;
+        if response.timed_out {
+            return Err(Failure::Timeout);
+        }
+        Ok(response.body)
+    }
+
     fn send(
         &self,
         request: Request<'_>,
         cancel: &AtomicBool,
         verb: PCWSTR,
         local_port: Option<u16>,
+    ) -> Result<Response, Failure> {
+        self.send_with_extra_headers(request, cancel, verb, local_port, None)
+    }
+
+    fn send_with_extra_headers(
+        &self,
+        request: Request<'_>,
+        cancel: &AtomicBool,
+        verb: PCWSTR,
+        local_port: Option<u16>,
+        extra_headers: Option<&str>,
     ) -> Result<Response, Failure> {
         check_cancel(cancel)?;
         let host = HSTRING::from(request.host);
@@ -274,15 +316,17 @@ impl Client {
             .map_err(Failure::from_windows)?;
         handle.option(WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT, timeout as u32)?;
 
-        let headers: Vec<u16> = if local && request.upload.is_some() {
+        let mut header_text = String::from(if local && request.upload.is_some() {
             "Cache-Control: no-cache, no-store\r\nContent-Type: application/json\r\n"
         } else if request.upload.is_some() {
             "Cache-Control: no-cache, no-store\r\nContent-Type: application/octet-stream\r\n"
         } else {
             "Cache-Control: no-cache, no-store\r\n"
+        });
+        if let Some(extra) = extra_headers {
+            header_text.push_str(extra);
         }
-        .encode_utf16()
-        .collect();
+        let headers: Vec<u16> = header_text.encode_utf16().collect();
         let upload = request.upload.unwrap_or_default();
         let sent = u32::try_from(upload.len()).map_err(|_| Failure::InvalidResponse)?;
         let pointer = (!upload.is_empty()).then(|| upload.as_ptr().cast());

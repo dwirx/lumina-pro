@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
+use rayon::prelude::*;
+
 use crate::types::{CleanerError, FileSearchItem};
 
 use super::DiskTree;
@@ -185,35 +187,80 @@ fn exact(
         }
         let mut partial: HashMap<blake3::Hash, Vec<Candidate>> = HashMap::new();
         let mut identities = HashSet::new();
-        let ids = std::iter::once(start).chain(std::iter::from_fn(|| {
-            sorted
-                .next_if(|(_, next)| *next == size)
-                .map(|(index, _)| index)
-        }));
-        for index in ids {
+        let ids: Vec<usize> = std::iter::once(start)
+            .chain(std::iter::from_fn(|| {
+                sorted
+                    .next_if(|(_, next)| *next == size)
+                    .map(|(index, _)| index)
+            }))
+            .collect();
+        if ids.len() >= 4 {
+            progress(Progress {
+                phase: "Matching file samples",
+                checked: start,
+                total,
+            });
+            let opened: Vec<(usize, Option<(Stamp, blake3::Hash)>)> = ids
+                .into_par_iter()
+                .map(|index| {
+                    if stopped(stop) {
+                        return (index, None);
+                    }
+                    let entry = tree.indexed_file(index);
+                    let Ok((mut file, stamp)) = open_regular(&entry.path, size) else {
+                        return (index, None);
+                    };
+                    let mut local_buf = vec![0u8; BLOCK];
+                    match hash_sample(&mut file, size, &mut local_buf, stop) {
+                        Ok(hash) => (index, Some((stamp, hash))),
+                        Err(_) => (index, None),
+                    }
+                })
+                .collect();
             if stopped(stop) {
                 return result;
             }
-            progress(Progress {
-                phase: "Matching file samples",
-                checked: index,
-                total,
-            });
-            let entry = tree.indexed_file(index);
-            let Some((mut file, stamp)) = open_regular(&entry.path, size).ok() else {
-                result.skipped += 1;
-                continue;
-            };
-            if !identities.insert(stamp.identity) {
-                result.aliases += 1;
-                continue;
+            for (index, outcome) in opened {
+                match outcome {
+                    Some((stamp, hash)) => {
+                        if !identities.insert(stamp.identity) {
+                            result.aliases += 1;
+                            continue;
+                        }
+                        partial
+                            .entry(hash)
+                            .or_default()
+                            .push(Candidate { index, stamp });
+                    }
+                    None => result.skipped += 1,
+                }
             }
-            match hash_sample(&mut file, size, &mut buffer, stop) {
-                Ok(hash) => partial
-                    .entry(hash)
-                    .or_default()
-                    .push(Candidate { index, stamp }),
-                Err(_) => result.skipped += 1,
+        } else {
+            for index in ids {
+                if stopped(stop) {
+                    return result;
+                }
+                progress(Progress {
+                    phase: "Matching file samples",
+                    checked: index,
+                    total,
+                });
+                let entry = tree.indexed_file(index);
+                let Some((mut file, stamp)) = open_regular(&entry.path, size).ok() else {
+                    result.skipped += 1;
+                    continue;
+                };
+                if !identities.insert(stamp.identity) {
+                    result.aliases += 1;
+                    continue;
+                }
+                match hash_sample(&mut file, size, &mut buffer, stop) {
+                    Ok(hash) => partial
+                        .entry(hash)
+                        .or_default()
+                        .push(Candidate { index, stamp }),
+                    Err(_) => result.skipped += 1,
+                }
             }
         }
 
@@ -295,8 +342,19 @@ fn group_order(left: &Group, right: &Group) -> std::cmp::Ordering {
     right
         .possible_bytes
         .cmp(&left.possible_bytes)
-        .then_with(|| right.members[0].bytes.cmp(&left.members[0].bytes))
-        .then_with(|| left.members[0].path.cmp(&right.members[0].path))
+        .then_with(|| {
+            right
+                .members
+                .first()
+                .map(|m| m.bytes)
+                .cmp(&left.members.first().map(|m| m.bytes))
+        })
+        .then_with(|| {
+            left.members
+                .first()
+                .map(|m| &m.path)
+                .cmp(&right.members.first().map(|m| &m.path))
+        })
 }
 
 fn hash_sample(

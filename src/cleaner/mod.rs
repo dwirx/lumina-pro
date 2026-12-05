@@ -36,5 +36,7 @@ pub use drives::{
 };
 pub use scanner::{scan_disk_tree, DiskTree};
 pub use targets::{
-    clean_categories, open_windows_disk_cleanup, scan_clean_categories, supported_cache_locations,
+    clean_categories, clean_categories_detailed, open_windows_disk_cleanup,
+    recommended_one_click_ids, run_one_click_clean, scan_clean_categories, scan_clean_report,
+    supported_cache_locations,
 };

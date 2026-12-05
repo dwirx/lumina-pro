@@ -54,7 +54,7 @@ impl FinderPanel {
     fn options(&self) -> Options {
         Options {
             mode: self.mode,
-            minimum_bytes: self.min_mb * 1024 * 1024,
+            minimum_bytes: self.min_mb.saturating_mul(1024 * 1024),
             age_days: self.age_days,
         }
     }

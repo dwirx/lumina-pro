@@ -3,6 +3,8 @@
 //! Uses an RAII guard around `PHYSICAL_MONITOR` handles so `DestroyPhysicalMonitors`
 //! is always called on every exit path (no handle leaks).
 
+use std::collections::HashSet;
+
 use crate::types::BrightnessError;
 
 /// Metadata for a DDC/CI-capable physical monitor attached to a GDI display device.
@@ -151,11 +153,17 @@ mod platform {
         entries
     }
 
-    /// Probes all connected Windows displays for DDC/CI brightness support.
-    pub fn enumerate_ddcci_monitors() -> Vec<DdcMonitor> {
+    /// Probes connected Windows displays for DDC/CI brightness support, skipping any GDI
+    /// `device_name` (lowercased) already handled by WMI to avoid unnecessary I2C timeouts.
+    pub fn enumerate_ddcci_monitors(skip_devices_lower: &HashSet<String>) -> Vec<DdcMonitor> {
         let mut result = Vec::new();
 
         for entry in enumerate_hmonitors() {
+            if !skip_devices_lower.is_empty()
+                && skip_devices_lower.contains(&entry.device_name.to_ascii_lowercase())
+            {
+                continue;
+            }
             let Ok(guard) = PhysicalMonitorsGuard::from_hmonitor(entry.hmonitor) else {
                 continue;
             };
@@ -260,7 +268,7 @@ mod platform {
 mod platform {
     use super::*;
 
-    pub fn enumerate_ddcci_monitors() -> Vec<DdcMonitor> {
+    pub fn enumerate_ddcci_monitors(_skip_devices_lower: &HashSet<String>) -> Vec<DdcMonitor> {
         Vec::new()
     }
 
@@ -281,8 +289,15 @@ mod platform {
 }
 
 /// Enumerates all monitors supporting DDC/CI brightness control.
+#[allow(dead_code)]
 pub fn enumerate_monitors() -> Vec<DdcMonitor> {
-    platform::enumerate_ddcci_monitors()
+    platform::enumerate_ddcci_monitors(&HashSet::new())
+}
+
+/// Enumerates monitors supporting DDC/CI brightness control, excluding GDI device names
+/// (ASCII-lowercased) that are already bound to another hardware backend such as WMI.
+pub fn enumerate_monitors_excluding(skip_devices_lower: &HashSet<String>) -> Vec<DdcMonitor> {
+    platform::enumerate_ddcci_monitors(skip_devices_lower)
 }
 
 /// Sets brightness (`0..=100`) on a DDC/CI monitor.

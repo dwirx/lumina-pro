@@ -1,6 +1,6 @@
 [package]
-name = "win-brightness"
-version = "0.2.0-beta.12"
+name = "lumina-pro"
+version = "0.2.0-beta.13"
 edition = "2021"
 description = "Windows brightness, volume, disk cleanup and analysis, and live system monitoring"
 
@@ -43,6 +43,7 @@ windows = { version = "0.58", features = [
     "Win32_System_Diagnostics_Etw",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_IO",
+    "Win32_System_JobObjects",
     "Win32_System_Ioctl",
     "Win32_System_LibraryLoader",
     "Win32_System_Ole",

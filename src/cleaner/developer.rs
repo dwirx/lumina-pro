@@ -1,7 +1,10 @@
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
-use super::cache_catalog::{child_directories, editor_cache_paths, is_plain_path, EDITOR_ROOTS};
+use super::cache_catalog::{
+    child_directories, editor_cache_paths, is_plain_dir, is_plain_path, EDITOR_ROOTS,
+};
 use super::targets::env_path;
 
 pub(super) struct DeveloperCache {
@@ -17,8 +20,9 @@ pub(super) fn discover(
     local: Option<&Path>,
     roaming: Option<&Path>,
     home: Option<&Path>,
+    cancel: Option<&AtomicBool>,
 ) -> Vec<DeveloperCache> {
-    discover_caches(local, roaming, home, false)
+    discover_caches(local, roaming, home, false, cancel)
 }
 
 pub(super) fn storage_roots(
@@ -26,7 +30,7 @@ pub(super) fn storage_roots(
     roaming: Option<&Path>,
     home: Option<&Path>,
 ) -> Vec<DeveloperCache> {
-    discover_caches(local, roaming, home, true)
+    discover_caches(local, roaming, home, true, None)
 }
 
 fn discover_caches(
@@ -34,6 +38,7 @@ fn discover_caches(
     roaming: Option<&Path>,
     home: Option<&Path>,
     roots_only: bool,
+    cancel: Option<&AtomicBool>,
 ) -> Vec<DeveloperCache> {
     let mut categories = Vec::new();
     let mut add = |id, name, description, roots: &[(Option<&Path>, &[&str])]| {
@@ -47,7 +52,7 @@ fn discover_caches(
                     base.iter()
                         .flat_map(move |base| leaves.iter().map(move |leaf| base.join(leaf)))
                 })
-                .filter(|path| is_plain_path(path) && path.is_dir())
+                .filter(|path| is_plain_dir(path))
                 .collect(),
         });
     };
@@ -164,11 +169,26 @@ fn discover_caches(
     add(
         "dev-nuget",
         ".NET NuGet HTTP Cache",
-        "NuGet HTTP responses and legacy download cache.",
+        "NuGet HTTP responses, plugin operation cache and legacy download cache.",
         &[(
             local,
-            &[r"NuGet\v3-cache", r"NuGet\Cache", r"NuGet\http-cache"],
+            &[
+                r"NuGet\v3-cache",
+                r"NuGet\Cache",
+                r"NuGet\http-cache",
+                r"NuGet\plugins-cache",
+            ],
         )],
+    );
+    let java_low = home.map(|home| home.join(r"AppData\LocalLow"));
+    add(
+        "dev-java",
+        "Java Deployment Cache & Crash Logs",
+        "Cached Java Web Start resources and old JVM crash reports. Java re-downloads cached applications.",
+        &[
+            (local, &[r"Sun\Java\Deployment\cache"]),
+            (java_low.as_deref(), &[r"Sun\Java\Deployment\cache"]),
+        ],
     );
     add("dev-conda", "Conda Downloaded Archives", "Cached .conda and .tar.bz2 packages older than 30 days. Extracted packages can be referenced by environments.", &[]);
     add("dev-maven", "Maven Download Remnants", "Failed download markers and partial transfers older than 30 days.", &[]);
@@ -262,6 +282,9 @@ fn discover_caches(
         }
     }
     append("dev-pnpm", pnpm_store_paths(local));
+    if let Some(home) = home {
+        append("dev-java", old_jvm_crash_logs(home));
+    }
     let conda_roots: Vec<_> = std::env::var_os("CONDA_PKGS_DIRS")
         .map_or_else(Vec::new, |paths| std::env::split_paths(&paths).collect())
         .into_iter()
@@ -285,18 +308,38 @@ fn discover_caches(
                 is_old_conda_archive(&path, &metadata).then_some(path)
             }).collect());
         if let Some(root) = maven_root {
-            append("dev-maven", walkdir::WalkDir::new(root).follow_links(false).max_depth(32)
-                .into_iter()
-                .filter_entry(|entry| !entry.file_type().is_dir() || std::fs::symlink_metadata(entry.path()).is_ok_and(|meta| !super::is_reparse(&meta)))
-                .take(100_000)
-                .flatten()
-                .filter_map(|entry| {
-                    if !entry.file_type().is_file() {
-                        return None;
-                    }
-                    let metadata = std::fs::symlink_metadata(entry.path()).ok()?;
-                    is_old_maven_remnant(entry.path(), &metadata).then(|| entry.into_path())
-                }).collect());
+            if !cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                append(
+                    "dev-maven",
+                    walkdir::WalkDir::new(root)
+                        .follow_links(false)
+                        .max_depth(32)
+                        .into_iter()
+                        .filter_entry(|entry| {
+                            !cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+                                && (!entry.file_type().is_dir()
+                                    || entry
+                                        .metadata()
+                                        .is_ok_and(|meta| !super::is_reparse(&meta)))
+                        })
+                        .take(100_000)
+                        .flatten()
+                        .filter_map(|entry| {
+                            if cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+                                || !entry.file_type().is_file()
+                            {
+                                return None;
+                            }
+                            let metadata = entry.metadata().ok()?;
+                            if super::is_reparse(&metadata) {
+                                return None;
+                            }
+                            is_old_maven_remnant(entry.path(), &metadata)
+                                .then(|| entry.into_path())
+                        })
+                        .collect(),
+                );
+            }
         }
     }
     if let Some(roaming) = roaming {
@@ -337,6 +380,10 @@ fn discover_caches(
                     .collect(),
             );
         }
+        let roslyn = local.join(r"Microsoft\VisualStudio\Roslyn\Cache");
+        if is_plain_path(&roslyn) && roslyn.is_dir() {
+            append("dev-visual-studio", vec![roslyn]);
+        }
     }
     let cloud = env_path("CLOUDSDK_CONFIG").or_else(|| roaming.map(|p| p.join("gcloud")));
     if let Some(cloud) = cloud {
@@ -364,6 +411,25 @@ pub(super) fn is_old_maven_remnant(path: &Path, meta: &std::fs::Metadata) -> boo
         || old_file_metadata(path, meta, "part", 30)
 }
 
+/// JVM fatal-error reports written to the working directory. Keep recent ones for diagnosis.
+fn old_jvm_crash_logs(home: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(home)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| {
+                    (name.starts_with("hs_err_pid") || name.starts_with("replay_pid"))
+                        && name.ends_with(".log")
+                })
+        })
+        .filter(|path| still_old(path, "log", 30))
+        .collect()
+}
+
 fn pnpm_store_paths(local: Option<&Path>) -> Vec<PathBuf> {
     let mut stores: Vec<_> = [
         local.map(|p| p.join(r"pnpm\store")),
@@ -376,9 +442,9 @@ fn pnpm_store_paths(local: Option<&Path>) -> Vec<PathBuf> {
     .collect();
     #[cfg(windows)]
     stores.extend(
-        super::drives::list_fixed_drives()
+        super::drives::list_fixed_drive_roots()
             .into_iter()
-            .map(|drive| PathBuf::from(drive.root).join(".pnpm-store")),
+            .map(|root| PathBuf::from(root).join(".pnpm-store")),
     );
     // Leave the global virtual store, which installed projects can reference via symlinks.
     stores
@@ -454,5 +520,5 @@ pub(super) fn old_file_metadata(
             .modified()
             .ok()
             .and_then(|modified| SystemTime::now().duration_since(modified).ok())
-            .is_some_and(|elapsed| elapsed >= Duration::from_secs(days * 24 * 3600))
+            .is_some_and(|elapsed| elapsed >= Duration::from_secs(days.saturating_mul(24 * 3600)))
 }

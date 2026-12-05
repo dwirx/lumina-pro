@@ -2098,16 +2098,16 @@ impl eframe::App for BrightnessApp {
         for event in menu_events {
             match event {
                 BrandMenuEvent::ToggleKeepScreenOn => {
-                    self.status_tab.toggle_keep_screen_on();
-                    let next = !self.status_tab.is_keep_screen_on();
-                    self.show_toast(
-                        if next {
-                            "Keep Screen On enabled"
-                        } else {
-                            "Keep Screen On disabled"
-                        },
-                        ToastKind::Info,
-                    );
+                    if let Some(next) = self.status_tab.toggle_keep_screen_on() {
+                        self.show_toast(
+                            if next {
+                                "Keep Screen On enabled"
+                            } else {
+                                "Keep Screen On disabled"
+                            },
+                            ToastKind::Info,
+                        );
+                    }
                 }
                 BrandMenuEvent::StartCleanScreen => {
                     self.status_tab.start_clean_screen();
@@ -2151,7 +2151,7 @@ impl eframe::App for BrightnessApp {
         }
 
         if self.is_refreshing {
-            ctx.request_repaint();
+            ctx.request_repaint_after(Duration::from_millis(50));
         } else {
             if let Some(toast) = &self.toast {
                 let remaining = toast.expires_at.saturating_duration_since(Instant::now());

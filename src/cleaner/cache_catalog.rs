@@ -445,8 +445,50 @@ fn extend_existing(base: &Path, leaves: &[&str], output: &mut Vec<PathBuf>) {
             leaves
                 .iter()
                 .map(|leaf| base.join(leaf))
-                .filter(|path| is_plain_dir(path)),
+                .filter(|path| is_plain_dir_under_verified_base(base, path)),
         );
+    }
+}
+
+/// Faster check when `base` has already passed [`is_plain_dir`]: only inspects `path`
+/// and any intermediate directories strictly below `base` (never re-checking ancestors of `base`).
+fn is_plain_dir_under_verified_base(base: &Path, path: &Path) -> bool {
+    if !is_local_absolute(path) {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+        };
+        let Some(leaf_attrs) = windows_file_attrs(path) else {
+            return false;
+        };
+        if (leaf_attrs & FILE_ATTRIBUTE_DIRECTORY.0) == 0
+            || (leaf_attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
+        {
+            return false;
+        }
+        for ancestor in path.ancestors().skip(1) {
+            if ancestor == base {
+                return true;
+            }
+            if !ancestor.has_root() {
+                break;
+            }
+            let Some(attrs) = windows_file_attrs(ancestor) else {
+                return false;
+            };
+            if attrs & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+                return false;
+            }
+        }
+        true
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = base;
+        is_plain_dir(path)
     }
 }
 
@@ -457,29 +499,149 @@ pub(super) fn child_directories(root: &Path) -> impl Iterator<Item = PathBuf> {
     entries.into_iter().flatten().filter_map(|entry| {
         let entry = entry.ok()?;
         let path = entry.path();
-        std::fs::symlink_metadata(&path)
-            .is_ok_and(|meta| meta.is_dir() && !is_reparse(&meta))
-            .then_some(path)
+        #[cfg(windows)]
+        {
+            use windows::Win32::Storage::FileSystem::{
+                FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+            };
+            // On Windows, DirEntry::metadata uses WIN32_FIND_DATAW (does not follow symlinks).
+            use std::os::windows::fs::MetadataExt;
+            let meta = entry.metadata().ok()?;
+            let attrs = meta.file_attributes();
+            ((attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0
+                && (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) == 0)
+                .then_some(path)
+        }
+        #[cfg(not(windows))]
+        {
+            std::fs::symlink_metadata(&path)
+                .is_ok_and(|meta| meta.is_dir() && !is_reparse(&meta))
+                .then_some(path)
+        }
     })
 }
 
-fn is_plain_dir(path: &Path) -> bool {
-    is_plain_path(path) && path.is_dir()
+pub(super) fn is_plain_dir(path: &Path) -> bool {
+    if !is_local_absolute(path) {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+        };
+        let Some(leaf_attrs) = windows_file_attrs(path) else {
+            return false;
+        };
+        if (leaf_attrs & FILE_ATTRIBUTE_DIRECTORY.0) == 0
+            || (leaf_attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
+        {
+            return false;
+        }
+        for ancestor in path.ancestors().skip(1) {
+            if !ancestor.has_root() {
+                break;
+            }
+            let Some(attrs) = windows_file_attrs(ancestor) else {
+                return false;
+            };
+            if attrs & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+                return false;
+            }
+        }
+        true
+    }
+    #[cfg(not(windows))]
+    {
+        is_plain_path(path) && path.is_dir()
+    }
+}
+
+#[cfg(windows)]
+fn windows_file_attrs(path: &Path) -> Option<u32> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::{GetFileAttributesW, INVALID_FILE_ATTRIBUTES};
+
+    const PREFIX: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+    let mut stack = [0u16; 320];
+    let mut len = 0usize;
+    let mut overflow = Vec::<u16>::new();
+
+    let mut push = |unit: u16| {
+        if overflow.is_empty() && len < stack.len() {
+            stack[len] = unit;
+            len += 1;
+        } else {
+            if overflow.is_empty() {
+                overflow.reserve(len + 64);
+                overflow.extend_from_slice(&stack[..len]);
+            }
+            overflow.push(unit);
+        }
+    };
+
+    let mut raw = path.as_os_str().encode_wide();
+    let mut head = [0u16; 4];
+    let mut head_len = 0usize;
+    while head_len < 4 {
+        if let Some(u) = raw.next() {
+            head[head_len] = if u == b'/' as u16 { b'\\' as u16 } else { u };
+            head_len += 1;
+        } else {
+            break;
+        }
+    }
+    if !(head_len == 4 && head == PREFIX) {
+        for &p in &PREFIX {
+            push(p);
+        }
+    }
+    for &u in &head[..head_len] {
+        push(u);
+    }
+    for u in raw {
+        push(if u == b'/' as u16 { b'\\' as u16 } else { u });
+    }
+    push(0);
+
+    let ptr = if overflow.is_empty() {
+        stack.as_ptr()
+    } else {
+        overflow.as_ptr()
+    };
+    let attrs = unsafe { GetFileAttributesW(PCWSTR(ptr)) };
+    (attrs != INVALID_FILE_ATTRIBUTES).then_some(attrs)
 }
 
 /// Reject roots outside local volumes and paths whose target or ancestors are redirected.
+/// Checks leaf-first without heap allocation for fast rejection of missing or reparse paths.
 pub(crate) fn is_plain_path(path: &Path) -> bool {
     if !is_local_absolute(path) {
         return false;
     }
-    let parents: Vec<_> = path
-        .ancestors()
-        .filter(|ancestor| ancestor.has_root())
-        .collect();
-    parents
-        .into_iter()
-        .rev()
-        .all(|ancestor| std::fs::symlink_metadata(ancestor).is_ok_and(|meta| !is_reparse(&meta)))
+    #[cfg(windows)]
+    {
+        use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        for ancestor in path.ancestors() {
+            if !ancestor.has_root() {
+                break;
+            }
+            let Some(attrs) = windows_file_attrs(ancestor) else {
+                return false;
+            };
+            if attrs & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+                return false;
+            }
+        }
+        true
+    }
+    #[cfg(not(windows))]
+    {
+        path.ancestors()
+            .take_while(|ancestor| ancestor.has_root())
+            .all(|ancestor| std::fs::symlink_metadata(ancestor).is_ok_and(|meta| !is_reparse(&meta)))
+    }
 }
 
 pub(crate) fn is_local_absolute(path: &Path) -> bool {

@@ -143,6 +143,7 @@ mod windows_status {
         counters: Option<PerformanceCounters>,
         last_network: Option<NetworkSample>,
         process_identities: HashSet<(u32, u64)>,
+        process_identities_scratch: HashSet<(u32, u64)>,
     }
 
     impl DashboardSampler {
@@ -158,6 +159,7 @@ mod windows_status {
                 counters: PerformanceCounters::new(),
                 last_network: None,
                 process_identities: HashSet::new(),
+                process_identities_scratch: HashSet::new(),
             }
         }
 
@@ -221,7 +223,9 @@ mod windows_status {
                 .refresh_processes_specifics(ProcessesToUpdate::All, true, refresh_kind);
 
             let logical_cpus = self.system.cpus().len().max(1) as f32;
-            let mut identities = HashSet::with_capacity(self.system.processes().len());
+            self.process_identities_scratch.clear();
+            let prev = &self.process_identities;
+            let next = &mut self.process_identities_scratch;
             let processes = self
                 .system
                 .processes()
@@ -234,8 +238,8 @@ mod windows_status {
                     let cpu = process.cpu_usage() / logical_cpus;
                     let cpu_percent = started_at.and_then(|start| {
                         let identity = (pid, start);
-                        identities.insert(identity);
-                        (self.process_identities.contains(&identity) && cpu.is_finite())
+                        next.insert(identity);
+                        (prev.contains(&identity) && cpu.is_finite())
                             .then_some(cpu.clamp(0.0, 100.0))
                     });
 
@@ -250,7 +254,10 @@ mod windows_status {
                     }
                 })
                 .collect();
-            self.process_identities = identities;
+            std::mem::swap(
+                &mut self.process_identities,
+                &mut self.process_identities_scratch,
+            );
             processes
         }
     }
@@ -304,6 +311,8 @@ mod windows_status {
         disk_read: Option<isize>,
         disk_write: Option<isize>,
         gpu_buffer: Vec<PDH_FMT_COUNTERVALUE_ITEM_W>,
+        gpu_engines: HashMap<String, f64>,
+        gpu_name_buf: String,
     }
 
     impl PerformanceCounters {
@@ -316,6 +325,8 @@ mod windows_status {
                 disk_write: query.add_counter(w!(r"\PhysicalDisk(_Total)\Disk Write Bytes/sec")),
                 query,
                 gpu_buffer: Vec::new(),
+                gpu_engines: HashMap::new(),
+                gpu_name_buf: String::with_capacity(128),
             })
         }
 
@@ -368,17 +379,29 @@ mod windows_status {
                 return None;
             }
 
-            let mut engines = HashMap::new();
+            self.gpu_engines.clear();
             for item in self.gpu_buffer.get(..item_count as usize)? {
                 let Some(value) = valid_counter_value(item.FmtValue) else {
                     continue;
                 };
                 if !item.szName.is_null() {
-                    // PDH writes terminated names into the caller's buffer.
-                    if let Ok(instance) = unsafe { item.szName.to_string() } {
-                        let instance = instance.split('#').next().unwrap_or(&instance);
-                        if let Some((_, engine)) = instance.split_once("_luid_") {
-                            *engines.entry(engine.to_owned()).or_insert(0.0) += value;
+                    // PDH writes NUL-terminated UTF-16 names into the caller's buffer.
+                    self.gpu_name_buf.clear();
+                    let wide = unsafe { item.szName.as_wide() };
+                    self.gpu_name_buf
+                        .extend(std::char::decode_utf16(wide.iter().copied()).map(|r| {
+                            r.unwrap_or(char::REPLACEMENT_CHARACTER)
+                        }));
+                    let instance = self
+                        .gpu_name_buf
+                        .split('#')
+                        .next()
+                        .unwrap_or(&self.gpu_name_buf);
+                    if let Some((_, engine)) = instance.split_once("_luid_") {
+                        if let Some(slot) = self.gpu_engines.get_mut(engine) {
+                            *slot += value;
+                        } else {
+                            self.gpu_engines.insert(engine.to_owned(), value);
                         }
                     }
                 }
@@ -386,7 +409,7 @@ mod windows_status {
 
             // Report the busiest GPU engine across all adapters, summing each engine's
             // process utilization. This matches the approach used by Task Manager.
-            engines.into_values().reduce(f64::max).map(percent)
+            self.gpu_engines.values().copied().reduce(f64::max).map(percent)
         }
     }
 
@@ -451,6 +474,9 @@ mod windows_status {
     }
 
     fn bytes(value: f64) -> u64 {
+        if !value.is_finite() || value <= 0.0 {
+            return 0;
+        }
         value.round() as u64
     }
 
@@ -478,9 +504,8 @@ mod windows_status {
                     (*table).NumEntries as usize,
                 )
             };
-            let mut names = HashMap::new();
-            let mut hardware = HashMap::new();
-            let mut virtual_adapters = HashMap::new();
+            let mut hardware: Vec<(GUID, (u64, u64), String)> = Vec::new();
+            let mut virtual_adapters: Vec<(GUID, (u64, u64), String)> = Vec::new();
             for row in rows {
                 let flags = row.InterfaceAndOperStatusFlags._bitfield;
                 if row.OperStatus != IfOperStatusUp
@@ -489,31 +514,38 @@ mod windows_status {
                 {
                     continue;
                 }
+                let is_hw = flags & HARDWARE_INTERFACE != 0;
+                if !is_hw && (!hardware.is_empty() || row.Type == IF_TYPE_TUNNEL) {
+                    continue;
+                }
                 let end = row
                     .Alias
                     .iter()
                     .position(|v| *v == 0)
                     .unwrap_or(row.Alias.len());
-                names.insert(
-                    row.InterfaceGuid,
-                    String::from_utf16_lossy(&row.Alias[..end]),
-                );
+                let alias = String::from_utf16_lossy(&row.Alias[..end]);
                 let octets = (row.InOctets, row.OutOctets);
-                if flags & HARDWARE_INTERFACE != 0 {
-                    hardware.insert(row.InterfaceGuid, octets);
-                } else if row.Type != IF_TYPE_TUNNEL {
-                    virtual_adapters.insert(row.InterfaceGuid, octets);
+                if is_hw {
+                    hardware.push((row.InterfaceGuid, octets, alias));
+                } else {
+                    virtual_adapters.push((row.InterfaceGuid, octets, alias));
                 }
             }
             unsafe { FreeMibTable(table.cast()) };
             // Prefer physical links so traffic traversing a VPN or vSwitch is counted once.
-            let octets = if hardware.is_empty() {
+            let chosen = if hardware.is_empty() {
                 virtual_adapters
             } else {
                 hardware
             };
-            let mut names: Vec<_> = octets.keys().filter_map(|id| names.remove(id)).collect();
-            names.sort();
+            let mut octets = HashMap::with_capacity(chosen.len());
+            let mut names = Vec::with_capacity(chosen.len());
+            for (guid, counts, alias) in chosen {
+                if octets.insert(guid, counts).is_none() {
+                    names.push(alias);
+                }
+            }
+            names.sort_unstable();
             Some(Self {
                 time,
                 octets,

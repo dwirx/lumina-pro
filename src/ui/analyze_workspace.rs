@@ -14,7 +14,7 @@ use super::{
     WizTreeSubTab, WizTreeViewState,
 };
 use crate::types::{format_bytes, DiskEntry, FileCategory, FileSearchItem};
-use crate::ui::treemap::{compute_squarified_treemap, file_category_color, TreemapItem};
+use crate::ui::treemap::{compute_squarified_treemap_cached, file_category_color, TreemapItem};
 
 const MAP_ITEMS: usize = 9;
 const ROW_HEIGHT: f32 = 40.0;
@@ -442,7 +442,7 @@ fn drive_map(
             is_extension_bucket: false,
         });
     }
-    let blocks = compute_squarified_treemap(&map_items, rect.shrink(2.0));
+    let blocks = compute_squarified_treemap_cached(ui, "overview_drive_map", &map_items, rect.shrink(2.0));
     if blocks.is_empty() {
         ui.painter().text(
             rect.center(),
@@ -452,7 +452,7 @@ fn drive_map(
             theme::TEXT_MUTED,
         );
     }
-    for block in blocks {
+    for block in blocks.iter() {
         let group = block.item.path.as_os_str().is_empty();
         let item = Item {
             name: &block.item.name,
@@ -795,16 +795,18 @@ fn handle_item(
     if menu.is_none() {
         response
             .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text(format!(
-                "{}\n{} · {}",
-                item.path.display(),
-                format_bytes(item.bytes),
-                if item.folder {
-                    "Click to browse"
-                } else {
-                    "Click to inspect"
-                }
-            ));
+            .on_hover_ui(|ui| {
+                ui.label(format!(
+                    "{}\n{} · {}",
+                    item.path.display(),
+                    format_bytes(item.bytes),
+                    if item.folder {
+                        "Click to browse"
+                    } else {
+                        "Click to inspect"
+                    }
+                ));
+            });
     } else {
         ui.ctx().set_cursor_icon(CursorIcon::Default);
     }

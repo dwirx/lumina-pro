@@ -1,32 +1,180 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 
-use egui::{Context, ScrollArea, Ui};
+use egui::{
+    Align, Align2, Color32, ComboBox, Context, Frame, Layout, Margin, RichText, Rounding,
+    ScrollArea, Sense, Stroke, TextEdit, Ui, Vec2,
+};
 
 use crate::backend::local_storage::{Kind, LocalStorage};
-use crate::cleaner::{open_in_explorer, project};
-use crate::types::{format_bytes, CleanerError};
+use crate::cleaner::project::{
+    self, ProjectEcosystem, ProjectPurgeProgress, ProjectPurgeResult, ProjectScan,
+    ProjectScanProgress, PurgeMode,
+};
+use crate::cleaner::open_in_explorer;
+use crate::types::{format_bytes, CleanerError, SkippedItemReason};
 
-#[derive(Default)]
-pub struct ProjectPurge {
-    pub(super) storage: Option<LocalStorage>,
-    path: String,
-    scan: Option<project::ProjectScan>,
-    selected: HashSet<PathBuf>,
-    job: Option<mpsc::Receiver<Result<Completed, CleanerError>>>,
-    cancel: Option<Arc<AtomicBool>>,
-    confirming: bool,
-    message: Option<String>,
-    failures: Vec<String>,
+use super::theme::{self, ActionStyle};
+
+const DEFAULT_STALE_DAYS: u64 = 30;
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum StaleFilter {
+    #[default]
+    All,
+    Days14,
+    Days30,
+    Days90,
+}
+
+impl StaleFilter {
+    const ALL: [Self; 4] = [Self::All, Self::Days14, Self::Days30, Self::Days90];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "All ages",
+            Self::Days14 => "> 14 days",
+            Self::Days30 => "> 30 days",
+            Self::Days90 => "> 90 days",
+        }
+    }
+
+    fn min_days(self) -> u64 {
+        match self {
+            Self::All => 0,
+            Self::Days14 => 14,
+            Self::Days30 => 30,
+            Self::Days90 => 90,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum SortMode {
+    #[default]
+    LargestFirst,
+    OldestFirst,
+    NameAsc,
+}
+
+impl SortMode {
+    const ALL: [Self; 3] = [Self::LargestFirst, Self::OldestFirst, Self::NameAsc];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::LargestFirst => "Largest first",
+            Self::OldestFirst => "Oldest / stale",
+            Self::NameAsc => "Name (A–Z)",
+        }
+    }
 }
 
 enum Completed {
     Folder(Option<PathBuf>),
-    Scan(project::ProjectScan),
-    Recycled(Vec<(PathBuf, Result<(), CleanerError>)>),
+    Scan(ProjectScan),
+    Purged(ProjectPurgeResult),
+}
+
+enum JobKind {
+    Folder,
+    Scan {
+        cancel: Arc<AtomicBool>,
+        progress: Arc<Mutex<ProjectScanProgress>>,
+    },
+    Purge {
+        mode: PurgeMode,
+        cancel: Arc<AtomicBool>,
+        progress: Arc<Mutex<ProjectPurgeProgress>>,
+    },
+}
+
+struct ActiveJob {
+    rx: mpsc::Receiver<Result<Completed, CleanerError>>,
+    kind: JobKind,
+}
+
+#[derive(Clone)]
+struct FilteredProject {
+    project_idx: usize,
+    visible_artifact_indices: Vec<usize>,
+    visible_bytes: u64,
+    visible_files: u64,
+    max_stale_days: u64,
+}
+
+#[derive(Clone)]
+struct PostPurgeBanner {
+    result: ProjectPurgeResult,
+    expanded: bool,
+}
+
+pub struct ProjectPurge {
+    pub(super) storage: Option<LocalStorage>,
+    path: String,
+    discovered_roots: Option<Vec<PathBuf>>,
+    roots_rx: Option<mpsc::Receiver<Vec<PathBuf>>>,
+    scan: Option<ProjectScan>,
+    scan_generation: u64,
+    selected: HashSet<PathBuf>,
+    expanded_projects: HashSet<PathBuf>,
+    ecosystem_filter: Option<ProjectEcosystem>,
+    stale_filter: StaleFilter,
+    sort_mode: SortMode,
+    search: String,
+    purge_mode: PurgeMode,
+    job: Option<ActiveJob>,
+    confirming: bool,
+    message: Option<(String, bool)>,
+    last_purge: Option<PostPurgeBanner>,
+
+    // Frame-loop caches (avoid per-frame filtering, sorting & ecosystem tallying)
+    cached_view_key: (
+        u64,
+        usize,
+        Option<ProjectEcosystem>,
+        StaleFilter,
+        SortMode,
+        String,
+    ),
+    cached_projects: Vec<FilteredProject>,
+    cached_ecosystems: Vec<(ProjectEcosystem, u64, usize)>,
+}
+
+impl Default for ProjectPurge {
+    fn default() -> Self {
+        Self {
+            storage: None,
+            path: String::new(),
+            discovered_roots: None,
+            roots_rx: None,
+            scan: None,
+            scan_generation: 0,
+            selected: HashSet::new(),
+            expanded_projects: HashSet::new(),
+            ecosystem_filter: None,
+            stale_filter: StaleFilter::All,
+            sort_mode: SortMode::LargestFirst,
+            search: String::new(),
+            purge_mode: PurgeMode::RecycleBin,
+            job: None,
+            confirming: false,
+            message: None,
+            last_purge: None,
+            cached_view_key: (
+                0,
+                0,
+                None,
+                StaleFilter::All,
+                SortMode::LargestFirst,
+                String::new(),
+            ),
+            cached_projects: Vec::new(),
+            cached_ecosystems: Vec::new(),
+        }
+    }
 }
 
 impl ProjectPurge {
@@ -34,17 +182,46 @@ impl ProjectPurge {
         self.job.is_some() || self.confirming
     }
 
-    fn start(
-        &mut self,
-        ctx: &Context,
-        work: impl FnOnce() -> Result<Completed, CleanerError> + Send + 'static,
-    ) {
-        let (sender, receiver) = mpsc::channel();
-        let ctx = ctx.clone();
-        self.job = Some(receiver);
-        thread::spawn(move || {
-            let _ = sender.send(work());
-            ctx.request_repaint();
+    fn ensure_roots_loaded(&mut self, ctx: &Context) {
+        if self.discovered_roots.is_some() || self.roots_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let repaint_ctx = ctx.clone();
+        if thread::Builder::new()
+            .name("project-roots-discover".into())
+            .spawn(move || {
+                let roots = project::discover_default_roots();
+                let _ = tx.send(roots);
+                repaint_ctx.request_repaint();
+            })
+            .is_ok()
+        {
+            self.roots_rx = Some(rx);
+        } else {
+            self.discovered_roots = Some(Vec::new());
+        }
+    }
+
+    fn start_folder_picker(&mut self, ctx: &Context) {
+        if self.is_busy() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let repaint_ctx = ctx.clone();
+        if let Err(err) = thread::Builder::new()
+            .name("project-folder-picker".into())
+            .spawn(move || {
+                let _ = tx.send(project::pick_folder().map(Completed::Folder));
+                repaint_ctx.request_repaint();
+            })
+        {
+            self.message = Some((format!("Could not open folder picker: {err}"), true));
+            return;
+        }
+        self.job = Some(ActiveJob {
+            rx,
+            kind: JobKind::Folder,
         });
     }
 
@@ -53,287 +230,2344 @@ impl ProjectPurge {
             return;
         }
         self.scan = None;
+        self.scan_generation = self.scan_generation.wrapping_add(1);
         self.selected.clear();
+        self.expanded_projects.clear();
+        self.ecosystem_filter = None;
         self.message = None;
-        self.failures.clear();
+        self.last_purge = None;
+
         let root = PathBuf::from(self.path.trim());
         let cancel = Arc::new(AtomicBool::new(false));
-        self.cancel = Some(Arc::clone(&cancel));
-        self.start(ctx, move || {
-            project::scan(&root, &cancel).map(Completed::Scan)
-        });
-    }
+        let worker_cancel = Arc::clone(&cancel);
+        let progress = Arc::new(Mutex::new(ProjectScanProgress {
+            phase: "Discovering projects",
+            ..Default::default()
+        }));
+        let worker_progress = Arc::clone(&progress);
+        let (tx, rx) = mpsc::channel();
+        let repaint_ctx = ctx.clone();
 
-    pub fn show(&mut self, ui: &mut Ui, can_purge: bool) {
-        ui.add_enabled_ui(!self.is_busy(), |ui| {
-            ui.horizontal(|ui| {
-                let width = (ui.available_width() - 164.0).max(100.0);
-                let path = ui.add_sized(
-                    [width, 28.0],
-                    egui::TextEdit::singleline(&mut self.path).hint_text(r"E:\Projects\my-project"),
-                );
-                if path.changed() {
-                    self.scan = None;
-                    self.selected.clear();
-                    self.message = None;
-                    self.failures.clear();
-                }
-                if ui.button("Browse…").clicked() {
-                    self.start(ui.ctx(), || project::pick_folder().map(Completed::Folder));
-                }
-                if ui
-                    .add_enabled(!self.path.trim().is_empty(), egui::Button::new("Scan"))
-                    .clicked()
-                    || (path.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)))
-                {
-                    self.start_scan(ui.ctx());
-                }
-            });
-        });
-        ui.label("Find generated builds and dependencies inside the selected workspace.");
-        if self.job.is_some() {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                if let Some(cancel) = &self.cancel {
-                    ui.label("Scanning project folders…");
-                    if ui
-                        .add_enabled(
-                            !cancel.load(Ordering::Relaxed),
-                            egui::Button::new("Cancel scan"),
-                        )
-                        .clicked()
-                    {
-                        cancel.store(true, Ordering::Relaxed);
+        if let Err(err) = thread::Builder::new()
+            .name("project-purge-scan".into())
+            .spawn(move || {
+                let res = project::scan_with_progress(&root, &worker_cancel, |snap| {
+                    if let Ok(mut guard) = worker_progress.lock() {
+                        *guard = snap;
                     }
-                } else {
-                    ui.label("Working…");
-                }
-            });
-        }
-        if let Some(message) = &self.message {
-            ui.label(message);
-        }
-        let Some(scan) = &self.scan else { return };
-        if scan.limited {
-            ui.label("The scan reached its folder limit. Select a smaller workspace for a complete scan.");
-        }
-        if scan.artifacts.is_empty() {
-            ui.label("No supported project artifacts found.");
+                })
+                .map(Completed::Scan);
+                let _ = tx.send(res);
+                repaint_ctx.request_repaint();
+            })
+        {
+            self.message = Some((format!("Could not start scan: {err}"), true));
             return;
         }
 
-        let enabled = !self.is_busy();
-        let mut selected_bytes = 0u64;
-        ScrollArea::vertical()
-            .id_salt("project-artifacts")
-            .max_height((ui.available_height() - 65.0).max(80.0))
-            .show_rows(ui, 46.0, scan.artifacts.len(), |ui, visible| {
-                ui.add_enabled_ui(enabled, |ui| {
-                    for item in &scan.artifacts[visible] {
-                        ui.push_id(&item.path, |ui| {
-                            ui.allocate_ui_with_layout(
-                                egui::vec2(ui.available_width(), 46.0),
-                                egui::Layout::left_to_right(egui::Align::Center),
-                                |ui| {
-                                    let mut selected = self.selected.contains(&item.path);
-                                    if ui.checkbox(&mut selected, "").changed() {
-                                        if selected {
-                                            self.selected.insert(item.path.clone());
-                                        } else {
-                                            self.selected.remove(&item.path);
-                                        }
-                                    }
-                                    let width = (ui.available_width() - 64.0).max(40.0);
-                                    ui.allocate_ui_with_layout(
-                                        egui::vec2(width, 36.0),
-                                        egui::Layout::top_down(egui::Align::Min),
-                                        |ui| {
-                                            ui.set_width(width);
-                                            let relative = item
-                                                .path
-                                                .strip_prefix(Path::new(self.path.trim()))
-                                                .unwrap_or(&item.path);
-                                            ui.add(
-                                                egui::Label::new(
-                                                    egui::RichText::new(
-                                                        relative.display().to_string(),
-                                                    )
-                                                    .strong(),
-                                                )
-                                                .truncate(),
-                                            )
-                                            .on_hover_text(item.path.display().to_string());
-                                            ui.small(format!(
-                                                "{}  ·  {}  ·  {} files",
-                                                item.kind,
-                                                format_bytes(item.bytes),
-                                                item.files
-                                            ));
-                                        },
-                                    );
-                                    if ui.button("Open").clicked() {
-                                        if let Err(error) = open_in_explorer(&item.path) {
-                                            self.message = Some(error.to_string());
-                                        }
-                                    }
-                                },
-                            );
-                        });
-                    }
-                });
-            });
-        for item in &scan.artifacts {
-            if self.selected.contains(&item.path) {
-                selected_bytes = selected_bytes.saturating_add(item.bytes);
-            }
-        }
-        ui.separator();
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .add_enabled(enabled, egui::Button::new("Select all"))
-                .clicked()
-            {
-                self.selected = scan
-                    .artifacts
-                    .iter()
-                    .map(|item| item.path.clone())
-                    .collect();
-            }
-            if ui
-                .add_enabled(
-                    enabled && !self.selected.is_empty(),
-                    egui::Button::new("Clear selection"),
-                )
-                .clicked()
-            {
-                self.selected.clear();
-            }
-            ui.label(format!(
-                "{} selected · {}",
-                self.selected.len(),
-                format_bytes(selected_bytes)
-            ));
-            if ui
-                .add_enabled(
-                    enabled && can_purge && !self.selected.is_empty(),
-                    egui::Button::new("Move to Recycle Bin…"),
-                )
-                .clicked()
-            {
-                self.confirming = true;
-            }
+        self.job = Some(ActiveJob {
+            rx,
+            kind: JobKind::Scan { cancel, progress },
         });
-        if self.confirming {
-            let mut recycle = false;
-            let mut open = true;
-            egui::Window::new("Recycle selected project artifacts?")
-                .id(egui::Id::new("confirm_project_purge"))
-                .collapsible(false)
-                .resizable(false)
-                .open(&mut open)
-                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .show(ui.ctx(), |ui| {
-                    ui.label(format!(
-                        "Move {} generated folders to the Recycle Bin.",
-                        self.selected.len()
-                    ));
-                    ui.label("You may need to rebuild the project or reinstall dependencies.");
-                    ui.horizontal(|ui| {
-                        if ui.button("Cancel").clicked() {
-                            self.confirming = false;
-                        }
-                        recycle = ui
-                            .add_enabled(can_purge, egui::Button::new("Move to Recycle Bin"))
-                            .clicked();
-                    });
-                });
-            self.confirming &= open;
-            if recycle {
-                self.confirming = false;
-                self.failures.clear();
-                let root = PathBuf::from(self.path.trim());
-                let paths = scan
-                    .artifacts
-                    .iter()
-                    .filter(|item| self.selected.contains(&item.path))
-                    .map(|item| item.path.clone())
-                    .collect();
-                self.start(ui.ctx(), move || {
-                    Ok(Completed::Recycled(project::recycle(&root, paths)))
-                });
-            }
-        }
-        if !self.failures.is_empty() {
-            ui.collapsing("Skipped artifacts", |ui| {
-                for failure in &self.failures {
-                    ui.label(failure);
-                }
-            });
-        }
     }
 
-    pub(super) fn poll(&mut self) {
-        let Some(receiver) = &self.job else { return };
-        let result = match receiver.try_recv() {
+    fn start_purge(&mut self, ctx: &Context) {
+        let Some(scan) = &self.scan else { return };
+        if self.is_busy() {
+            return;
+        }
+        let root = if scan.root.as_os_str().is_empty() {
+            PathBuf::from(self.path.trim())
+        } else {
+            scan.root.clone()
+        };
+        let paths: Vec<PathBuf> = scan
+            .artifacts
+            .iter()
+            .filter(|item| self.selected.contains(&item.path))
+            .map(|item| item.path.clone())
+            .collect();
+        if paths.is_empty() {
+            return;
+        }
+
+        let mode = self.purge_mode;
+        let total = paths.len();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancel);
+        let progress = Arc::new(Mutex::new(ProjectPurgeProgress {
+            total,
+            ..Default::default()
+        }));
+        let worker_progress = Arc::clone(&progress);
+        let (tx, rx) = mpsc::channel();
+        let repaint_ctx = ctx.clone();
+
+        if let Err(err) = thread::Builder::new()
+            .name("project-purge-exec".into())
+            .spawn(move || {
+                let result = project::purge_with_progress(
+                    &root,
+                    paths,
+                    mode,
+                    &worker_cancel,
+                    |snap| {
+                        if let Ok(mut guard) = worker_progress.lock() {
+                            *guard = snap;
+                        }
+                    },
+                );
+                if result.freed_bytes > 0 {
+                    crate::backend::activity::CLEANED_BYTES
+                        .fetch_add(result.freed_bytes, Ordering::Relaxed);
+                }
+                let _ = tx.send(Ok(Completed::Purged(result)));
+                repaint_ctx.request_repaint();
+            })
+        {
+            self.message = Some((format!("Could not start purge: {err}"), true));
+            return;
+        }
+
+        self.message = None;
+        self.job = Some(ActiveJob {
+            rx,
+            kind: JobKind::Purge {
+                mode,
+                cancel,
+                progress,
+            },
+        });
+    }
+
+    fn clear_scan_state(&mut self) {
+        self.scan = None;
+        self.scan_generation = self.scan_generation.wrapping_add(1);
+        self.selected.clear();
+        self.expanded_projects.clear();
+        self.ecosystem_filter = None;
+        self.message = None;
+        self.last_purge = None;
+    }
+
+    fn ensure_view_cache(&mut self) {
+        let artifact_count = self.scan.as_ref().map_or(0, |s| s.artifacts.len());
+        let key = (
+            self.scan_generation,
+            artifact_count,
+            self.ecosystem_filter,
+            self.stale_filter,
+            self.sort_mode,
+            self.search.clone(),
+        );
+        if self.cached_view_key == key {
+            return;
+        }
+        self.cached_projects.clear();
+        self.cached_ecosystems.clear();
+
+        if let Some(scan) = &self.scan {
+            let mut eco_map: BTreeMap<ProjectEcosystem, (u64, usize)> = BTreeMap::new();
+            for art in &scan.artifacts {
+                let entry = eco_map.entry(art.ecosystem).or_insert((0, 0));
+                entry.0 = entry.0.saturating_add(art.bytes);
+                entry.1 += 1;
+            }
+            let mut eco_list: Vec<(ProjectEcosystem, u64, usize)> = eco_map
+                .into_iter()
+                .map(|(eco, (bytes, count))| (eco, bytes, count))
+                .collect();
+            eco_list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            self.cached_ecosystems = eco_list;
+
+            let min_days = self.stale_filter.min_days();
+            let query = self.search.trim().to_ascii_lowercase();
+
+            for (project_idx, proj) in scan.projects.iter().enumerate() {
+                let proj_matches_query = query.is_empty()
+                    || proj.name.to_ascii_lowercase().contains(&query)
+                    || proj.ecosystem.label().to_ascii_lowercase().contains(&query)
+                    || proj
+                        .root
+                        .to_string_lossy()
+                        .to_ascii_lowercase()
+                        .contains(&query);
+
+                let mut visible_artifact_indices = Vec::new();
+                let mut visible_bytes = 0u64;
+                let mut visible_files = 0u64;
+                let mut max_stale_days = 0u64;
+
+                for &art_idx in &proj.artifact_indices {
+                    let Some(art) = scan.artifacts.get(art_idx) else {
+                        continue;
+                    };
+                    if let Some(eco) = self.ecosystem_filter {
+                        if art.ecosystem != eco {
+                            continue;
+                        }
+                    }
+                    if art.stale_days < min_days {
+                        continue;
+                    }
+                    let art_matches = proj_matches_query
+                        || art.kind.to_ascii_lowercase().contains(&query)
+                        || art
+                            .path
+                            .to_string_lossy()
+                            .to_ascii_lowercase()
+                            .contains(&query);
+                    if !art_matches {
+                        continue;
+                    }
+                    visible_artifact_indices.push(art_idx);
+                    visible_bytes = visible_bytes.saturating_add(art.bytes);
+                    visible_files = visible_files.saturating_add(art.files);
+                    max_stale_days = max_stale_days.max(art.stale_days);
+                }
+
+                if !visible_artifact_indices.is_empty() {
+                    self.cached_projects.push(FilteredProject {
+                        project_idx,
+                        visible_artifact_indices,
+                        visible_bytes,
+                        visible_files,
+                        max_stale_days,
+                    });
+                }
+            }
+
+            let projects = &scan.projects;
+            match self.sort_mode {
+                SortMode::LargestFirst => {
+                    self.cached_projects.sort_by(|a, b| {
+                        b.visible_bytes
+                            .cmp(&a.visible_bytes)
+                            .then_with(|| projects[a.project_idx].name.cmp(&projects[b.project_idx].name))
+                    });
+                }
+                SortMode::OldestFirst => {
+                    self.cached_projects.sort_by(|a, b| {
+                        b.max_stale_days
+                            .cmp(&a.max_stale_days)
+                            .then_with(|| b.visible_bytes.cmp(&a.visible_bytes))
+                    });
+                }
+                SortMode::NameAsc => {
+                    self.cached_projects.sort_by(|a, b| {
+                        projects[a.project_idx]
+                            .name
+                            .to_ascii_lowercase()
+                            .cmp(&projects[b.project_idx].name.to_ascii_lowercase())
+                            .then_with(|| b.visible_bytes.cmp(&a.visible_bytes))
+                    });
+                }
+            }
+        }
+
+        self.cached_view_key = key;
+    }
+
+    /// Polls background scan/purge/root-discovery jobs. Returns `true` when a purge finished
+    /// and removed at least one folder (so the host can refresh drive free space).
+    pub(super) fn poll(&mut self) -> bool {
+        if let Some(rx) = &self.roots_rx {
+            match rx.try_recv() {
+                Ok(roots) => {
+                    if self.path.trim().is_empty() {
+                        if let Some(first) = roots.first() {
+                            self.path = first.display().to_string();
+                        }
+                    }
+                    self.discovered_roots = Some(roots);
+                    self.roots_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.discovered_roots = Some(Vec::new());
+                    self.roots_rx = None;
+                }
+            }
+        }
+
+        let Some(job) = &self.job else {
+            return false;
+        };
+        let result = match job.rx.try_recv() {
             Ok(result) => result,
-            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Empty) => return false,
             Err(mpsc::TryRecvError::Disconnected) => Err(CleanerError::Io(
-                "Project task stopped unexpectedly.".into(),
+                "Project Purge task stopped unexpectedly.".into(),
             )),
         };
         self.job = None;
-        self.cancel = None;
+
+        let mut purged_any = false;
         match result {
             Ok(Completed::Folder(Some(path))) => {
                 self.path = path.display().to_string();
-                self.scan = None;
-                self.selected.clear();
-                self.message = None;
-                self.failures.clear();
+                self.clear_scan_state();
             }
             Ok(Completed::Folder(None)) => {}
             Ok(Completed::Scan(scan)) => {
                 if let Some(store) = &self.storage {
-                    let bytes = scan.artifacts.iter().fold(0_u64, |sum, item| sum.saturating_add(item.bytes));
-                    let completeness = if scan.limited { " · Scan limit reached" } else { "" };
-                    store.record(Kind::Scan, "Project Purge", Some(Path::new(self.path.trim())),
-                        format!("{} artifact folders · {}{completeness}", scan.artifacts.len(), format_bytes(bytes)));
+                    let completeness = if scan.limited {
+                        " · Scan limit reached"
+                    } else {
+                        ""
+                    };
+                    store.record(
+                        Kind::Scan,
+                        "Project Purge",
+                        Some(&scan.root),
+                        format!(
+                            "{} projects · {} artifacts · {} · {} ms{completeness}",
+                            scan.projects.len(),
+                            scan.artifacts.len(),
+                            format_bytes(scan.total_bytes),
+                            scan.duration_ms
+                        ),
+                    );
                 }
-                self.scan = Some(scan);
-            }
-            Ok(Completed::Recycled(results)) => {
-                let mut moved = HashSet::new();
-                for (path, outcome) in results {
-                    match outcome {
-                        Ok(()) => {
-                            moved.insert(path);
-                        }
-                        Err(error) => self.failures.push(format!("{} · {error}", path.display())),
+                self.expanded_projects.clear();
+                // Auto-expand if there are <= 3 projects so artifacts are immediately visible.
+                if scan.projects.len() <= 3 {
+                    for proj in &scan.projects {
+                        self.expanded_projects.insert(proj.root.clone());
                     }
                 }
+                self.scan = Some(scan);
+                self.scan_generation = self.scan_generation.wrapping_add(1);
+                self.selected.clear();
+                self.ecosystem_filter = None;
+            }
+            Ok(Completed::Purged(report)) => {
+                let removed: HashSet<PathBuf> = report.purged_paths.iter().cloned().collect();
+                purged_any = !removed.is_empty();
                 if let Some(scan) = &mut self.scan {
-                    scan.artifacts
-                        .retain(|artifact| !moved.contains(&artifact.path));
+                    scan.artifacts.retain(|art| !removed.contains(&art.path));
+                    rebuild_project_groups_after_purge(scan);
+                    self.scan_generation = self.scan_generation.wrapping_add(1);
                 }
-                self.selected.retain(|path| !moved.contains(path));
-                self.message = Some(format!(
-                    "{} moved to the Recycle Bin · {} skipped",
-                    moved.len(),
-                    self.failures.len()
+                self.selected.retain(|path| !removed.contains(path));
+
+                let mode_verb = match report.mode {
+                    PurgeMode::RecycleBin => "moved to Recycle Bin",
+                    PurgeMode::Permanent => "permanently deleted",
+                };
+                let summary = format!(
+                    "{} freed · {} folders {mode_verb} · {} skipped · {} ms",
+                    format_bytes(report.freed_bytes),
+                    report.purged_paths.len(),
+                    report.skipped.len(),
+                    report.duration_ms
+                );
+                if let Some(store) = &self.storage {
+                    store.record(
+                        Kind::Operation,
+                        "Project Purge cleanup",
+                        Some(Path::new(self.path.trim())),
+                        summary,
+                    );
+                }
+                let has_skips = !report.skipped.is_empty();
+                self.last_purge = Some(PostPurgeBanner {
+                    result: report,
+                    expanded: has_skips,
+                });
+            }
+            Err(CleanerError::Cancelled) => {
+                self.message = Some(("Scan cancelled.".into(), false));
+            }
+            Err(error) => {
+                self.message = Some((error.to_string(), true));
+            }
+        }
+        purged_any
+    }
+
+    /// Renders the redesigned Project Purge panel inside a styled card.
+    /// Returns `true` when the user clicks "Back to Clean".
+    pub fn show(&mut self, ui: &mut Ui, can_purge: bool) -> bool {
+        let ctx = ui.ctx().clone();
+        self.ensure_roots_loaded(&ctx);
+        let mut go_back = false;
+
+        Frame::none()
+            .fill(theme::CARD_BG)
+            .stroke(Stroke::new(1.0_f32, theme::BORDER))
+            .rounding(Rounding::same(theme::CARD_ROUNDING))
+            .inner_margin(Margin::symmetric(12.0, 10.0))
+            .show(ui, |ui| {
+                go_back = self.render_header(ui);
+                ui.add_space(6.0);
+                self.render_root_bar(ui, &ctx);
+                self.render_live_progress(ui);
+
+                if let Some((msg, is_err)) = &self.message {
+                    ui.add_space(4.0);
+                    ui.colored_label(
+                        if *is_err {
+                            theme::STATUS_ERR
+                        } else {
+                            theme::TEXT_SECONDARY
+                        },
+                        msg,
+                    );
+                }
+
+                self.render_post_purge_report(ui);
+
+                let has_artifacts = self.scan.as_ref().is_some_and(|s| !s.artifacts.is_empty());
+                if self.scan.is_some() && !has_artifacts {
+                    ui.add_space(16.0);
+                    self.render_empty_scan_state(ui);
+                    return;
+                }
+                if self.scan.is_none() {
+                    if self.job.is_none() {
+                        ui.add_space(18.0);
+                        self.render_welcome_state(ui);
+                    }
+                    return;
+                }
+
+                ui.add_space(6.0);
+                self.ensure_view_cache();
+                self.render_summary_and_presets(ui);
+                ui.add_space(4.0);
+                self.render_filter_and_sort_bar(ui);
+                ui.separator();
+
+                let bottom_reserve = 58.0;
+                let list_h = (ui.available_height() - bottom_reserve).max(76.0);
+                self.render_project_list(ui, list_h);
+
+                ui.add_space(6.0);
+                ui.separator();
+                self.render_bottom_bar(ui, &ctx, can_purge);
+            });
+
+        self.render_confirmation_modal(&ctx, can_purge);
+        go_back
+    }
+
+    fn render_header(&mut self, ui: &mut Ui) -> bool {
+        let mut go_back = false;
+        ui.horizontal(|ui| {
+            if theme::action_button(
+                ui,
+                "‹ Back to Clean",
+                Vec2::new(104.0, 26.0),
+                ActionStyle::Neutral,
+                !self.is_busy(),
+            )
+            .clicked()
+            {
+                go_back = true;
+            }
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("Project Purge")
+                    .size(16.0)
+                    .strong()
+                    .color(theme::TEXT_PRIMARY),
+            );
+            if let Some(scan) = &self.scan {
+                let summary = format!(
+                    "{} projects · {} artifacts · {} · {} ms",
+                    scan.projects.len(),
+                    scan.artifacts.len(),
+                    format_bytes(scan.total_bytes),
+                    scan.duration_ms
+                );
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&summary)
+                            .size(11.5)
+                            .color(theme::CLEANER_ACCENT_LIGHT),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(format!(
+                    "{summary}\n{} directories scanned · {} files across {} folders",
+                    format_count(scan.dirs_visited as u64),
+                    format_count(scan.total_files),
+                    scan.artifacts.len()
                 ));
-                if let (Some(store), Some(message)) = (&self.storage, &self.message) {
-                    store.record(Kind::Operation, "Project Purge cleanup", Some(Path::new(self.path.trim())), message.clone());
+            } else {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new("Manifest-verified build & dependency cleanup")
+                            .size(11.5)
+                            .color(theme::TEXT_SECONDARY),
+                    )
+                    .truncate(),
+                );
+            }
+        });
+        go_back
+    }
+
+    fn render_root_bar(&mut self, ui: &mut Ui, ctx: &Context) {
+        let busy = self.is_busy();
+        let mut trigger_scan = false;
+
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let browse_w = 76.0;
+            let scan_w = 88.0;
+            let input_w = (ui.available_width() - browse_w - scan_w - 24.0).max(100.0);
+
+            let path_resp = ui.add_enabled(
+                !busy,
+                TextEdit::singleline(&mut self.path)
+                    .desired_width(input_w)
+                    .hint_text(r"Select a developer workspace, e.g. E:\Projects"),
+            );
+            if path_resp.changed() {
+                self.clear_scan_state();
+            }
+            let enter_pressed = !busy
+                && path_resp.lost_focus()
+                && ui.input(|i| i.key_pressed(egui::Key::Enter));
+
+            if theme::action_button(
+                ui,
+                "Browse…",
+                Vec2::new(browse_w, 26.0),
+                ActionStyle::Neutral,
+                !busy,
+            )
+            .on_hover_text("Choose a local project or workspace folder")
+            .clicked()
+            {
+                self.start_folder_picker(ctx);
+            }
+
+            if let Some(job) = &self.job {
+                let cancel_flag = match &job.kind {
+                    JobKind::Scan { cancel, .. } | JobKind::Purge { cancel, .. } => Some(cancel),
+                    JobKind::Folder => None,
+                };
+                if let Some(cancel) = cancel_flag {
+                    let stopping = cancel.load(Ordering::Relaxed);
+                    if theme::action_button(
+                        ui,
+                        if stopping { "Stopping" } else { "Cancel" },
+                        Vec2::new(scan_w, 26.0),
+                        ActionStyle::AmberSubtle,
+                        !stopping,
+                    )
+                    .clicked()
+                    {
+                        cancel.store(true, Ordering::Relaxed);
+                    }
+                } else {
+                    theme::action_button(
+                        ui,
+                        "Browsing…",
+                        Vec2::new(scan_w, 26.0),
+                        ActionStyle::Neutral,
+                        false,
+                    );
+                }
+            } else {
+                let can_scan = !self.path.trim().is_empty() && !self.confirming;
+                if theme::action_button(
+                    ui,
+                    "Scan",
+                    Vec2::new(scan_w, 26.0),
+                    ActionStyle::EmeraldSolid,
+                    can_scan,
+                )
+                .on_hover_text("Scan workspace for manifest-verified build & dependency folders")
+                .clicked()
+                    || (enter_pressed && can_scan)
+                {
+                    trigger_scan = true;
                 }
             }
-            Err(error) => self.message = Some(error.to_string()),
+        });
+
+        // Quick-pick discovered developer workspace roots
+        if let Some(roots) = self.discovered_roots.clone().filter(|r| !r.is_empty()) {
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.label(
+                    RichText::new("Workspaces:")
+                        .size(10.5)
+                        .color(theme::TEXT_MUTED),
+                );
+                for root in roots.iter().take(6) {
+                    let root_str = root.display().to_string();
+                    let active = self.path.trim().eq_ignore_ascii_case(&root_str);
+                    let short = short_root_label(root);
+                    if ui
+                        .add_enabled(
+                            !busy,
+                            egui::SelectableLabel::new(
+                                active,
+                                RichText::new(short).size(10.5),
+                            ),
+                        )
+                        .on_hover_text(&root_str)
+                        .clicked()
+                    {
+                        self.path = root_str;
+                        self.clear_scan_state();
+                        trigger_scan = true;
+                    }
+                }
+            });
         }
+
+        if trigger_scan {
+            self.start_scan(ctx);
+        }
+    }
+
+    fn render_live_progress(&mut self, ui: &mut Ui) {
+        let Some(job) = &self.job else { return };
+        ui.add_space(6.0);
+        match &job.kind {
+            JobKind::Folder => {
+                Frame::none()
+                    .fill(theme::SURFACE_ALT)
+                    .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+                    .rounding(Rounding::same(8.0))
+                    .inner_margin(Margin::symmetric(9.0, 6.0))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(
+                                RichText::new("Choose a project or workspace folder in the Windows dialog…")
+                                    .size(11.5)
+                                    .color(theme::TEXT_SECONDARY),
+                            );
+                        });
+                    });
+            }
+            JobKind::Scan { cancel, progress } => {
+                let snap = progress
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                let stopping = cancel.load(Ordering::Relaxed);
+                let title = if stopping {
+                    "Stopping scan…"
+                } else if snap.phase.is_empty() {
+                    "Scanning workspace"
+                } else {
+                    snap.phase
+                };
+                let mut stats = format!(
+                    "{} dirs · {} projects · {} artifacts",
+                    format_count(snap.dirs_visited as u64),
+                    snap.projects_found,
+                    snap.artifacts_found
+                );
+                if snap.bytes_found > 0 {
+                    stats.push_str(&format!(" · {}", format_bytes(snap.bytes_found)));
+                }
+                Frame::none()
+                    .fill(theme::SURFACE_ALT)
+                    .stroke(Stroke::new(1.0_f32, theme::AUDIO_BORDER))
+                    .rounding(Rounding::same(8.0))
+                    .inner_margin(Margin::symmetric(9.0, 6.0))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(
+                                RichText::new(title)
+                                    .size(11.5)
+                                    .strong()
+                                    .color(theme::AUDIO_ACCENT_LIGHT),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&stats)
+                                        .size(11.0)
+                                        .color(theme::TEXT_SECONDARY),
+                                )
+                                .truncate(),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if snap.elapsed_ms > 0 {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{:.1}s",
+                                            snap.elapsed_ms as f64 / 1000.0
+                                        ))
+                                        .size(10.5)
+                                        .color(theme::TEXT_MUTED),
+                                    );
+                                }
+                            });
+                        });
+                        if !snap.current_path.is_empty() {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&snap.current_path)
+                                        .size(10.0)
+                                        .color(theme::TEXT_MUTED),
+                                )
+                                .truncate(),
+                            );
+                        }
+                        ui.add_space(3.0);
+                        let frac = snap.fraction().unwrap_or(0.35);
+                        ui.add(
+                            egui::ProgressBar::new(frac)
+                                .desired_height(4.0)
+                                .fill(theme::AUDIO_ACCENT)
+                                .animate(true),
+                        );
+                    });
+            }
+            JobKind::Purge {
+                mode,
+                cancel,
+                progress,
+            } => {
+                let snap = progress
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                let stopping = cancel.load(Ordering::Relaxed);
+                let title = if stopping {
+                    "Stopping purge…".to_owned()
+                } else {
+                    format!("Purging ({})", mode.label())
+                };
+                let stats = format!(
+                    "{}/{} folders · {} freed",
+                    snap.completed,
+                    snap.total,
+                    format_bytes(snap.freed_bytes_so_far)
+                );
+                Frame::none()
+                    .fill(theme::SURFACE_ALT)
+                    .stroke(Stroke::new(1.0_f32, theme::CLEANER_BORDER))
+                    .rounding(Rounding::same(8.0))
+                    .inner_margin(Margin::symmetric(9.0, 6.0))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(
+                                RichText::new(title)
+                                    .size(11.5)
+                                    .strong()
+                                    .color(theme::CLEANER_ACCENT_LIGHT),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&stats)
+                                        .size(11.0)
+                                        .color(theme::TEXT_SECONDARY),
+                                )
+                                .truncate(),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if snap.elapsed_ms > 0 {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{:.1}s",
+                                            snap.elapsed_ms as f64 / 1000.0
+                                        ))
+                                        .size(10.5)
+                                        .color(theme::TEXT_MUTED),
+                                    );
+                                }
+                            });
+                        });
+                        if !snap.current_path.is_empty() {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&snap.current_path)
+                                        .size(10.0)
+                                        .color(theme::TEXT_MUTED),
+                                )
+                                .truncate(),
+                            );
+                        }
+                        ui.add_space(3.0);
+                        ui.add(
+                            egui::ProgressBar::new(snap.fraction())
+                                .desired_height(5.0)
+                                .fill(theme::CLEANER_ACCENT)
+                                .animate(true),
+                        );
+                    });
+            }
+        }
+    }
+
+    fn render_post_purge_report(&mut self, ui: &mut Ui) {
+        let Some(banner) = &mut self.last_purge else {
+            return;
+        };
+        ui.add_space(6.0);
+        let mut dismiss = false;
+        let has_skips = !banner.result.skipped.is_empty();
+        let border = if banner.result.cancelled || has_skips {
+            theme::ACCENT_BORDER
+        } else {
+            theme::CLEANER_BORDER
+        };
+        let title = if banner.result.cancelled {
+            "Purge stopped"
+        } else {
+            match banner.result.mode {
+                PurgeMode::RecycleBin => "Moved to Recycle Bin",
+                PurgeMode::Permanent => "Permanently deleted",
+            }
+        };
+        let summary = format!(
+            "{} freed · {} folders · {} files · {} skipped · {} ms",
+            format_bytes(banner.result.freed_bytes),
+            banner.result.purged_paths.len(),
+            format_count(banner.result.deleted_files),
+            banner.result.skipped.len(),
+            banner.result.duration_ms
+        );
+
+        Frame::none()
+            .fill(theme::SURFACE_ALT)
+            .stroke(Stroke::new(1.0_f32, border))
+            .rounding(Rounding::same(8.0))
+            .inner_margin(Margin::symmetric(9.0, 5.0))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(title)
+                            .size(12.0)
+                            .strong()
+                            .color(if has_skips || banner.result.cancelled {
+                                theme::ACCENT_LIGHT
+                            } else {
+                                theme::CLEANER_ACCENT_LIGHT
+                            }),
+                    );
+                    let right_w = if has_skips { 148.0 } else { 68.0 };
+                    let summary_w = (ui.available_width() - right_w).max(60.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(summary_w, 20.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&summary)
+                                        .size(11.0)
+                                        .color(theme::TEXT_SECONDARY),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(&summary);
+                        },
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        dismiss = ui.small_button("Dismiss").clicked();
+                        if has_skips {
+                            let lbl = if banner.expanded {
+                                "Hide skipped"
+                            } else {
+                                "Skipped details"
+                            };
+                            if ui.small_button(lbl).clicked() {
+                                banner.expanded = !banner.expanded;
+                            }
+                        }
+                    });
+                });
+
+                if banner.expanded && has_skips {
+                    ui.add_space(4.0);
+                    ui.separator();
+                    ScrollArea::vertical()
+                        .id_salt("project_purge_skipped_scroll")
+                        .max_height(96.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 3.0;
+                            for item in &banner.result.skipped {
+                                let (bg, bdr, fg) = skipped_reason_colors(&item.reason);
+                                ui.horizontal(|ui| {
+                                    theme::draw_pill_badge(ui, item.reason.label(), bg, bdr, fg);
+                                    let p = item.path.display().to_string();
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&p)
+                                                .size(10.5)
+                                                .color(theme::TEXT_SECONDARY),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(format!("{p}\n{}: {}", item.reason, item.detail));
+                                });
+                            }
+                        });
+                }
+            });
+
+        if dismiss {
+            self.last_purge = None;
+        }
+    }
+
+    fn render_summary_and_presets(&mut self, ui: &mut Ui) {
+        let Some(scan) = &self.scan else { return };
+        let busy = self.is_busy();
+
+        let (stale_bytes, stale_count) = scan
+            .artifacts
+            .iter()
+            .filter(|a| a.stale_days >= DEFAULT_STALE_DAYS)
+            .fold((0u64, 0usize), |(b, c), a| (b.saturating_add(a.bytes), c + 1));
+
+        let visible_art_count: usize = self
+            .cached_projects
+            .iter()
+            .map(|p| p.visible_artifact_indices.len())
+            .sum();
+
+        let mut select_stale = false;
+        let mut select_all_visible = false;
+        let mut clear_selection = false;
+
+        Frame::none()
+            .fill(theme::SURFACE_ALT)
+            .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+            .rounding(Rounding::same(8.0))
+            .inner_margin(Margin::symmetric(9.0, 5.0))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if scan.limited {
+                        theme::draw_pill_badge(
+                            ui,
+                            "Limit reached",
+                            theme::ACCENT_SOFT_BG,
+                            theme::ACCENT_BORDER,
+                            theme::ACCENT_LIGHT,
+                        );
+                    }
+                    ui.label(
+                        RichText::new(format!("{} reclaimable", format_bytes(scan.total_bytes)))
+                            .size(11.5)
+                            .strong()
+                            .color(theme::CLEANER_ACCENT_LIGHT),
+                    );
+                    if stale_count > 0 {
+                        ui.label(
+                            RichText::new(format!(
+                                "· {} stale (>{DEFAULT_STALE_DAYS}d)",
+                                format_bytes(stale_bytes)
+                            ))
+                            .size(11.0)
+                            .color(theme::ACCENT_LIGHT),
+                        );
+                    }
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        if theme::action_button(
+                            ui,
+                            "Clear",
+                            Vec2::new(48.0, 22.0),
+                            ActionStyle::Neutral,
+                            !busy && !self.selected.is_empty(),
+                        )
+                        .clicked()
+                        {
+                            clear_selection = true;
+                        }
+                        if theme::action_button(
+                            ui,
+                            "Select All",
+                            Vec2::new(68.0, 22.0),
+                            ActionStyle::Neutral,
+                            !busy && visible_art_count > 0,
+                        )
+                        .on_hover_text("Select all visible artifacts matching the current filters")
+                        .clicked()
+                        {
+                            select_all_visible = true;
+                        }
+                        if theme::action_button(
+                            ui,
+                            "Select Stale (>30d)",
+                            Vec2::new(120.0, 22.0),
+                            ActionStyle::AmberSubtle,
+                            !busy && stale_count > 0,
+                        )
+                        .on_hover_text(format!(
+                            "Select {stale_count} artifacts untouched for at least {DEFAULT_STALE_DAYS} days ({})",
+                            format_bytes(stale_bytes)
+                        ))
+                        .clicked()
+                        {
+                            select_stale = true;
+                        }
+                    });
+                });
+            });
+
+        if clear_selection {
+            self.selected.clear();
+        } else if select_stale {
+            if let Some(scan) = &self.scan {
+                self.selected = scan
+                    .artifacts
+                    .iter()
+                    .filter(|a| a.stale_days >= DEFAULT_STALE_DAYS)
+                    .map(|a| a.path.clone())
+                    .collect();
+            }
+        } else if select_all_visible {
+            if let Some(scan) = &self.scan {
+                for proj in &self.cached_projects {
+                    for &art_idx in &proj.visible_artifact_indices {
+                        if let Some(art) = scan.artifacts.get(art_idx) {
+                            self.selected.insert(art.path.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn render_filter_and_sort_bar(&mut self, ui: &mut Ui) {
+        let busy = self.is_busy();
+
+        // Ecosystem filter chips
+        if !self.cached_ecosystems.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let all_active = self.ecosystem_filter.is_none();
+                if ui
+                    .add_enabled(
+                        !busy,
+                        egui::SelectableLabel::new(all_active, RichText::new("All").size(10.5)),
+                    )
+                    .clicked()
+                {
+                    self.ecosystem_filter = None;
+                }
+                for &(eco, bytes, count) in &self.cached_ecosystems {
+                    let selected = self.ecosystem_filter == Some(eco);
+                    let (_, _, fg) = ecosystem_colors(eco);
+                    let label = format!("{} · {}", eco.short_badge(), format_bytes(bytes));
+                    if ui
+                        .add_enabled(
+                            !busy,
+                            egui::SelectableLabel::new(
+                                selected,
+                                RichText::new(label).size(10.5).color(fg),
+                            ),
+                        )
+                        .on_hover_text(format!(
+                            "{}: {count} artifacts ({})",
+                            eco.label(),
+                            format_bytes(bytes)
+                        ))
+                        .clicked()
+                    {
+                        self.ecosystem_filter = if selected { None } else { Some(eco) };
+                    }
+                }
+            });
+            ui.add_space(4.0);
+        }
+
+        // Search + Stale Age + Sort + Expand/Collapse controls
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let right_controls_w = 306.0;
+            let clear_w = if self.search.is_empty() { 0.0 } else { 52.0 };
+            let search_w = (ui.available_width() - right_controls_w - clear_w).clamp(100.0, 420.0);
+
+            ui.add_enabled(
+                !busy,
+                TextEdit::singleline(&mut self.search)
+                    .desired_width(search_w)
+                    .hint_text("Filter project, artifact, or path"),
+            );
+            if !self.search.is_empty() && ui.small_button("Clear").clicked() {
+                self.search.clear();
+            }
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                let any_expanded = !self.expanded_projects.is_empty();
+                if ui
+                    .small_button(if any_expanded { "Collapse" } else { "Expand" })
+                    .on_hover_text(if any_expanded {
+                        "Collapse all project cards"
+                    } else {
+                        "Expand all visible project cards"
+                    })
+                    .clicked()
+                {
+                    if any_expanded {
+                        self.expanded_projects.clear();
+                    } else if let Some(scan) = &self.scan {
+                        for fp in &self.cached_projects {
+                            if let Some(proj) = scan.projects.get(fp.project_idx) {
+                                self.expanded_projects.insert(proj.root.clone());
+                            }
+                        }
+                    }
+                }
+
+                ui.add_enabled_ui(!busy, |ui| {
+                    ComboBox::from_id_salt("project_purge_sort")
+                        .width(104.0)
+                        .selected_text(self.sort_mode.label())
+                        .show_ui(ui, |ui| {
+                            for mode in SortMode::ALL {
+                                ui.selectable_value(&mut self.sort_mode, mode, mode.label());
+                            }
+                        });
+                    ComboBox::from_id_salt("project_purge_stale")
+                        .width(86.0)
+                        .selected_text(self.stale_filter.label())
+                        .show_ui(ui, |ui| {
+                            for filter in StaleFilter::ALL {
+                                ui.selectable_value(&mut self.stale_filter, filter, filter.label());
+                            }
+                        });
+                });
+            });
+        });
+    }
+
+    fn render_project_list(&mut self, ui: &mut Ui, list_height: f32) {
+        const CHEVRON_W: f32 = 24.0;
+        const SIZE_W: f32 = 76.0;
+        const COUNT_W: f32 = 78.0;
+        const OPEN_W: f32 = 46.0;
+
+        let busy = self.is_busy();
+        let Some(scan) = &self.scan else { return };
+        let mut open_path: Option<PathBuf> = None;
+        let mut toggle_expand: Option<PathBuf> = None;
+        let mut toggle_project_selection: Option<(Vec<PathBuf>, bool)> = None;
+        let mut toggle_artifact: Option<(PathBuf, bool)> = None;
+
+        ScrollArea::vertical()
+            .id_salt("project_purge_groups_scroll")
+            .max_height(list_height)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+
+                if self.cached_projects.is_empty() {
+                    ui.add_space(18.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            RichText::new("No projects match the current filters.")
+                                .size(12.0)
+                                .color(theme::TEXT_SECONDARY),
+                        );
+                    });
+                    return;
+                }
+
+                for fp in &self.cached_projects {
+                    let Some(proj) = scan.projects.get(fp.project_idx) else {
+                        continue;
+                    };
+                    let visible_count = fp.visible_artifact_indices.len();
+                    let selected_count = fp
+                        .visible_artifact_indices
+                        .iter()
+                        .filter_map(|&idx| scan.artifacts.get(idx))
+                        .filter(|a| self.selected.contains(&a.path))
+                        .count();
+                    let mut all_selected = visible_count > 0 && selected_count == visible_count;
+                    let partial = selected_count > 0 && !all_selected;
+                    let is_expanded = self.expanded_projects.contains(&proj.root);
+
+                    let card_bg = if selected_count > 0 {
+                        theme::SURFACE_ALT
+                    } else {
+                        theme::CARD_BG
+                    };
+                    let card_border = if selected_count > 0 {
+                        theme::CLEANER_BORDER
+                    } else {
+                        theme::BORDER_SUBTLE
+                    };
+
+                    Frame::none()
+                        .fill(card_bg)
+                        .stroke(Stroke::new(1.0_f32, card_border))
+                        .rounding(Rounding::same(8.0))
+                        .inner_margin(Margin::symmetric(9.0, 6.0))
+                        .show(ui, |ui| {
+                            // Project Header Row with fixed right-aligned columns
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(ui.available_width(), 26.0),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    let right_w = CHEVRON_W
+                                        + SIZE_W
+                                        + COUNT_W
+                                        + 3.0 * ui.spacing().item_spacing.x;
+                                    let left_w = (ui.available_width() - right_w).max(80.0);
+
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(left_w, 24.0),
+                                        Layout::left_to_right(Align::Center),
+                                        |ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            let cb = egui::Checkbox::without_text(&mut all_selected)
+                                                .indeterminate(partial);
+                                            if ui
+                                                .add_enabled(!busy, cb)
+                                                .on_hover_text(
+                                                    "Select or deselect all artifacts in this project",
+                                                )
+                                                .changed()
+                                            {
+                                                let paths: Vec<PathBuf> = fp
+                                                    .visible_artifact_indices
+                                                    .iter()
+                                                    .filter_map(|&idx| scan.artifacts.get(idx))
+                                                    .map(|a| a.path.clone())
+                                                    .collect();
+                                                toggle_project_selection =
+                                                    Some((paths, all_selected));
+                                            }
+
+                                            let (eco_bg, eco_bdr, eco_fg) =
+                                                ecosystem_colors(proj.ecosystem);
+                                            theme::draw_pill_badge(
+                                                ui,
+                                                proj.ecosystem.short_badge(),
+                                                eco_bg,
+                                                eco_bdr,
+                                                eco_fg,
+                                            );
+
+                                            let (age_label, age_col) =
+                                                format_stale_badge(fp.max_stale_days);
+                                            ui.label(
+                                                RichText::new(age_label)
+                                                    .size(10.0)
+                                                    .color(age_col),
+                                            );
+
+                                            let name_resp = ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&proj.name)
+                                                        .size(13.0)
+                                                        .strong()
+                                                        .color(theme::TEXT_PRIMARY),
+                                                )
+                                                .truncate()
+                                                .sense(Sense::click()),
+                                            );
+                                            if name_resp
+                                                .on_hover_text(format!(
+                                                    "{}\n{} · {} files · Click to expand/collapse",
+                                                    proj.root.display(),
+                                                    proj.ecosystem.label(),
+                                                    format_count(fp.visible_files)
+                                                ))
+                                                .clicked()
+                                            {
+                                                toggle_expand = Some(proj.root.clone());
+                                            }
+                                        },
+                                    );
+
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if theme::action_button(
+                                            ui,
+                                            if is_expanded { "v" } else { ">" },
+                                            Vec2::new(CHEVRON_W, 22.0),
+                                            ActionStyle::Neutral,
+                                            true,
+                                        )
+                                        .on_hover_text(if is_expanded {
+                                            "Hide artifacts"
+                                        } else {
+                                            "Show artifacts"
+                                        })
+                                        .clicked()
+                                        {
+                                            toggle_expand = Some(proj.root.clone());
+                                        }
+
+                                        ui.allocate_ui_with_layout(
+                                            Vec2::new(SIZE_W, 22.0),
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                ui.set_min_width(SIZE_W);
+                                                ui.label(
+                                                    RichText::new(format_bytes(fp.visible_bytes))
+                                                        .size(12.0)
+                                                        .strong()
+                                                        .color(if fp.visible_bytes > 0 {
+                                                            theme::CLEANER_ACCENT_LIGHT
+                                                        } else {
+                                                            theme::TEXT_SECONDARY
+                                                        }),
+                                                );
+                                            },
+                                        );
+
+                                        ui.allocate_ui_with_layout(
+                                            Vec2::new(COUNT_W, 22.0),
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                ui.set_min_width(COUNT_W);
+                                                let count_str = if visible_count == 1 {
+                                                    "1 artifact".to_owned()
+                                                } else {
+                                                    format!("{visible_count} artifacts")
+                                                };
+                                                ui.label(
+                                                    RichText::new(count_str)
+                                                        .size(11.0)
+                                                        .color(theme::TEXT_SECONDARY),
+                                                );
+                                            },
+                                        );
+                                    });
+                                },
+                            );
+
+                            // Expandable Per-Artifact Breakdown Drawer
+                            if is_expanded {
+                                ui.add_space(5.0);
+                                Frame::none()
+                                    .fill(theme::BG_DARK)
+                                    .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+                                    .rounding(Rounding::same(6.0))
+                                    .inner_margin(Margin::symmetric(9.0, 6.0))
+                                    .show(ui, |ui| {
+                                        ui.spacing_mut().item_spacing.y = 4.0;
+                                        // Project root header inside drawer
+                                        ui.horizontal(|ui| {
+                                            let root_str = proj.root.display().to_string();
+                                            let path_w = (ui.available_width() - 96.0).max(80.0);
+                                            ui.allocate_ui_with_layout(
+                                                Vec2::new(path_w, 18.0),
+                                                Layout::left_to_right(Align::Center),
+                                                |ui| {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(&root_str)
+                                                                .size(10.5)
+                                                                .color(theme::TEXT_MUTED),
+                                                        )
+                                                        .truncate(),
+                                                    )
+                                                    .on_hover_text(&root_str);
+                                                },
+                                            );
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    if ui.small_button("Open Project").clicked() {
+                                                        open_path = Some(proj.root.clone());
+                                                    }
+                                                },
+                                            );
+                                        });
+
+                                        ui.separator();
+
+                                        for &art_idx in &fp.visible_artifact_indices {
+                                            let Some(art) = scan.artifacts.get(art_idx) else {
+                                                continue;
+                                            };
+                                            let mut art_selected = self.selected.contains(&art.path);
+                                            let rel_display = art
+                                                .path
+                                                .strip_prefix(&proj.root)
+                                                .unwrap_or(&art.path)
+                                                .display()
+                                                .to_string();
+
+                                            ui.allocate_ui_with_layout(
+                                                Vec2::new(ui.available_width(), 24.0),
+                                                Layout::left_to_right(Align::Center),
+                                                |ui| {
+                                                    let art_right_w = OPEN_W
+                                                        + SIZE_W
+                                                        + COUNT_W
+                                                        + 3.0 * ui.spacing().item_spacing.x;
+                                                    let art_left_w =
+                                                        (ui.available_width() - art_right_w)
+                                                            .max(80.0);
+
+                                                    ui.allocate_ui_with_layout(
+                                                        Vec2::new(art_left_w, 22.0),
+                                                        Layout::left_to_right(Align::Center),
+                                                        |ui| {
+                                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                                            if ui
+                                                                .add_enabled(
+                                                                    !busy,
+                                                                    egui::Checkbox::without_text(
+                                                                        &mut art_selected,
+                                                                    ),
+                                                                )
+                                                                .changed()
+                                                            {
+                                                                toggle_artifact = Some((
+                                                                    art.path.clone(),
+                                                                    art_selected,
+                                                                ));
+                                                            }
+
+                                                            ui.add(
+                                                                egui::Label::new(
+                                                                    RichText::new(&rel_display)
+                                                                        .size(11.5)
+                                                                        .strong()
+                                                                        .color(theme::TEXT_PRIMARY),
+                                                                )
+                                                                .truncate(),
+                                                            )
+                                                            .on_hover_text(format!(
+                                                                "{}\n{} · {} · {} files",
+                                                                art.path.display(),
+                                                                art.kind,
+                                                                format_bytes(art.bytes),
+                                                                format_count(art.files)
+                                                            ));
+
+                                                            theme::draw_pill_badge(
+                                                                ui,
+                                                                art.kind,
+                                                                theme::CONTROL_BG,
+                                                                theme::BORDER,
+                                                                theme::TEXT_SECONDARY,
+                                                            );
+
+                                                            if art.git_verified {
+                                                                theme::draw_pill_badge(
+                                                                    ui,
+                                                                    "Git safe",
+                                                                    theme::CLEANER_SOFT_BG,
+                                                                    theme::CLEANER_BORDER,
+                                                                    theme::CLEANER_ACCENT_LIGHT,
+                                                                );
+                                                            }
+                                                        },
+                                                    );
+
+                                                    ui.with_layout(
+                                                        Layout::right_to_left(Align::Center),
+                                                        |ui| {
+                                                            if theme::action_button(
+                                                                ui,
+                                                                "Open",
+                                                                Vec2::new(OPEN_W, 20.0),
+                                                                ActionStyle::Neutral,
+                                                                true,
+                                                            )
+                                                            .on_hover_text(format!(
+                                                                "Reveal {} in Windows Explorer",
+                                                                art.path.display()
+                                                            ))
+                                                            .clicked()
+                                                            {
+                                                                open_path = Some(art.path.clone());
+                                                            }
+
+                                                            ui.allocate_ui_with_layout(
+                                                                Vec2::new(SIZE_W, 20.0),
+                                                                Layout::right_to_left(
+                                                                    Align::Center,
+                                                                ),
+                                                                |ui| {
+                                                                    ui.set_min_width(SIZE_W);
+                                                                    ui.label(
+                                                                        RichText::new(format_bytes(
+                                                                            art.bytes,
+                                                                        ))
+                                                                        .size(11.0)
+                                                                        .strong()
+                                                                        .color(theme::TEXT_PRIMARY),
+                                                                    );
+                                                                },
+                                                            );
+
+                                                            ui.allocate_ui_with_layout(
+                                                                Vec2::new(COUNT_W, 20.0),
+                                                                Layout::right_to_left(
+                                                                    Align::Center,
+                                                                ),
+                                                                |ui| {
+                                                                    ui.set_min_width(COUNT_W);
+                                                                    ui.label(
+                                                                        RichText::new(format!(
+                                                                            "{} files",
+                                                                            format_count(art.files)
+                                                                        ))
+                                                                        .size(10.5)
+                                                                        .color(
+                                                                            theme::TEXT_SECONDARY,
+                                                                        ),
+                                                                    );
+                                                                },
+                                                            );
+                                                        },
+                                                    );
+                                                },
+                                            );
+                                        }
+                                    });
+                            }
+                        });
+                }
+            });
+
+        if let Some(root) = toggle_expand {
+            if !self.expanded_projects.remove(&root) {
+                self.expanded_projects.insert(root);
+            }
+        }
+        if let Some((paths, select)) = toggle_project_selection {
+            for p in paths {
+                if select {
+                    self.selected.insert(p);
+                } else {
+                    self.selected.remove(&p);
+                }
+            }
+        }
+        if let Some((path, select)) = toggle_artifact {
+            if select {
+                self.selected.insert(path);
+            } else {
+                self.selected.remove(&path);
+            }
+        }
+        if let Some(path) = open_path {
+            if let Err(err) = open_in_explorer(&path) {
+                self.message = Some((err.to_string(), true));
+            }
+        }
+    }
+
+    fn render_bottom_bar(&mut self, ui: &mut Ui, _ctx: &Context, can_purge: bool) {
+        let Some(scan) = &self.scan else { return };
+        let busy = self.is_busy();
+        let (selected_bytes, selected_files, selected_projects) =
+            compute_selected_summary(scan, &self.selected);
+
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let right_w = 316.0;
+            let left_w = (ui.available_width() - right_w).max(100.0);
+
+            ui.allocate_ui_with_layout(
+                Vec2::new(left_w, 28.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    let summary = if self.selected.is_empty() {
+                        "Select artifacts or projects to purge".to_owned()
+                    } else {
+                        format!(
+                            "{} · {} artifacts ({selected_projects} projects) · {} files",
+                            format_bytes(selected_bytes),
+                            self.selected.len(),
+                            format_count(selected_files)
+                        )
+                    };
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&summary)
+                                .size(12.0)
+                                .strong()
+                                .color(if self.selected.is_empty() {
+                                    theme::TEXT_SECONDARY
+                                } else {
+                                    theme::TEXT_PRIMARY
+                                }),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(&summary);
+                },
+            );
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let (btn_label, btn_style, btn_w) = match self.purge_mode {
+                    PurgeMode::RecycleBin => (
+                        "Purge to Recycle Bin",
+                        ActionStyle::EmeraldSolid,
+                        144.0,
+                    ),
+                    PurgeMode::Permanent => (
+                        "Delete Permanently…",
+                        ActionStyle::DangerSolid,
+                        144.0,
+                    ),
+                };
+                if theme::action_button(
+                    ui,
+                    btn_label,
+                    Vec2::new(btn_w, 28.0),
+                    btn_style,
+                    !busy && can_purge && !self.selected.is_empty(),
+                )
+                .on_hover_text(match self.purge_mode {
+                    PurgeMode::RecycleBin => {
+                        "Safely move selected build & dependency folders to the Windows Recycle Bin"
+                    }
+                    PurgeMode::Permanent => {
+                        "Fast permanent deletion (skips Recycle Bin; cannot be undone)"
+                    }
+                })
+                .clicked()
+                {
+                    self.confirming = true;
+                }
+
+                ui.add_enabled_ui(!busy, |ui| {
+                    ComboBox::from_id_salt("project_purge_mode")
+                        .width(134.0)
+                        .selected_text(self.purge_mode.label())
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut self.purge_mode,
+                                PurgeMode::RecycleBin,
+                                "Recycle Bin (Safe)",
+                            )
+                            .on_hover_text("Moves folders to Windows Recycle Bin so they can be recovered.");
+                            ui.selectable_value(
+                                &mut self.purge_mode,
+                                PurgeMode::Permanent,
+                                "Permanent Delete",
+                            )
+                            .on_hover_text(
+                                "Faster parallel deletion for huge node_modules / target trees. Cannot be undone.",
+                            );
+                        });
+                });
+            });
+        });
+    }
+
+    fn render_confirmation_modal(&mut self, ctx: &Context, can_purge: bool) {
+        if !self.confirming {
+            return;
+        }
+        let Some(scan) = &self.scan else {
+            self.confirming = false;
+            return;
+        };
+        let (selected_bytes, selected_files, selected_projects) =
+            compute_selected_summary(scan, &self.selected);
+        let selected_list: Vec<(PathBuf, u64)> = scan
+            .artifacts
+            .iter()
+            .filter(|a| self.selected.contains(&a.path))
+            .map(|a| (a.path.clone(), a.bytes))
+            .collect();
+
+        let is_permanent = self.purge_mode == PurgeMode::Permanent;
+        let title = if is_permanent {
+            "Permanently delete selected artifacts?"
+        } else {
+            "Move selected artifacts to Recycle Bin?"
+        };
+
+        let mut open = true;
+        let mut cancel = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let mut confirmed = false;
+
+        egui::Window::new(title)
+            .id(egui::Id::new("confirm_project_purge"))
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .default_width(430.0)
+            .max_width((ctx.screen_rect().width() - 36.0).clamp(240.0, 480.0))
+            .show(ctx, |ui| {
+                Frame::none()
+                    .inner_margin(Margin::same(6.0))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} across {} folders ({selected_projects} projects · {} files)",
+                                format_bytes(selected_bytes),
+                                selected_list.len(),
+                                format_count(selected_files)
+                            ))
+                            .size(13.0)
+                            .strong()
+                            .color(theme::TEXT_PRIMARY),
+                        );
+                        ui.add_space(4.0);
+                        if is_permanent {
+                            Frame::none()
+                                .fill(theme::MUTED_BG)
+                                .stroke(Stroke::new(1.0_f32, theme::MUTED_BORDER))
+                                .rounding(Rounding::same(6.0))
+                                .inner_margin(Margin::symmetric(8.0, 6.0))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(
+                                            "Permanent Delete bypasses the Recycle Bin and cannot be undone. Source files remain untouched, but you will need to rebuild or reinstall dependencies.",
+                                        )
+                                        .size(11.0)
+                                        .color(theme::MUTED_FG),
+                                    );
+                                });
+                        } else {
+                            ui.label(
+                                RichText::new(
+                                    "Folders will be moved to the Windows Recycle Bin. You can restore them or empty the Recycle Bin afterward to reclaim disk space.",
+                                )
+                                .size(11.0)
+                                .color(theme::TEXT_SECONDARY),
+                            );
+                        }
+
+                        ui.add_space(6.0);
+                        ScrollArea::vertical()
+                            .id_salt("confirm_project_purge_list")
+                            .max_height(150.0)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                for (path, bytes) in &selected_list {
+                                    ui.horizontal(|ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(path.display().to_string())
+                                                    .size(10.5)
+                                                    .color(theme::TEXT_SECONDARY),
+                                            )
+                                            .truncate(),
+                                        );
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                ui.label(
+                                                    RichText::new(format_bytes(*bytes))
+                                                        .size(10.5)
+                                                        .strong()
+                                                        .color(theme::TEXT_PRIMARY),
+                                                );
+                                            },
+                                        );
+                                    });
+                                }
+                            });
+
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            if ui.button("Cancel").clicked() {
+                                cancel = true;
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let (lbl, style) = if is_permanent {
+                                    ("Delete Permanently", ActionStyle::DangerSolid)
+                                } else {
+                                    ("Move to Recycle Bin", ActionStyle::EmeraldSolid)
+                                };
+                                if theme::action_button(
+                                    ui,
+                                    lbl,
+                                    Vec2::new(142.0, 28.0),
+                                    style,
+                                    can_purge && !selected_list.is_empty(),
+                                )
+                                .clicked()
+                                {
+                                    confirmed = true;
+                                }
+                            });
+                        });
+                    });
+            });
+
+        if cancel || !open {
+            self.confirming = false;
+        } else if confirmed {
+            self.confirming = false;
+            self.start_purge(ctx);
+        }
+    }
+
+    fn render_welcome_state(&self, ui: &mut Ui) {
+        ui.vertical_centered(|ui| {
+            let (icon_rect, _) = ui.allocate_exact_size(Vec2::new(44.0, 38.0), Sense::hover());
+            theme::draw_folder_icon(
+                ui.painter(),
+                icon_rect.center(),
+                32.0,
+                theme::CLEANER_ACCENT_LIGHT,
+            );
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("Reclaim gigabytes from old builds & dependencies")
+                    .size(14.0)
+                    .strong()
+                    .color(theme::TEXT_PRIMARY),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(
+                    "Detects Rust target, Node node_modules/.next, Python .venv/__pycache__, Gradle/Maven, .NET bin/obj, CMake, Flutter, PHP, Swift, Unity & Godot caches — strictly manifest-verified and Git-safe.",
+                )
+                .size(11.5)
+                .color(theme::TEXT_SECONDARY),
+            );
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
+                for eco in ProjectEcosystem::ALL {
+                    let (bg, bdr, fg) = ecosystem_colors(eco);
+                    theme::draw_pill_badge(ui, eco.label(), bg, bdr, fg);
+                }
+            });
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new("Pick a workspace above and click Scan to begin.")
+                    .size(11.0)
+                    .color(theme::TEXT_MUTED),
+            );
+        });
+    }
+
+    fn render_empty_scan_state(&self, ui: &mut Ui) {
+        ui.vertical_centered(|ui| {
+            ui.label(
+                RichText::new("No reclaimable project artifacts found")
+                    .size(13.5)
+                    .strong()
+                    .color(theme::TEXT_PRIMARY),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(
+                    "All detected projects in this workspace are already clean (or their build folders are tracked in Git).",
+                )
+                .size(11.5)
+                .color(theme::TEXT_SECONDARY),
+            );
+        });
     }
 }
 
 impl Drop for ProjectPurge {
     fn drop(&mut self) {
-        if let Some(cancel) = &self.cancel {
-            cancel.store(true, Ordering::Relaxed);
+        if let Some(job) = &self.job {
+            match &job.kind {
+                JobKind::Scan { cancel, .. } | JobKind::Purge { cancel, .. } => {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+                JobKind::Folder => {}
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure Helpers
+// ---------------------------------------------------------------------------
+
+fn rebuild_project_groups_after_purge(scan: &mut ProjectScan) {
+    let mut grouped: BTreeMap<PathBuf, Vec<usize>> = BTreeMap::new();
+    let mut total_bytes = 0u64;
+    let mut total_files = 0u64;
+    for (idx, art) in scan.artifacts.iter().enumerate() {
+        total_bytes = total_bytes.saturating_add(art.bytes);
+        total_files = total_files.saturating_add(art.files);
+        grouped
+            .entry(art.project_root.clone())
+            .or_default()
+            .push(idx);
+    }
+    let mut projects = Vec::with_capacity(grouped.len());
+    for (root, mut indices) in grouped {
+        indices.sort_by(|&a, &b| {
+            scan.artifacts[b]
+                .bytes
+                .cmp(&scan.artifacts[a].bytes)
+                .then_with(|| scan.artifacts[a].path.cmp(&scan.artifacts[b].path))
+        });
+        let first = &scan.artifacts[indices[0]];
+        let proj_bytes = indices
+            .iter()
+            .fold(0u64, |acc, &i| acc.saturating_add(scan.artifacts[i].bytes));
+        let proj_files = indices
+            .iter()
+            .fold(0u64, |acc, &i| acc.saturating_add(scan.artifacts[i].files));
+        let last_modified_unix = indices
+            .iter()
+            .map(|&i| scan.artifacts[i].modified_unix)
+            .max()
+            .unwrap_or(0);
+        let stale_days = indices
+            .iter()
+            .map(|&i| scan.artifacts[i].stale_days)
+            .min()
+            .unwrap_or(0);
+        projects.push(project::ProjectGroup {
+            name: first.project_name.clone(),
+            root,
+            ecosystem: first.ecosystem,
+            total_bytes: proj_bytes,
+            total_files: proj_files,
+            last_modified_unix,
+            stale_days,
+            artifact_indices: indices,
+        });
+    }
+    projects.sort_by(|a, b| {
+        b.total_bytes
+            .cmp(&a.total_bytes)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    scan.projects = projects;
+    scan.total_bytes = total_bytes;
+    scan.total_files = total_files;
+}
+
+fn compute_selected_summary(
+    scan: &ProjectScan,
+    selected: &HashSet<PathBuf>,
+) -> (u64, u64, usize) {
+    let mut bytes = 0u64;
+    let mut files = 0u64;
+    let mut projects = HashSet::new();
+    for art in &scan.artifacts {
+        if selected.contains(&art.path) {
+            bytes = bytes.saturating_add(art.bytes);
+            files = files.saturating_add(art.files);
+            projects.insert(&art.project_root);
+        }
+    }
+    (bytes, files, projects.len())
+}
+
+fn short_root_label(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+fn format_stale_badge(stale_days: u64) -> (String, Color32) {
+    if stale_days == 0 {
+        ("Today".to_owned(), theme::TEXT_MUTED)
+    } else if stale_days >= 90 {
+        (format!("{stale_days}d stale"), theme::MUTED_FG)
+    } else if stale_days >= 30 {
+        (format!("{stale_days}d stale"), theme::ACCENT_LIGHT)
+    } else {
+        (format!("{stale_days}d ago"), theme::TEXT_MUTED)
+    }
+}
+
+fn ecosystem_colors(eco: ProjectEcosystem) -> (Color32, Color32, Color32) {
+    match eco {
+        ProjectEcosystem::Rust => (
+            Color32::from_rgb(0x36, 0x20, 0x16),
+            Color32::from_rgb(0x9A, 0x4A, 0x24),
+            Color32::from_rgb(0xFB, 0x92, 0x3C),
+        ),
+        ProjectEcosystem::JavaScript => (
+            Color32::from_rgb(0x34, 0x2B, 0x0D),
+            Color32::from_rgb(0xA1, 0x7A, 0x1A),
+            Color32::from_rgb(0xFA, 0xCC, 0x15),
+        ),
+        ProjectEcosystem::Python => (
+            Color32::from_rgb(0x13, 0x29, 0x3A),
+            Color32::from_rgb(0x25, 0x63, 0x8F),
+            Color32::from_rgb(0x60, 0xA5, 0xFA),
+        ),
+        ProjectEcosystem::JavaGradleMaven => (
+            Color32::from_rgb(0x30, 0x1B, 0x24),
+            Color32::from_rgb(0x88, 0x34, 0x4D),
+            Color32::from_rgb(0xFB, 0x71, 0x85),
+        ),
+        ProjectEcosystem::DotNet => (
+            Color32::from_rgb(0x24, 0x1B, 0x38),
+            Color32::from_rgb(0x5E, 0x43, 0x9E),
+            Color32::from_rgb(0xC0, 0x84, 0xFC),
+        ),
+        ProjectEcosystem::CppCMake => (
+            Color32::from_rgb(0x14, 0x2C, 0x30),
+            Color32::from_rgb(0x22, 0x6A, 0x74),
+            Color32::from_rgb(0x2D, 0xD4, 0xBF),
+        ),
+        ProjectEcosystem::FlutterDart => (
+            theme::AUDIO_SOFT_BG,
+            theme::AUDIO_BORDER,
+            theme::AUDIO_ACCENT_LIGHT,
+        ),
+        ProjectEcosystem::Php => (
+            Color32::from_rgb(0x1F, 0x22, 0x38),
+            Color32::from_rgb(0x4F, 0x56, 0x94),
+            Color32::from_rgb(0xA5, 0xB4, 0xFC),
+        ),
+        ProjectEcosystem::Swift => (
+            Color32::from_rgb(0x36, 0x1E, 0x1B),
+            Color32::from_rgb(0x9C, 0x42, 0x34),
+            Color32::from_rgb(0xFC, 0xA5, 0xA5),
+        ),
+        ProjectEcosystem::Go => (
+            Color32::from_rgb(0x10, 0x2C, 0x2E),
+            Color32::from_rgb(0x1F, 0x74, 0x7A),
+            Color32::from_rgb(0x5E, 0xEA, 0xD4),
+        ),
+        ProjectEcosystem::GameEngine => (
+            theme::CLEANER_SOFT_BG,
+            theme::CLEANER_BORDER,
+            theme::CLEANER_ACCENT_LIGHT,
+        ),
+        ProjectEcosystem::Other => (theme::CONTROL_BG, theme::BORDER, theme::TEXT_SECONDARY),
+    }
+}
+
+fn skipped_reason_colors(reason: &SkippedItemReason) -> (Color32, Color32, Color32) {
+    match reason {
+        SkippedItemReason::InUseLocked | SkippedItemReason::NotEmpty => (
+            theme::ACCENT_SOFT_BG,
+            theme::ACCENT_BORDER,
+            theme::ACCENT_LIGHT,
+        ),
+        SkippedItemReason::AccessDenied | SkippedItemReason::Other(_) => (
+            theme::MUTED_BG,
+            theme::MUTED_BORDER,
+            theme::MUTED_FG,
+        ),
+        SkippedItemReason::ReparsePoint
+        | SkippedItemReason::ProtectedPath
+        | SkippedItemReason::RuleNotMatched => (
+            theme::AUDIO_SOFT_BG,
+            theme::AUDIO_BORDER,
+            theme::AUDIO_ACCENT_LIGHT,
+        ),
+    }
+}
+
+fn format_count(n: u64) -> String {
+    let s = n.to_string();
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, &b) in bytes.iter().enumerate() {
+        if i > 0 && (bytes.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(b as char);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cleaner::project::{ProjectArtifact, ProjectGroup, PurgeSkippedItem};
+
+    fn fixture_scan() -> ProjectScan {
+        let root = PathBuf::from(r"E:\Projects");
+        let rust_root = root.join("lumina-pro");
+        let js_root = root.join("web-dashboard");
+        let py_root = root.join("ml-lab");
+
+        let artifacts = vec![
+            ProjectArtifact {
+                path: rust_root.join("target"),
+                project_root: rust_root.clone(),
+                project_name: "lumina-pro".into(),
+                ecosystem: ProjectEcosystem::Rust,
+                kind: "Cargo build",
+                bytes: 2_500_000_000,
+                files: 18_420,
+                modified_unix: 1_700_000_000,
+                stale_days: 5,
+                git_verified: true,
+            },
+            ProjectArtifact {
+                path: js_root.join("node_modules"),
+                project_root: js_root.clone(),
+                project_name: "web-dashboard".into(),
+                ecosystem: ProjectEcosystem::JavaScript,
+                kind: "JS dependencies",
+                bytes: 840_000_000,
+                files: 42_100,
+                modified_unix: 1_690_000_000,
+                stale_days: 65,
+                git_verified: true,
+            },
+            ProjectArtifact {
+                path: js_root.join(".next"),
+                project_root: js_root.clone(),
+                project_name: "web-dashboard".into(),
+                ecosystem: ProjectEcosystem::JavaScript,
+                kind: "Next.js build",
+                bytes: 160_000_000,
+                files: 1_240,
+                modified_unix: 1_690_000_000,
+                stale_days: 65,
+                git_verified: true,
+            },
+            ProjectArtifact {
+                path: py_root.join(".venv"),
+                project_root: py_root.clone(),
+                project_name: "ml-lab".into(),
+                ecosystem: ProjectEcosystem::Python,
+                kind: "Python venv",
+                bytes: 420_000_000,
+                files: 9_800,
+                modified_unix: 1_680_000_000,
+                stale_days: 120,
+                git_verified: false,
+            },
+        ];
+
+        let projects = vec![
+            ProjectGroup {
+                name: "lumina-pro".into(),
+                root: rust_root,
+                ecosystem: ProjectEcosystem::Rust,
+                total_bytes: 2_500_000_000,
+                total_files: 18_420,
+                last_modified_unix: 1_700_000_000,
+                stale_days: 5,
+                artifact_indices: vec![0],
+            },
+            ProjectGroup {
+                name: "web-dashboard".into(),
+                root: js_root,
+                ecosystem: ProjectEcosystem::JavaScript,
+                total_bytes: 1_000_000_000,
+                total_files: 43_340,
+                last_modified_unix: 1_690_000_000,
+                stale_days: 65,
+                artifact_indices: vec![1, 2],
+            },
+            ProjectGroup {
+                name: "ml-lab".into(),
+                root: py_root,
+                ecosystem: ProjectEcosystem::Python,
+                total_bytes: 420_000_000,
+                total_files: 9_800,
+                last_modified_unix: 1_680_000_000,
+                stale_days: 120,
+                artifact_indices: vec![3],
+            },
+        ];
+
+        ProjectScan {
+            root,
+            artifacts,
+            projects,
+            total_bytes: 3_920_000_000,
+            total_files: 71_560,
+            dirs_visited: 320,
+            duration_ms: 145,
+            limited: false,
+        }
+    }
+
+    #[test]
+    fn project_purge_layout_and_columns_align_at_supported_widths() {
+        let mut purge = ProjectPurge::default();
+        purge.path = r"E:\Projects".into();
+        purge.discovered_roots = Some(vec![PathBuf::from(r"E:\Projects")]);
+        let scan = fixture_scan();
+        purge.selected.insert(scan.artifacts[1].path.clone());
+        purge.scan = Some(scan);
+        purge.scan_generation = 1;
+
+        let ctx = Context::default();
+        theme::apply_theme(&ctx);
+
+        for (width, height) in [(720.0, 560.0), (960.0, 680.0), (1200.0, 760.0)] {
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        Vec2::new(width, height),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let available = ui.available_width();
+                        purge.show(ui, true);
+                        assert!(
+                            ui.min_rect().width() <= available + 1.0,
+                            "Project Purge overflowed at {width}: min={:?}, avail={available}",
+                            ui.min_rect()
+                        );
+                    });
+                },
+            );
+
+            let mut labels = std::collections::HashMap::new();
+            for shape in &output.shapes {
+                if let egui::Shape::Text(text) = &shape.shape {
+                    let bounds = text.galley.rect.translate(text.pos.to_vec2());
+                    labels.insert(text.galley.text(), (bounds, shape.clip_rect));
+                }
+            }
+            let rect = |label: &str| {
+                labels
+                    .get(label)
+                    .unwrap_or_else(|| panic!("missing label {label:?} at {width}x{height}"))
+                    .0
+            };
+
+            // Verify key chrome & project rows render inside bounds
+            let purge_btn = rect("Purge to Recycle Bin");
+            assert!(
+                purge_btn.bottom() <= height + 1.0,
+                "Purge button clipped at {width}x{height}: {:?}",
+                purge_btn
+            );
+            assert!(rect("Scan").right() <= width + 1.0);
+            assert!(rect("lumina-pro").left() < rect("2.33 GB").left());
+
+            // Verify right-aligned numeric columns align across project cards
+            let r1 = rect("2.33 GB").right();
+            let r2 = rect("954 MB").right();
+            let r3 = rect("401 MB").right();
+            assert!(
+                (r1 - r2).abs() <= 1.5 && (r2 - r3).abs() <= 1.5,
+                "size column misaligned at {width}: {r1}, {r2}, {r3}"
+            );
+        }
+    }
+
+    #[test]
+    fn filters_stale_age_and_sorting_work_accurately() {
+        let mut purge = ProjectPurge::default();
+        purge.discovered_roots = Some(Vec::new());
+        purge.scan = Some(fixture_scan());
+        purge.scan_generation = 1;
+
+        // Default: Largest first -> lumina-pro (2.5G), web-dashboard (1.0G), ml-lab (420M)
+        purge.ensure_view_cache();
+        assert_eq!(purge.cached_projects.len(), 3);
+        let scan = purge.scan.as_ref().unwrap();
+        assert_eq!(scan.projects[purge.cached_projects[0].project_idx].name, "lumina-pro");
+        assert_eq!(scan.projects[purge.cached_projects[1].project_idx].name, "web-dashboard");
+        assert_eq!(scan.projects[purge.cached_projects[2].project_idx].name, "ml-lab");
+
+        // Sort by oldest/stale first -> ml-lab (120d), web-dashboard (65d), lumina-pro (5d)
+        purge.sort_mode = SortMode::OldestFirst;
+        purge.ensure_view_cache();
+        let scan = purge.scan.as_ref().unwrap();
+        assert_eq!(scan.projects[purge.cached_projects[0].project_idx].name, "ml-lab");
+        assert_eq!(scan.projects[purge.cached_projects[1].project_idx].name, "web-dashboard");
+        assert_eq!(scan.projects[purge.cached_projects[2].project_idx].name, "lumina-pro");
+
+        // Stale filter > 30 days excludes lumina-pro (5d)
+        purge.stale_filter = StaleFilter::Days30;
+        purge.ensure_view_cache();
+        assert_eq!(purge.cached_projects.len(), 2);
+
+        // Stale filter > 90 days keeps only ml-lab (120d)
+        purge.stale_filter = StaleFilter::Days90;
+        purge.ensure_view_cache();
+        assert_eq!(purge.cached_projects.len(), 1);
+        assert_eq!(
+            purge.scan.as_ref().unwrap().projects[purge.cached_projects[0].project_idx].name,
+            "ml-lab"
+        );
+
+        // Ecosystem filter + search
+        purge.stale_filter = StaleFilter::All;
+        purge.ecosystem_filter = Some(ProjectEcosystem::JavaScript);
+        purge.search = ".next".into();
+        purge.ensure_view_cache();
+        assert_eq!(purge.cached_projects.len(), 1);
+        assert_eq!(purge.cached_projects[0].visible_artifact_indices.len(), 1);
+        assert_eq!(purge.cached_projects[0].visible_bytes, 160_000_000);
+    }
+
+    #[test]
+    fn expanded_project_artifacts_and_post_purge_report_render_cleanly() {
+        let mut purge = ProjectPurge::default();
+        purge.path = r"E:\Projects".into();
+        purge.discovered_roots = Some(Vec::new());
+        let scan = fixture_scan();
+        purge.expanded_projects.insert(scan.projects[1].root.clone());
+        purge.scan = Some(scan);
+        purge.scan_generation = 1;
+        purge.last_purge = Some(PostPurgeBanner {
+            result: ProjectPurgeResult {
+                mode: PurgeMode::Permanent,
+                freed_bytes: 512 * 1024 * 1024,
+                purged_paths: vec![PathBuf::from(r"E:\Projects\old\target")],
+                deleted_files: 4_200,
+                deleted_dirs: 85,
+                skipped: vec![PurgeSkippedItem {
+                    path: PathBuf::from(r"E:\Projects\old\target\lock.pid"),
+                    reason: SkippedItemReason::InUseLocked,
+                    detail: "File is open in cargo.exe".into(),
+                }],
+                duration_ms: 95,
+                cancelled: false,
+            },
+            expanded: true,
+        });
+
+        let ctx = Context::default();
+        theme::apply_theme(&ctx);
+        for (width, height) in [(720.0, 680.0), (960.0, 720.0)] {
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        Vec2::new(width, height),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let available = ui.available_width();
+                        purge.show(ui, true);
+                        assert!(
+                            ui.min_rect().width() <= available + 1.0,
+                            "expanded Project Purge overflowed at {width}"
+                        );
+                    });
+                },
+            );
+            let texts: Vec<&str> = output
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text()),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                texts.iter().any(|t| t.contains("Permanently deleted")),
+                "missing purge report heading at {width}"
+            );
+            assert!(
+                texts.iter().any(|t| t.contains("In use / locked")),
+                "missing skipped reason badge at {width}"
+            );
+            assert!(
+                texts.iter().any(|t| t.contains("node_modules")),
+                "missing expanded artifact row at {width}"
+            );
+            assert!(
+                texts.iter().any(|t| t.contains("JS dependencies")),
+                "missing artifact kind badge at {width}"
+            );
         }
     }
 }

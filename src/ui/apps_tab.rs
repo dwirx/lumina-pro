@@ -11,8 +11,8 @@ use crate::backend::apps::{
     self, AppIdentity, AppInventory, AppSize, CleanupReport, InstalledApp, LeftoverTarget,
     RemovedApp, UninstallOutcome,
 };
-use crate::ui::theme;
 use crate::backend::local_storage::{Kind, LocalStorage};
+use crate::ui::theme;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum View {
@@ -67,6 +67,10 @@ pub struct AppsTab {
     loaded: bool,
     message: Option<(String, egui::Color32)>,
     cleanup_report: Option<CleanupReport>,
+    inventory_generation: u64,
+    sizes_generation: u64,
+    cached_list_key: (u64, u64, View, bool, String, usize, usize),
+    cached_list_indices: Vec<usize>,
 }
 
 impl AppsTab {
@@ -86,6 +90,7 @@ impl AppsTab {
     fn set_inventory(&mut self, inventory: AppInventory, ctx: &Context) {
         self.sizes = None;
         self.inventory = inventory;
+        self.inventory_generation = self.inventory_generation.wrapping_add(1);
         let mut jobs: VecDeque<_> = self
             .inventory
             .installed
@@ -138,12 +143,15 @@ impl AppsTab {
     }
 
     fn poll_sizes(&mut self) {
+        let mut updated = false;
         if let Some(worker) = &self.sizes {
             loop {
                 match worker.results.try_recv() {
                     Ok((i, bytes)) => {
-                        self.inventory.installed[i].size =
-                            bytes.map_or(AppSize::Unknown, AppSize::Folder)
+                        if let Some(app) = self.inventory.installed.get_mut(i) {
+                            app.size = bytes.map_or(AppSize::Unknown, AppSize::Folder);
+                            updated = true;
+                        }
                     }
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => {
@@ -151,12 +159,16 @@ impl AppsTab {
                         for app in &mut self.inventory.installed {
                             if matches!(app.size, AppSize::Pending) {
                                 app.size = AppSize::Unknown;
+                                updated = true;
                             }
                         }
                         break;
                     }
                 }
             }
+        }
+        if updated {
+            self.sizes_generation = self.sizes_generation.wrapping_add(1);
         }
     }
 
@@ -322,52 +334,73 @@ impl AppsTab {
         if self.view == View::Installed {
             ui.checkbox(&mut self.largest_first, "Largest first");
         }
-        let query = match self.view {
-            View::Installed => &self.search,
-            View::Leftovers => &self.leftovers_search,
-        }
-        .trim()
-        .to_lowercase();
-        let matches = |app: &AppIdentity| {
-            query.is_empty()
-                || app.name.to_lowercase().contains(&query)
-                || app.publisher.to_lowercase().contains(&query)
-                || app.source.label().to_lowercase().contains(&query)
+        let raw_query = match self.view {
+            View::Installed => self.search.as_str(),
+            View::Leftovers => self.leftovers_search.as_str(),
         };
-        let mut apps: Vec<_> = match self.view {
-            View::Installed => self
-                .inventory
-                .installed
-                .iter()
-                .filter(|app| matches(&app.identity) || app.version.to_lowercase().contains(&query))
-                .map(|app| (&app.identity, Some(app), None))
-                .collect(),
-            View::Leftovers => self
-                .inventory
-                .removed
-                .iter()
-                .filter(|app| {
-                    matches(&app.identity)
-                        || app
-                            .leftovers
-                            .iter()
-                            .any(|item| item.location().to_lowercase().contains(&query))
-                })
-                .map(|app| (&app.identity, None, Some(app.leftovers.len())))
-                .collect(),
-        };
-        if self.view == View::Installed && self.largest_first {
-            apps.sort_by_cached_key(|(_, entry, _)| {
-                std::cmp::Reverse(entry.and_then(|app| match app.size {
-                    AppSize::Reported(bytes) | AppSize::Folder(bytes) => Some(bytes),
-                    _ => None,
-                }))
-            });
+        let cache_key = (
+            self.inventory_generation,
+            if self.view == View::Installed && self.largest_first {
+                self.sizes_generation
+            } else {
+                0
+            },
+            self.view,
+            self.largest_first,
+            raw_query.to_owned(),
+            self.inventory.installed.len(),
+            self.inventory.removed.len(),
+        );
+        if self.cached_list_key != cache_key {
+            let query = raw_query.trim().to_lowercase();
+            let matches = |app: &AppIdentity| {
+                query.is_empty()
+                    || app.name.to_lowercase().contains(&query)
+                    || app.publisher.to_lowercase().contains(&query)
+                    || app.source.label().to_lowercase().contains(&query)
+            };
+            let mut indices: Vec<usize> = match self.view {
+                View::Installed => self
+                    .inventory
+                    .installed
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, app)| {
+                        matches(&app.identity) || app.version.to_lowercase().contains(&query)
+                    })
+                    .map(|(idx, _)| idx)
+                    .collect(),
+                View::Leftovers => self
+                    .inventory
+                    .removed
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, app)| {
+                        matches(&app.identity)
+                            || app
+                                .leftovers
+                                .iter()
+                                .any(|item| item.location().to_lowercase().contains(&query))
+                    })
+                    .map(|(idx, _)| idx)
+                    .collect(),
+            };
+            if self.view == View::Installed && self.largest_first {
+                let installed = &self.inventory.installed;
+                indices.sort_by_cached_key(|&idx| {
+                    std::cmp::Reverse(installed.get(idx).and_then(|app| match app.size {
+                        AppSize::Reported(bytes) | AppSize::Folder(bytes) => Some(bytes),
+                        _ => None,
+                    }))
+                });
+            }
+            self.cached_list_indices = indices;
+            self.cached_list_key = cache_key;
         }
-        if apps.is_empty() {
+        if self.cached_list_indices.is_empty() {
             ui.label(if self.worker.is_some() {
                 "Scanning…"
-            } else if !query.is_empty() {
+            } else if !raw_query.trim().is_empty() {
                 "No matching apps."
             } else if self.view == View::Installed {
                 "No installed apps were found."
@@ -376,12 +409,32 @@ impl AppsTab {
             });
             return;
         }
+        let view = self.view;
+        let indices = &self.cached_list_indices;
+        let installed = &self.inventory.installed;
+        let removed = &self.inventory.removed;
+        let current = &mut self.current;
+        let selected_leftovers = &mut self.selected;
         ScrollArea::vertical()
-            .id_salt(("apps_list", self.view == View::Leftovers))
+            .id_salt(("apps_list", view == View::Leftovers))
             .auto_shrink([false, false])
-            .show_rows(ui, 44.0, apps.len(), |ui, range| {
-                for &(app, entry, leftover_count) in &apps[range] {
-                    let selected = self.current.as_ref() == Some(app);
+            .show_rows(ui, 44.0, indices.len(), |ui, range| {
+                for &idx in &indices[range] {
+                    let (app, entry, leftover_count) = match view {
+                        View::Installed => {
+                            let Some(entry) = installed.get(idx) else {
+                                continue;
+                            };
+                            (&entry.identity, Some(entry), None)
+                        }
+                        View::Leftovers => {
+                            let Some(entry) = removed.get(idx) else {
+                                continue;
+                            };
+                            (&entry.identity, None, Some(entry.leftovers.len()))
+                        }
+                    };
+                    let selected = current.as_ref() == Some(app);
                     if ui
                         .push_id((app.source, &app.key), |ui| {
                             app_row(ui, app, entry, leftover_count, selected)
@@ -389,8 +442,8 @@ impl AppsTab {
                         .inner
                         && !selected
                     {
-                        self.current = Some(app.clone());
-                        self.selected.clear();
+                        *current = Some(app.clone());
+                        selected_leftovers.clear();
                     }
                 }
             });
@@ -505,7 +558,7 @@ impl AppsTab {
                         }
                         Action::Cleanup(_, selected) => {
                             ui.label(format!(
-                                "{} selected items. Folders and their contents go to the Recycle Bin. Registry keys are backed up before removal.",
+                                "{} selected items. Files and folders go to the Recycle Bin. Registry keys are backed up before removal.",
                                 selected.len()
                             ));
                             ScrollArea::vertical().max_height(145.0).show(ui, |ui| {
@@ -607,7 +660,12 @@ impl AppsTab {
                     UninstallOutcome::Unverified => ("Removal could not be confirmed. Refresh Apps after the uninstaller finishes.", theme::TEXT_SECONDARY),
                 };
                 if let Some(store) = &self.storage {
-                    store.record(Kind::Operation, format!("Uninstall {}", app.name), None, detail);
+                    store.record(
+                        Kind::Operation,
+                        format!("Uninstall {}", app.name),
+                        None,
+                        detail,
+                    );
                 }
                 self.set_inventory(inventory, ctx);
                 self.message = Some((format!("{} · {detail}", app.name), color));
@@ -619,14 +677,24 @@ impl AppsTab {
                     Ok(report) => {
                         let feedback = cleanup_feedback(&report);
                         if let Some(store) = &self.storage {
-                            store.record(Kind::Operation, "App leftovers cleanup", None, feedback.0.clone());
+                            store.record(
+                                Kind::Operation,
+                                "App leftovers cleanup",
+                                None,
+                                feedback.0.clone(),
+                            );
                         }
                         self.message = Some(feedback);
                         self.cleanup_report = Some(report);
                     }
                     Err(error) => {
                         if let Some(store) = &self.storage {
-                            store.record(Kind::Operation, "App leftovers cleanup", None, "Cleanup failed. Open Apps for the error details.");
+                            store.record(
+                                Kind::Operation,
+                                "App leftovers cleanup",
+                                None,
+                                "Cleanup failed. Open Apps for the error details.",
+                            );
                         }
                         self.message = Some((error, theme::STATUS_ERR));
                     }
@@ -634,7 +702,12 @@ impl AppsTab {
             }
             Completed::Uninstall(app, Err(error)) => {
                 if let Some(store) = &self.storage {
-                    store.record(Kind::Operation, format!("Uninstall {}", app.name), None, "Uninstall failed.");
+                    store.record(
+                        Kind::Operation,
+                        format!("Uninstall {}", app.name),
+                        None,
+                        "Uninstall failed.",
+                    );
                 }
                 self.message = Some((format!("{} · {error}", app.name), theme::STATUS_ERR));
             }
@@ -681,7 +754,7 @@ fn cleanup_feedback(report: &CleanupReport) -> (String, egui::Color32) {
         return (message, theme::STATUS_ERR);
     }
     let summary = format!(
-        "{} folders recycled · {} registry keys removed",
+        "{} items recycled · {} registry keys removed",
         report.recycled, report.registry_removed
     );
     if skipped == 0 {
@@ -904,9 +977,14 @@ fn leftover_details(
                                 {
                                     update_leftover_selection(selected, app, &item.target, checked);
                                 }
-                                if let LeftoverTarget::Folder(path) = &item.target {
+                                let open_target = match &item.target {
+                                    LeftoverTarget::Folder(path) => Some(path.as_path()),
+                                    LeftoverTarget::File(path) => path.parent(),
+                                    LeftoverTarget::UserRegistry(_) => None,
+                                };
+                                if let Some(path) = open_target {
                                     if ui.small_button("Open folder").clicked() {
-                                        action = Some(LeftoverAction::Open(path.clone()));
+                                        action = Some(LeftoverAction::Open(path.to_path_buf()));
                                     }
                                 }
                                 if ui.small_button("Copy path").clicked() {

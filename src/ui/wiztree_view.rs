@@ -27,7 +27,7 @@ use egui::{
 use super::analyze_tools::AnalyzeTools;
 use crate::cleaner::{self, is_analyze_recyclable as is_safe_to_recycle, DiskTree};
 use crate::types::{
-    format_bytes, CleanerError, DiskEntry, ExtensionStat, FileCategory, FileSearchItem,
+    format_bytes, CleanerError, DiskEntry, FileCategory, FileSearchItem,
     ScanEngineKind, ScanProgress,
 };
 use crate::ui::theme::{self, ActionStyle};
@@ -110,6 +110,12 @@ pub struct WizTreeViewState {
     confirm_recycle_path: Option<PathBuf>,
     analyze_tools: AnalyzeTools,
     recycled_paths: HashSet<PathBuf>,
+    recycled_generation: u64,
+
+    // Cached treemap inputs so hovering/moving the cursor never re-queries or re-clones
+    cached_treemap_key: (WizTreeSubTab, PathBuf, u64, u64, String, Option<String>),
+    cached_treemap_title: String,
+    cached_treemap_items: Vec<TreemapItem>,
 }
 
 impl Default for WizTreeViewState {
@@ -150,6 +156,17 @@ impl WizTreeViewState {
             confirm_recycle_path: None,
             analyze_tools: AnalyzeTools::default(),
             recycled_paths: HashSet::new(),
+            recycled_generation: 0,
+            cached_treemap_key: (
+                WizTreeSubTab::TreeView,
+                PathBuf::new(),
+                0,
+                0,
+                String::new(),
+                None,
+            ),
+            cached_treemap_title: String::new(),
+            cached_treemap_items: Vec::new(),
         }
     }
 
@@ -186,6 +203,7 @@ impl WizTreeViewState {
             self.cached_children.clear();
             self.cached_file_results.clear();
             self.recycled_paths.clear();
+            self.recycled_generation = self.recycled_generation.wrapping_add(1);
             self.active_ext_filter = None;
             self.active_category_filter = None;
             self.tree_filter.clear();
@@ -297,6 +315,7 @@ impl WizTreeViewState {
                         self.selected_path = None;
                         self.confirm_recycle_path = None;
                         self.recycled_paths.clear();
+            self.recycled_generation = self.recycled_generation.wrapping_add(1);
                         self.finder.reset();
                         self.disk_tree = Some(Arc::new(tree));
                         feedback = Some(WizTreeFeedback::Success(summary));
@@ -457,6 +476,7 @@ pub fn render_wiztree_view(
                     moved.len()
                 )));
                 state.recycled_paths.extend(moved);
+                state.recycled_generation = state.recycled_generation.wrapping_add(1);
                 if state.is_recycled(&state.current_dir) {
                     if let Some(root) = state.disk_tree.as_ref().map(|tree| tree.root()) {
                         let dir = state.current_dir
@@ -968,256 +988,277 @@ fn render_tree_view(
     let recycle_ready = !state.analyze_tools.busy() && !state.is_scanning();
     let mut recycle_request: Option<PathBuf> = None;
 
-    ScrollArea::vertical()
-        .id_salt("wiztree_tree_entries_scroll")
-        .max_height(list_h)
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 3.0;
+    if visible_indices.is_empty() {
+        ui.add_space(16.0);
+        ui.vertical_centered(|ui| {
+            let msg = if filter_lower.is_empty() {
+                "Empty folder (or no accessible files)"
+            } else {
+                "No entries match this folder filter"
+            };
+            ui.label(RichText::new(msg).size(11.5).color(theme::TEXT_MUTED));
+        });
+    } else {
+        let cap = visible_indices.len().min(300);
+        let row_h = 34.0;
+        let show_footer = visible_indices.len() > cap;
+        let scroll_h = if show_footer {
+            (list_h - 22.0).max(60.0)
+        } else {
+            list_h
+        };
+        ScrollArea::vertical()
+            .id_salt("wiztree_tree_entries_scroll")
+            .max_height(scroll_h)
+            .auto_shrink([false, false])
+            .show_rows(ui, row_h, cap, |ui, range| {
+                ui.spacing_mut().item_spacing.y = 3.0;
+                for &idx in &visible_indices[range] {
+                    let entry = &state.cached_children[idx];
+                    let share =
+                        (entry.size_bytes as f64 / parent_total as f64).clamp(0.0, 1.0) as f32;
+                    let pct = share * 100.0;
+                    let is_dir = entry.is_dir;
+                    let is_selected = state.selected_path.as_deref() == Some(entry.path.as_path());
+                    let safe_recycle = is_safe_to_recycle(&entry.path);
 
-            if visible_indices.is_empty() {
-                ui.add_space(16.0);
-                ui.vertical_centered(|ui| {
-                    let msg = if filter_lower.is_empty() {
-                        "Empty folder (or no accessible files)"
+                    let row_bg = if is_selected {
+                        theme::CLEANER_SOFT_BG
                     } else {
-                        "No entries match this folder filter"
+                        theme::SURFACE_ALT
                     };
-                    ui.label(RichText::new(msg).size(11.5).color(theme::TEXT_MUTED));
-                });
-                return;
-            }
+                    let row_border = if is_selected {
+                        theme::CLEANER_BORDER
+                    } else {
+                        theme::BORDER_SUBTLE
+                    };
 
-            let cap = visible_indices.len().min(300);
-            for &idx in &visible_indices[..cap] {
-                let entry = &state.cached_children[idx];
-                let share = (entry.size_bytes as f64 / parent_total as f64).clamp(0.0, 1.0) as f32;
-                let pct = share * 100.0;
-                let is_dir = entry.is_dir;
-                let is_selected = state.selected_path.as_deref() == Some(entry.path.as_path());
-                let safe_recycle = is_safe_to_recycle(&entry.path);
+                    let row_resp = Frame::none()
+                        .fill(row_bg)
+                        .stroke(Stroke::new(1.0_f32, row_border))
+                        .rounding(Rounding::same(6.0))
+                        .inner_margin(Margin::symmetric(8.0, 4.0))
+                        .show(ui, |ui| {
+                            let mut row_action_clicked = false;
 
-                let row_bg = if is_selected {
-                    theme::CLEANER_SOFT_BG
-                } else {
-                    theme::SURFACE_ALT
-                };
-                let row_border = if is_selected {
-                    theme::CLEANER_BORDER
-                } else {
-                    theme::BORDER_SUBTLE
-                };
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(ui.available_width(), 24.0),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
 
-                let row_resp = Frame::none()
-                    .fill(row_bg)
-                    .stroke(Stroke::new(1.0_f32, row_border))
-                    .rounding(Rounding::same(6.0))
-                    .inner_margin(Margin::symmetric(8.0, 4.0))
-                    .show(ui, |ui| {
-                        let mut row_action_clicked = false;
-
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(ui.available_width(), 24.0),
-                            Layout::left_to_right(Align::Center),
-                            |ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-
-                                row_action_clicked |= state.analyze_tools.checkbox(ui, &entry.path, safe_recycle, recycle_ready);
-
-                                // Icon (folder vs file with category tint)
-                                let (icon_rect, _) =
-                                    ui.allocate_exact_size(Vec2::new(16.0, 16.0), Sense::hover());
-                                if is_dir {
-                                    theme::draw_folder_icon(
-                                        ui.painter(),
-                                        icon_rect.center(),
-                                        15.0,
-                                        theme::ACCENT_LIGHT,
-                                    );
-                                } else {
-                                    theme::draw_file_icon(
-                                        ui.painter(),
-                                        icon_rect.center(),
-                                        14.0,
-                                        file_category_color(entry.category),
-                                    );
-                                }
-
-                                // Name + proportional bar
-                                let right_cols_w = 274.0;
-                                let mid_w = (ui.available_width() - right_cols_w).max(90.0);
-                                ui.allocate_ui_with_layout(
-                                    Vec2::new(mid_w, 24.0),
-                                    Layout::top_down(Align::LEFT),
-                                    |ui| {
-                                        ui.spacing_mut().item_spacing.y = 2.0;
-                                        let name_lbl = ui.add(
-                                            egui::Label::new(
-                                                RichText::new(&entry.name)
-                                                    .size(11.5)
-                                                    .strong()
-                                                    .color(if is_dir {
-                                                        theme::TEXT_PRIMARY
-                                                    } else {
-                                                        theme::TEXT_SECONDARY
-                                                    }),
-                                            )
-                                            .truncate(),
-                                        );
-                                        let tip = if is_dir {
-                                            format!(
-                                                "{}\n{} | {} files | {:.1}% of folder\nClick row to drill down",
-                                                entry.path.display(),
-                                                format_bytes(entry.size_bytes),
-                                                format_count(entry.file_count),
-                                                pct
-                                            )
-                                        } else {
-                                            format!(
-                                                "{}\n{} ({}) | {:.1}% of folder",
-                                                entry.path.display(),
-                                                format_bytes(entry.size_bytes),
-                                                entry.category,
-                                                pct
-                                            )
-                                        };
-                                        name_lbl.on_hover_text(tip);
-
-                                        let (bar_rect, _) = ui.allocate_exact_size(
-                                            Vec2::new(ui.available_width(), 4.0),
-                                            Sense::hover(),
-                                        );
-                                        let bar_col = if is_dir {
-                                            theme::CLEANER_ACCENT_LIGHT
-                                        } else {
-                                            file_category_color(entry.category)
-                                        };
-                                        theme::draw_usage_bar(ui.painter(), bar_rect, share, bar_col);
-                                    },
-                                );
-
-                                // Right-aligned metric columns + actions
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    ui.spacing_mut().item_spacing.x = 5.0;
-
-                                    if theme::action_button(
+                                    row_action_clicked |= state.analyze_tools.checkbox(
                                         ui,
-                                        "Recycle",
-                                        Vec2::new(54.0, 20.0),
-                                        ActionStyle::Neutral,
-                                        safe_recycle && recycle_ready,
-                                    )
-                                    .on_hover_text(if safe_recycle {
-                                        "Move to Recycle Bin (asks confirmation)"
+                                        &entry.path,
+                                        safe_recycle,
+                                        recycle_ready,
+                                    );
+
+                                    // Icon (folder vs file with category tint)
+                                    let (icon_rect, _) = ui.allocate_exact_size(
+                                        Vec2::new(16.0, 16.0),
+                                        Sense::hover(),
+                                    );
+                                    if is_dir {
+                                        theme::draw_folder_icon(
+                                            ui.painter(),
+                                            icon_rect.center(),
+                                            15.0,
+                                            theme::ACCENT_LIGHT,
+                                        );
                                     } else {
-                                        "Protected system folder"
-                                    })
-                                    .clicked()
-                                    {
-                                        recycle_request = Some(entry.path.clone());
-                                        row_action_clicked = true;
+                                        theme::draw_file_icon(
+                                            ui.painter(),
+                                            icon_rect.center(),
+                                            14.0,
+                                            file_category_color(entry.category),
+                                        );
                                     }
 
-                                    if theme::action_button(
-                                        ui,
-                                        "Open",
-                                        Vec2::new(40.0, 20.0),
-                                        ActionStyle::Neutral,
-                                        true,
-                                    )
-                                    .on_hover_text(format!(
-                                        "Reveal {} in Windows Explorer",
-                                        entry.path.display()
-                                    ))
-                                    .clicked()
-                                    {
-                                        open_path = Some(entry.path.clone());
-                                        row_action_clicked = true;
-                                    }
-
-                                    // Files count column
-                                    let count_str = if is_dir {
-                                        format_count(entry.file_count)
-                                    } else {
-                                        entry.category.to_string()
-                                    };
+                                    // Name + proportional bar
+                                    let right_cols_w = 274.0;
+                                    let mid_w = (ui.available_width() - right_cols_w).max(90.0);
                                     ui.allocate_ui_with_layout(
-                                        Vec2::new(56.0, 20.0),
-                                        Layout::right_to_left(Align::Center),
+                                        Vec2::new(mid_w, 24.0),
+                                        Layout::top_down(Align::LEFT),
                                         |ui| {
-                                            ui.add(
+                                            ui.spacing_mut().item_spacing.y = 2.0;
+                                            let name_lbl = ui.add(
                                                 egui::Label::new(
-                                                    RichText::new(count_str)
-                                                        .size(10.5)
-                                                        .color(theme::TEXT_MUTED),
+                                                    RichText::new(&entry.name)
+                                                        .size(11.5)
+                                                        .strong()
+                                                        .color(if is_dir {
+                                                            theme::TEXT_PRIMARY
+                                                        } else {
+                                                            theme::TEXT_SECONDARY
+                                                        }),
                                                 )
                                                 .truncate(),
                                             );
-                                        },
-                                    );
+                                            name_lbl.on_hover_ui(|ui| {
+                                                if is_dir {
+                                                    ui.label(format!(
+                                                        "{}\n{} | {} files | {:.1}% of folder\nClick row to drill down",
+                                                        entry.path.display(),
+                                                        format_bytes(entry.size_bytes),
+                                                        format_count(entry.file_count),
+                                                        pct
+                                                    ));
+                                                } else {
+                                                    ui.label(format!(
+                                                        "{}\n{} ({}) | {:.1}% of folder",
+                                                        entry.path.display(),
+                                                        format_bytes(entry.size_bytes),
+                                                        entry.category,
+                                                        pct
+                                                    ));
+                                                }
+                                            });
 
-                                    // % of parent column
-                                    ui.allocate_ui_with_layout(
-                                        Vec2::new(44.0, 20.0),
-                                        Layout::right_to_left(Align::Center),
-                                        |ui| {
-                                            ui.label(
-                                                RichText::new(format!("{pct:.1}%"))
-                                                    .size(10.5)
-                                                    .color(theme::TEXT_SECONDARY),
+                                            let (bar_rect, _) = ui.allocate_exact_size(
+                                                Vec2::new(ui.available_width(), 4.0),
+                                                Sense::hover(),
+                                            );
+                                            let bar_col = if is_dir {
+                                                theme::CLEANER_ACCENT_LIGHT
+                                            } else {
+                                                file_category_color(entry.category)
+                                            };
+                                            theme::draw_usage_bar(
+                                                ui.painter(),
+                                                bar_rect,
+                                                share,
+                                                bar_col,
                                             );
                                         },
                                     );
 
-                                    // Exact size column
-                                    ui.allocate_ui_with_layout(
-                                        Vec2::new(66.0, 20.0),
-                                        Layout::right_to_left(Align::Center),
-                                        |ui| {
-                                            ui.label(
-                                                RichText::new(format_bytes(entry.size_bytes))
-                                                    .size(11.0)
-                                                    .strong()
-                                                    .color(theme::TEXT_PRIMARY),
-                                            );
-                                        },
-                                    );
-                                });
-                            },
-                        );
+                                    // Right-aligned metric columns + actions
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.spacing_mut().item_spacing.x = 5.0;
 
-                        row_action_clicked
-                    });
+                                        if theme::action_button(
+                                            ui,
+                                            "Recycle",
+                                            Vec2::new(54.0, 20.0),
+                                            ActionStyle::Neutral,
+                                            safe_recycle && recycle_ready,
+                                        )
+                                        .on_hover_text(if safe_recycle {
+                                            "Move to Recycle Bin (asks confirmation)"
+                                        } else {
+                                            "Protected system folder"
+                                        })
+                                        .clicked()
+                                        {
+                                            recycle_request = Some(entry.path.clone());
+                                            row_action_clicked = true;
+                                        }
 
-                let action_clicked = row_resp.inner;
-                let rect = row_resp.response.rect;
-                if !action_clicked && ui.rect_contains_pointer(rect) {
-                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                    if ui.input(|i| i.pointer.primary_clicked()) {
-                        if is_dir {
-                            navigate_to = Some(entry.path.clone());
-                        } else {
-                            select_target = Some(entry.path.clone());
+                                        if theme::action_button(
+                                            ui,
+                                            "Open",
+                                            Vec2::new(40.0, 20.0),
+                                            ActionStyle::Neutral,
+                                            true,
+                                        )
+                                        .on_hover_ui(|ui| {
+                                            ui.label(format!(
+                                                "Reveal {} in Windows Explorer",
+                                                entry.path.display()
+                                            ));
+                                        })
+                                        .clicked()
+                                        {
+                                            open_path = Some(entry.path.clone());
+                                            row_action_clicked = true;
+                                        }
+
+                                        // Files count column
+                                        let count_str = if is_dir {
+                                            format_count(entry.file_count)
+                                        } else {
+                                            entry.category.to_string()
+                                        };
+                                        ui.allocate_ui_with_layout(
+                                            Vec2::new(56.0, 20.0),
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(count_str)
+                                                            .size(10.5)
+                                                            .color(theme::TEXT_MUTED),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                            },
+                                        );
+
+                                        // % of parent column
+                                        ui.allocate_ui_with_layout(
+                                            Vec2::new(44.0, 20.0),
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                ui.label(
+                                                    RichText::new(format!("{pct:.1}%"))
+                                                        .size(10.5)
+                                                        .color(theme::TEXT_SECONDARY),
+                                                );
+                                            },
+                                        );
+
+                                        // Exact size column
+                                        ui.allocate_ui_with_layout(
+                                            Vec2::new(66.0, 20.0),
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                ui.label(
+                                                    RichText::new(format_bytes(entry.size_bytes))
+                                                        .size(11.0)
+                                                        .strong()
+                                                        .color(theme::TEXT_PRIMARY),
+                                                );
+                                            },
+                                        );
+                                    });
+                                },
+                            );
+
+                            row_action_clicked
+                        });
+
+                    let action_clicked = row_resp.inner;
+                    let rect = row_resp.response.rect;
+                    if !action_clicked && ui.rect_contains_pointer(rect) {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                        if ui.input(|i| i.pointer.primary_clicked()) {
+                            if is_dir {
+                                navigate_to = Some(entry.path.clone());
+                            } else {
+                                select_target = Some(entry.path.clone());
+                            }
                         }
                     }
                 }
-            }
+            });
 
-            if visible_indices.len() > cap {
-                ui.add_space(4.0);
-                ui.vertical_centered(|ui| {
-                    ui.label(
-                        RichText::new(format!(
-                            "Showing top {} of {} entries (use filter to narrow)",
-                            cap,
-                            visible_indices.len()
-                        ))
-                        .size(10.5)
-                        .color(theme::TEXT_MUTED),
-                    );
-                });
-            }
-        });
+        if show_footer {
+            ui.add_space(4.0);
+            ui.vertical_centered(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "Showing top {} of {} entries (use filter to narrow)",
+                        cap,
+                        visible_indices.len()
+                    ))
+                    .size(10.5)
+                    .color(theme::TEXT_MUTED),
+                );
+            });
+        }
+    }
 
     if let Some(dir) = navigate_to {
         state.set_current_dir(dir);
@@ -1430,202 +1471,211 @@ fn render_file_view(
     let mut recycle_request: Option<PathBuf> = None;
     let mut select_target: Option<PathBuf> = None;
 
-    ScrollArea::vertical()
-        .id_salt("wiztree_file_view_scroll")
-        .max_height(list_h)
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 3.0;
+    if visible_indices.is_empty() {
+        ui.add_space(16.0);
+        ui.vertical_centered(|ui| {
+            ui.label(
+                RichText::new("No files match the current search or extension filter")
+                    .size(11.5)
+                    .color(theme::TEXT_MUTED),
+            );
+        });
+    } else {
+        ScrollArea::vertical()
+            .id_salt("wiztree_file_view_scroll")
+            .max_height(list_h)
+            .auto_shrink([false, false])
+            .show_rows(ui, 36.0, visible_indices.len(), |ui, range| {
+                ui.spacing_mut().item_spacing.y = 3.0;
+                for &idx in &visible_indices[range] {
+                    let item = &state.cached_file_results[idx];
+                    let pct =
+                        ((item.size_bytes as f64 / drive_total as f64) * 100.0).clamp(0.0, 100.0);
+                    let is_selected = state.selected_path.as_deref() == Some(item.path.as_path());
+                    let safe_recycle = is_safe_to_recycle(&item.path);
+                    let cat_color = file_category_color(item.category);
 
-            if visible_indices.is_empty() {
-                ui.add_space(16.0);
-                ui.vertical_centered(|ui| {
-                    ui.label(
-                        RichText::new("No files match the current search or extension filter")
-                            .size(11.5)
-                            .color(theme::TEXT_MUTED),
-                    );
-                });
-                return;
-            }
+                    let row_bg = if is_selected {
+                        theme::CLEANER_SOFT_BG
+                    } else {
+                        theme::SURFACE_ALT
+                    };
+                    let row_border = if is_selected {
+                        theme::CLEANER_BORDER
+                    } else {
+                        theme::BORDER_SUBTLE
+                    };
 
-            for &idx in &visible_indices {
-                let item = &state.cached_file_results[idx];
-                let pct = ((item.size_bytes as f64 / drive_total as f64) * 100.0).clamp(0.0, 100.0);
-                let is_selected = state.selected_path.as_deref() == Some(item.path.as_path());
-                let safe_recycle = is_safe_to_recycle(&item.path);
-                let cat_color = file_category_color(item.category);
+                    let row_resp = Frame::none()
+                        .fill(row_bg)
+                        .stroke(Stroke::new(1.0_f32, row_border))
+                        .rounding(Rounding::same(6.0))
+                        .inner_margin(Margin::symmetric(8.0, 4.0))
+                        .show(ui, |ui| {
+                            let mut action_clicked = false;
 
-                let row_bg = if is_selected {
-                    theme::CLEANER_SOFT_BG
-                } else {
-                    theme::SURFACE_ALT
-                };
-                let row_border = if is_selected {
-                    theme::CLEANER_BORDER
-                } else {
-                    theme::BORDER_SUBTLE
-                };
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(ui.available_width(), 26.0),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
 
-                let row_resp = Frame::none()
-                    .fill(row_bg)
-                    .stroke(Stroke::new(1.0_f32, row_border))
-                    .rounding(Rounding::same(6.0))
-                    .inner_margin(Margin::symmetric(8.0, 4.0))
-                    .show(ui, |ui| {
-                        let mut action_clicked = false;
+                                    action_clicked |= state.analyze_tools.checkbox(
+                                        ui,
+                                        &item.path,
+                                        safe_recycle,
+                                        recycle_ready,
+                                    );
 
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(ui.available_width(), 26.0),
-                            Layout::left_to_right(Align::Center),
-                            |ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
+                                    // Category color dot
+                                    let (dot_rect, _) = ui.allocate_exact_size(
+                                        Vec2::new(10.0, 10.0),
+                                        Sense::hover(),
+                                    );
+                                    ui.painter()
+                                        .circle_filled(dot_rect.center(), 4.2, cat_color);
 
-                                action_clicked |= state.analyze_tools.checkbox(ui, &item.path, safe_recycle, recycle_ready);
+                                    // Filename + parent directory snippet
+                                    let right_w = 276.0;
+                                    let mid_w = (ui.available_width() - right_w).max(100.0);
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(mid_w, 26.0),
+                                        Layout::top_down(Align::LEFT),
+                                        |ui| {
+                                            ui.spacing_mut().item_spacing.y = 0.0;
+                                            let parent_str = item
+                                                .path
+                                                .parent()
+                                                .map(|p| p.display().to_string())
+                                                .unwrap_or_default();
 
-                                // Category color dot
-                                let (dot_rect, _) =
-                                    ui.allocate_exact_size(Vec2::new(10.0, 10.0), Sense::hover());
-                                ui.painter()
-                                    .circle_filled(dot_rect.center(), 4.2, cat_color);
+                                            let show_tip = |ui: &mut Ui| {
+                                                ui.label(format!(
+                                                    "{}\nSize: {} (Allocated: {})\nType: {} | {:.2}% of drive",
+                                                    item.path.display(),
+                                                    format_bytes(item.size_bytes),
+                                                    format_bytes(item.allocated_bytes),
+                                                    item.category,
+                                                    pct
+                                                ));
+                                            };
 
-                                // Filename + parent directory snippet
-                                let right_w = 276.0;
-                                let mid_w = (ui.available_width() - right_w).max(100.0);
-                                ui.allocate_ui_with_layout(
-                                    Vec2::new(mid_w, 26.0),
-                                    Layout::top_down(Align::LEFT),
-                                    |ui| {
-                                        ui.spacing_mut().item_spacing.y = 0.0;
-                                        let parent_str = item
-                                            .path
-                                            .parent()
-                                            .map(|p| p.display().to_string())
-                                            .unwrap_or_default();
-                                        let tip = format!(
-                                            "{}\nSize: {} (Allocated: {})\nType: {} | {:.2}% of drive",
-                                            item.path.display(),
-                                            format_bytes(item.size_bytes),
-                                            format_bytes(item.allocated_bytes),
-                                            item.category,
-                                            pct
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&item.name)
+                                                        .size(11.5)
+                                                        .strong()
+                                                        .color(theme::TEXT_PRIMARY),
+                                                )
+                                                .truncate(),
+                                            )
+                                            .on_hover_ui(show_tip);
+
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(parent_str)
+                                                        .size(9.8)
+                                                        .color(theme::TEXT_MUTED),
+                                                )
+                                                .truncate(),
+                                            )
+                                            .on_hover_ui(show_tip);
+                                        },
+                                    );
+
+                                    // Right side: Size, % drive, Copy, Open, Recycle
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+
+                                        if theme::action_button(
+                                            ui,
+                                            "Recycle",
+                                            Vec2::new(54.0, 20.0),
+                                            ActionStyle::Neutral,
+                                            safe_recycle && recycle_ready,
+                                        )
+                                        .on_hover_text(if safe_recycle {
+                                            "Move to Recycle Bin (asks confirmation)"
+                                        } else {
+                                            "Protected system path"
+                                        })
+                                        .clicked()
+                                        {
+                                            recycle_request = Some(item.path.clone());
+                                            action_clicked = true;
+                                        }
+
+                                        if theme::action_button(
+                                            ui,
+                                            "Open",
+                                            Vec2::new(40.0, 20.0),
+                                            ActionStyle::Neutral,
+                                            true,
+                                        )
+                                        .on_hover_text("Highlight file in Windows Explorer")
+                                        .clicked()
+                                        {
+                                            open_path = Some(item.path.clone());
+                                            action_clicked = true;
+                                        }
+
+                                        if theme::action_button(
+                                            ui,
+                                            "Copy",
+                                            Vec2::new(40.0, 20.0),
+                                            ActionStyle::Neutral,
+                                            true,
+                                        )
+                                        .on_hover_text("Copy full file path to clipboard")
+                                        .clicked()
+                                        {
+                                            copy_path = Some(item.path.clone());
+                                            action_clicked = true;
+                                        }
+
+                                        // % of drive
+                                        ui.allocate_ui_with_layout(
+                                            Vec2::new(44.0, 20.0),
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                ui.label(
+                                                    RichText::new(format!("{pct:.1}%"))
+                                                        .size(10.5)
+                                                        .color(theme::TEXT_SECONDARY),
+                                                );
+                                            },
                                         );
 
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(&item.name)
-                                                    .size(11.5)
-                                                    .strong()
-                                                    .color(theme::TEXT_PRIMARY),
-                                            )
-                                            .truncate(),
-                                        )
-                                        .on_hover_text(tip.clone());
+                                        // Exact size
+                                        ui.allocate_ui_with_layout(
+                                            Vec2::new(66.0, 20.0),
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                ui.label(
+                                                    RichText::new(format_bytes(item.size_bytes))
+                                                        .size(11.0)
+                                                        .strong()
+                                                        .color(theme::TEXT_PRIMARY),
+                                                );
+                                            },
+                                        );
+                                    });
+                                },
+                            );
 
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(parent_str)
-                                                    .size(9.8)
-                                                    .color(theme::TEXT_MUTED),
-                                            )
-                                            .truncate(),
-                                        )
-                                        .on_hover_text(tip);
-                                    },
-                                );
+                            action_clicked
+                        });
 
-                                // Right side: Size, % drive, Copy, Open, Recycle
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    ui.spacing_mut().item_spacing.x = 4.0;
-
-                                    if theme::action_button(
-                                        ui,
-                                        "Recycle",
-                                        Vec2::new(54.0, 20.0),
-                                        ActionStyle::Neutral,
-                                        safe_recycle && recycle_ready,
-                                    )
-                                    .on_hover_text(if safe_recycle {
-                                        "Move to Recycle Bin (asks confirmation)"
-                                    } else {
-                                        "Protected system path"
-                                    })
-                                    .clicked()
-                                    {
-                                        recycle_request = Some(item.path.clone());
-                                        action_clicked = true;
-                                    }
-
-                                    if theme::action_button(
-                                        ui,
-                                        "Open",
-                                        Vec2::new(40.0, 20.0),
-                                        ActionStyle::Neutral,
-                                        true,
-                                    )
-                                    .on_hover_text("Highlight file in Windows Explorer")
-                                    .clicked()
-                                    {
-                                        open_path = Some(item.path.clone());
-                                        action_clicked = true;
-                                    }
-
-                                    if theme::action_button(
-                                        ui,
-                                        "Copy",
-                                        Vec2::new(40.0, 20.0),
-                                        ActionStyle::Neutral,
-                                        true,
-                                    )
-                                    .on_hover_text("Copy full file path to clipboard")
-                                    .clicked()
-                                    {
-                                        copy_path = Some(item.path.clone());
-                                        action_clicked = true;
-                                    }
-
-                                    // % of drive
-                                    ui.allocate_ui_with_layout(
-                                        Vec2::new(44.0, 20.0),
-                                        Layout::right_to_left(Align::Center),
-                                        |ui| {
-                                            ui.label(
-                                                RichText::new(format!("{pct:.1}%"))
-                                                    .size(10.5)
-                                                    .color(theme::TEXT_SECONDARY),
-                                            );
-                                        },
-                                    );
-
-                                    // Exact size
-                                    ui.allocate_ui_with_layout(
-                                        Vec2::new(66.0, 20.0),
-                                        Layout::right_to_left(Align::Center),
-                                        |ui| {
-                                            ui.label(
-                                                RichText::new(format_bytes(item.size_bytes))
-                                                    .size(11.0)
-                                                    .strong()
-                                                    .color(theme::TEXT_PRIMARY),
-                                            );
-                                        },
-                                    );
-                                });
-                            },
-                        );
-
-                        action_clicked
-                    });
-
-                let action_clicked = row_resp.inner;
-                if !action_clicked && ui.rect_contains_pointer(row_resp.response.rect) {
-                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                    if ui.input(|i| i.pointer.primary_clicked()) {
-                        select_target = Some(item.path.clone());
+                    let action_clicked = row_resp.inner;
+                    if !action_clicked && ui.rect_contains_pointer(row_resp.response.rect) {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                        if ui.input(|i| i.pointer.primary_clicked()) {
+                            select_target = Some(item.path.clone());
+                        }
                     }
                 }
-            }
-        });
+            });
+    }
 
     if let Some(sel) = select_target {
         state.selected_path = Some(sel);
@@ -1648,13 +1698,11 @@ fn render_file_view(
 // ---------------------------------------------------------------------------
 
 fn render_file_types_view(ui: &mut Ui, state: &mut WizTreeViewState, area_height: f32) {
-    let Some((stats, drive_total)) = state
-        .disk_tree
-        .as_ref()
-        .map(|t| (t.extension_stats().to_vec(), t.total_bytes().max(1)))
-    else {
+    let Some(tree) = state.disk_tree.as_ref().map(Arc::clone) else {
         return;
     };
+    let stats = tree.extension_stats();
+    let drive_total = tree.total_bytes().max(1);
 
     // Header hint
     ui.horizontal(|ui| {
@@ -1717,27 +1765,24 @@ fn render_file_types_view(ui: &mut Ui, state: &mut WizTreeViewState, area_height
     let list_h = (area_height - 22.0).max(80.0);
     let mut jump_ext: Option<String> = None;
 
-    ScrollArea::vertical()
-        .id_salt("wiztree_file_types_scroll")
-        .max_height(list_h)
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 3.0;
-
-            if stats.is_empty() {
-                ui.add_space(16.0);
-                ui.vertical_centered(|ui| {
-                    ui.label(
-                        RichText::new("No file extension statistics available")
-                            .size(11.5)
-                            .color(theme::TEXT_MUTED),
-                    );
-                });
-                return;
-            }
-
-            let cap = stats.len().min(200);
-            for stat in &stats[..cap] {
+    if stats.is_empty() {
+        ui.add_space(16.0);
+        ui.vertical_centered(|ui| {
+            ui.label(
+                RichText::new("No file extension statistics available")
+                    .size(11.5)
+                    .color(theme::TEXT_MUTED),
+            );
+        });
+    } else {
+        let cap = stats.len().min(200);
+        ScrollArea::vertical()
+            .id_salt("wiztree_file_types_scroll")
+            .max_height(list_h)
+            .auto_shrink([false, false])
+            .show_rows(ui, 31.0, cap, |ui, range| {
+                ui.spacing_mut().item_spacing.y = 3.0;
+                for stat in &stats[range] {
                 let share = (stat.size_bytes as f64 / drive_total as f64).clamp(0.0, 1.0) as f32;
                 let pct = share * 100.0;
                 let col = file_category_color(stat.category);
@@ -1864,6 +1909,7 @@ fn render_file_types_view(ui: &mut Ui, state: &mut WizTreeViewState, area_height
                 }
             }
         });
+    }
 
     if let Some(ext) = jump_ext {
         state.jump_to_extension(&ext);
@@ -1881,72 +1927,95 @@ fn render_bottom_treemap(
     height: f32,
     outcome: &mut WizTreeOutcome,
 ) {
-    // Build treemap items synced with the active sub-tab
-    let (title, items): (String, Vec<TreemapItem>) = match state.active_tab {
-        WizTreeSubTab::TreeView => {
-            let entries = state
-                .disk_tree
-                .as_ref()
-                .map(|t| t.treemap_entries(&state.current_dir, 140))
-                .unwrap_or_default();
-            let tm_items = entries
-                .iter()
-                .filter(|e| !state.is_recycled(&e.path))
-                .map(TreemapItem::from_disk_entry)
-                .collect();
-            (
-                format!("Treemap: {}", state.current_dir.display()),
-                tm_items,
-            )
-        }
-        WizTreeSubTab::FileView => {
-            state.ensure_file_search_cache();
-            let tm_items = state
-                .cached_file_results
-                .iter()
-                .filter(|f| !state.is_recycled(&f.path))
-                .take(140)
-                .map(TreemapItem::from_file_search_item)
-                .collect();
-            let label = match (&state.active_ext_filter, state.file_query.trim().is_empty()) {
-                (Some(ext), true) => format!("Treemap: Top {} Files", display_ext(ext)),
-                (Some(ext), false) => {
-                    format!(
-                        "Treemap: {} matching \"{}\"",
-                        display_ext(ext),
-                        state.file_query.trim()
-                    )
-                }
-                (None, false) => format!("Treemap: Search \"{}\"", state.file_query.trim()),
-                (None, true) => "Treemap: Largest Files on Drive".to_owned(),
-            };
-            (label, tm_items)
-        }
-        WizTreeSubTab::FileTypes => {
-            let stats: Vec<ExtensionStat> = state
-                .disk_tree
-                .as_ref()
-                .map(|t| t.extension_stats().iter().take(100).cloned().collect())
-                .unwrap_or_default();
-            let tm_items = stats
-                .into_iter()
-                .map(|s| TreemapItem {
-                    name: display_ext(&s.ext),
-                    path: PathBuf::from(&s.ext),
-                    size_bytes: s.size_bytes,
-                    file_count: s.file_count,
-                    is_dir: false,
-                    category: s.category,
-                    ext: s.ext,
-                    is_extension_bucket: true,
-                })
-                .collect();
-            (
-                "Treemap: Space by File Extension (click to inspect)".to_owned(),
-                tm_items,
-            )
-        }
-    };
+    // Build or reuse cached treemap items synced with the active sub-tab
+    let treemap_key = (
+        state.active_tab,
+        state.current_dir.clone(),
+        state.tree_generation,
+        state.recycled_generation,
+        if state.active_tab == WizTreeSubTab::FileView {
+            state.file_query.clone()
+        } else {
+            String::new()
+        },
+        if state.active_tab == WizTreeSubTab::FileView {
+            state.active_ext_filter.clone()
+        } else {
+            None
+        },
+    );
+    if state.cached_treemap_key != treemap_key {
+        let (title, items): (String, Vec<TreemapItem>) = match state.active_tab {
+            WizTreeSubTab::TreeView => {
+                let entries = state
+                    .disk_tree
+                    .as_ref()
+                    .map(|t| t.treemap_entries(&state.current_dir, 140))
+                    .unwrap_or_default();
+                let tm_items = entries
+                    .iter()
+                    .filter(|e| !state.is_recycled(&e.path))
+                    .map(TreemapItem::from_disk_entry)
+                    .collect();
+                (
+                    format!("Treemap: {}", state.current_dir.display()),
+                    tm_items,
+                )
+            }
+            WizTreeSubTab::FileView => {
+                state.ensure_file_search_cache();
+                let tm_items = state
+                    .cached_file_results
+                    .iter()
+                    .filter(|f| !state.is_recycled(&f.path))
+                    .take(140)
+                    .map(TreemapItem::from_file_search_item)
+                    .collect();
+                let label = match (&state.active_ext_filter, state.file_query.trim().is_empty()) {
+                    (Some(ext), true) => format!("Treemap: Top {} Files", display_ext(ext)),
+                    (Some(ext), false) => {
+                        format!(
+                            "Treemap: {} matching \"{}\"",
+                            display_ext(ext),
+                            state.file_query.trim()
+                        )
+                    }
+                    (None, false) => format!("Treemap: Search \"{}\"", state.file_query.trim()),
+                    (None, true) => "Treemap: Largest Files on Drive".to_owned(),
+                };
+                (label, tm_items)
+            }
+            WizTreeSubTab::FileTypes => {
+                let tm_items = state
+                    .disk_tree
+                    .as_ref()
+                    .map(|t| {
+                        t.extension_stats()
+                            .iter()
+                            .take(100)
+                            .map(|s| TreemapItem {
+                                name: display_ext(&s.ext),
+                                path: PathBuf::from(&s.ext),
+                                size_bytes: s.size_bytes,
+                                file_count: s.file_count,
+                                is_dir: false,
+                                category: s.category,
+                                ext: s.ext.clone(),
+                                is_extension_bucket: true,
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                (
+                    "Treemap: Space by File Extension (click to inspect)".to_owned(),
+                    tm_items,
+                )
+            }
+        };
+        state.cached_treemap_title = title;
+        state.cached_treemap_items = items;
+        state.cached_treemap_key = treemap_key;
+    }
 
     ui.horizontal(|ui| {
         let category = state
@@ -1961,9 +2030,14 @@ fn render_bottom_treemap(
             }
         });
         ui.add(
-            egui::Label::new(RichText::new(&title).small().color(theme::TEXT_SECONDARY)).truncate(),
+            egui::Label::new(
+                RichText::new(&state.cached_treemap_title)
+                    .small()
+                    .color(theme::TEXT_SECONDARY),
+            )
+            .truncate(),
         )
-        .on_hover_text(title);
+        .on_hover_text(&state.cached_treemap_title);
     });
 
     ui.add_space(3.0);
@@ -1987,7 +2061,7 @@ fn render_bottom_treemap(
     let canvas_h = (height - 20.0).max(110.0);
     let action = treemap::render_treemap(
         ui,
-        &items,
+        &state.cached_treemap_items,
         canvas_h,
         state.selected_path.as_deref(),
         &filter,

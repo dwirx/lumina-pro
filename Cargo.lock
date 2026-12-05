@@ -1854,6 +1854,28 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
+name = "lumina-pro"
+version = "0.2.0-beta.13"
+dependencies = [
+ "anyhow",
+ "base64",
+ "blake3",
+ "clap",
+ "eframe",
+ "egui",
+ "image",
+ "rayon",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sysinfo",
+ "thiserror 2.0.21",
+ "walkdir",
+ "windows 0.58.0",
+ "winreg",
+]
+
+[[package]]
 name = "malloc_buf"
 version = "0.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3635,28 +3657,6 @@ name = "widestring"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72069c3113ab32ab29e5584db3c6ec55d416895e60715417b5b883a357c3e471"
-
-[[package]]
-name = "win-brightness"
-version = "0.2.0-beta.12"
-dependencies = [
- "anyhow",
- "base64",
- "blake3",
- "clap",
- "eframe",
- "egui",
- "image",
- "rayon",
- "rusqlite",
- "serde",
- "serde_json",
- "sysinfo",
- "thiserror 2.0.21",
- "walkdir",
- "windows 0.58.0",
- "winreg",
-]
 
 [[package]]
 name = "winapi"

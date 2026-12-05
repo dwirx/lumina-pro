@@ -30,12 +30,18 @@ pub(crate) fn folder_bytes(root: &Path, cancelled: &AtomicBool) -> Option<u64> {
         for entry in fs::read_dir(path).ok()? {
             count += 1;
             if count > 200_000
-                || cancelled.load(Ordering::Relaxed)
-                || started.elapsed() > Duration::from_secs(8)
+                || (count & 0xFF == 0
+                    && (cancelled.load(Ordering::Relaxed)
+                        || started.elapsed() > Duration::from_secs(8)))
             {
                 return None;
             }
             let entry = entry.ok()?;
+            // On Windows, `DirEntry::metadata()` reads cached `WIN32_FIND_DATA` without
+            // following symlinks/reparse points or issuing a second Win32 syscall.
+            #[cfg(windows)]
+            let meta = entry.metadata().ok()?;
+            #[cfg(not(windows))]
             let meta = fs::symlink_metadata(entry.path()).ok()?;
             if is_link(&meta) {
                 continue;

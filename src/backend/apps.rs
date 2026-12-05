@@ -69,20 +69,21 @@ pub struct InstalledApp {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum LeftoverTarget {
     Folder(PathBuf),
+    File(PathBuf),
     UserRegistry(String),
 }
 
 impl LeftoverTarget {
     pub fn location(&self) -> String {
         match self {
-            Self::Folder(path) => path.display().to_string(),
+            Self::Folder(path) | Self::File(path) => path.display().to_string(),
             Self::UserRegistry(path) => format!(r"HKCU\{path}"),
         }
     }
 
     pub fn contains(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Folder(parent), Self::Folder(child)) => {
+            (Self::Folder(parent), Self::Folder(child) | Self::File(child)) => {
                 let parent = normalize_path(parent);
                 let child = normalize_path(child);
                 child != parent && child.starts_with(parent)
@@ -177,13 +178,17 @@ mod platform {
     use windows::core::{w, PCWSTR};
     use windows::Win32::Foundation::{
         CloseHandle, ERROR_ELEVATION_REQUIRED, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HANDLE,
-        WAIT_OBJECT_0,
+        RPC_E_CHANGED_MODE, WAIT_OBJECT_0,
     };
     use windows::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM,
     };
     use windows::Win32::System::Com::{
         CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED,
+    };
+    use windows::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicAccountingInformation,
+        QueryInformationJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
     };
     use windows::Win32::System::Registry::{
         RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER as NATIVE_HKCU,
@@ -195,7 +200,8 @@ mod platform {
     };
     use windows::Win32::UI::Shell::{
         FOLDERID_LocalAppData, FOLDERID_Profile, FOLDERID_ProgramData, FOLDERID_ProgramFiles,
-        FOLDERID_ProgramFilesX64, FOLDERID_ProgramFilesX86, FOLDERID_RoamingAppData,
+        FOLDERID_ProgramFilesX64, FOLDERID_ProgramFilesX86, FOLDERID_PublicDesktop,
+        FOLDERID_RoamingAppData,
         SHGetKnownFolderPath, ShellExecuteExW, KF_FLAG_DEFAULT, SEE_MASK_NOASYNC,
         SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
     };
@@ -341,13 +347,14 @@ mod platform {
         let entry = inventory
             .entries
             .iter()
-            .find(|entry| entry.app.identity == *app)
+            .find(|entry| identity_key(&entry.app.identity) == identity_key(app))
             .context("The app entry changed. Refresh Apps and confirm again.")?;
         let command = entry
             .uninstaller
             .as_ref()
             .context("This app does not have a supported uninstaller.")?;
-        let code = match apply_uninstall(command) {
+        let uninstall = apply_uninstall(command);
+        let code = match &uninstall {
             Err(err)
                 if err
                     .downcast_ref::<windows::core::Error>()
@@ -360,24 +367,37 @@ mod platform {
                     UninstallOutcome::Cancelled,
                 ));
             }
-            result => result?,
+            // Some uninstallers return a nonzero exit code after removing the
+            // app. Verify the inventory before reporting the error.
+            Err(_) => 0,
+            Ok(code) => *code,
         };
-        let inventory = enumerate(&roots);
-        let absent = inventory.complete.contains(&app.source)
-            && !inventory
-                .entries
-                .iter()
-                .any(|entry| identity_key(&entry.app.identity) == identity_key(app));
+        let mut inventory = enumerate(&roots);
+        if code == 0 {
+            // Some uninstallers remove the registration before their cleanup finishes.
+            for _ in 0..4 {
+                if !owner_absent(app, &inventory) {
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    inventory = enumerate(&roots);
+                } else {
+                    break;
+                }
+            }
+        }
+        let absent = owner_absent(app, &inventory);
         if absent {
             crate::backend::activity::REMOVED_APPS
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         let after = reconcile(inventory, &roots, Some(app));
-        let outcome = if matches!(code, 1641 | 3010) {
-            UninstallOutcome::RestartRequired
-        } else if absent {
+        let outcome = if absent {
             UninstallOutcome::Removed
-        } else if code == 1602 {
+        } else if let Err(error) = uninstall {
+            return Err(error
+                .context("The uninstaller exited with an error and the app is still installed."));
+        } else if matches!(code, 1641 | 3010) {
+            UninstallOutcome::RestartRequired
+        } else if matches!(code, 1223 | 1602) {
             UninstallOutcome::Cancelled
         } else {
             UninstallOutcome::Unverified
@@ -387,26 +407,41 @@ mod platform {
 
     fn enumerate(roots: &ScoopRoots) -> Inventory {
         let mut inventory = Inventory::default();
-        for source in [
-            AppSource::DesktopUser,
-            AppSource::Desktop64,
-            AppSource::Desktop32,
-            AppSource::Store,
-            AppSource::ScoopUser,
-            AppSource::ScoopGlobal,
-        ] {
-            let result = match source {
-                AppSource::DesktopUser | AppSource::Desktop64 | AppSource::Desktop32 => {
-                    desktop_apps(source)
-                }
-                AppSource::Store => store_apps(),
-                AppSource::ScoopUser => {
-                    scoop_apps(roots.user.as_deref(), roots.user.as_deref(), false)
-                }
-                AppSource::ScoopGlobal => {
-                    scoop_apps(roots.global.as_deref(), roots.user.as_deref(), true)
-                }
-            };
+        // Run the slow PowerShell Store query concurrently with local registry & Scoop scans.
+        let (store_res, local_results) = std::thread::scope(|s| {
+            let store_handle = s.spawn(store_apps);
+            let mut local = Vec::with_capacity(5);
+            for source in [
+                AppSource::DesktopUser,
+                AppSource::Desktop64,
+                AppSource::Desktop32,
+                AppSource::ScoopUser,
+                AppSource::ScoopGlobal,
+            ] {
+                let result = match source {
+                    AppSource::DesktopUser | AppSource::Desktop64 | AppSource::Desktop32 => {
+                        desktop_apps(source)
+                    }
+                    AppSource::ScoopUser => {
+                        scoop_apps(roots.user.as_deref(), roots.user.as_deref(), false)
+                    }
+                    AppSource::ScoopGlobal => {
+                        scoop_apps(roots.global.as_deref(), roots.user.as_deref(), true)
+                    }
+                    AppSource::Store => unreachable!(),
+                };
+                local.push((source, result));
+            }
+            let store = store_handle
+                .join()
+                .unwrap_or_else(|_| Err(anyhow!("Store app scan thread panicked")));
+            (store, local)
+        });
+
+        for (source, result) in local_results
+            .into_iter()
+            .chain(std::iter::once((AppSource::Store, store_res)))
+        {
             match result {
                 Ok(entries) => {
                     inventory.entries.extend(entries);
@@ -441,15 +476,23 @@ mod platform {
             let key = key?;
             let entry = match root.open_subkey_with_flags(&key, flags) {
                 Ok(entry) => entry,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                    ) =>
+                {
+                    continue;
+                }
                 Err(error) => return Err(error.into()),
             };
             let name = registry_string(&entry, "DisplayName");
             let visible = !name.is_empty()
                 && entry.get_value::<u32, _>("SystemComponent").unwrap_or(0) == 0
                 && registry_string(&entry, "ParentKeyName").is_empty();
-            let install_dir = path_from_registry(&registry_string(&entry, "InstallLocation"));
             let publisher = registry_string(&entry, "Publisher");
+            let install_dir = path_from_registry(&registry_string(&entry, "InstallLocation"))
+                .or_else(|| inferred_install_dir(&entry, &name, &publisher));
             let identity = AppIdentity {
                 source,
                 key,
@@ -552,7 +595,13 @@ mod platform {
     fn store_apps() -> Result<Vec<Entry>> {
         let mut ps = hidden_command(&powershell()?);
         let output = ps
-            .args(["-NoProfile", "-NonInteractive", "-Command", STORE_QUERY])
+            .args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                STORE_QUERY,
+            ])
             .output()?;
         if !output.status.success() {
             bail!("{}", command_error(&output.stderr));
@@ -836,7 +885,7 @@ mod platform {
     }
 
     fn apply_uninstall(command: &Uninstall) -> Result<u32> {
-        let (code, msi) = match command {
+        let (code, _msi) = match command {
             Uninstall::Executable {
                 file,
                 arguments,
@@ -875,10 +924,49 @@ mod platform {
                 )
             }
         };
-        if code == 0 || (msi && matches!(code, 1602 | 1641 | 3010)) {
+        if code == 0 || matches!(code, 1223 | 1602 | 1605 | 1641 | 3010) {
             Ok(code)
         } else {
             bail!("The app uninstaller returned exit code {code}.")
+        }
+    }
+
+    struct Job(HANDLE);
+
+    impl Job {
+        fn attach(process: HANDLE) -> Option<Self> {
+            let job = unsafe { CreateJobObjectW(None, PCWSTR::null()) }.ok()?;
+            if unsafe { AssignProcessToJobObject(job, process) }.is_err() {
+                unsafe {
+                    let _ = CloseHandle(job);
+                }
+                return None;
+            }
+            Some(Self(job))
+        }
+
+        fn active_processes(&self) -> Option<u32> {
+            let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+            let mut returned = 0;
+            let result = unsafe {
+                QueryInformationJobObject(
+                    self.0,
+                    JobObjectBasicAccountingInformation,
+                    &mut info as *mut _ as *mut core::ffi::c_void,
+                    std::mem::size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                    Some(&mut returned),
+                )
+            };
+            // A failed query must not look like "all children finished".
+            result.ok().map(|_| info.ActiveProcesses)
+        }
+    }
+
+    impl Drop for Job {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
         }
     }
 
@@ -914,6 +1002,7 @@ mod platform {
         if info.hProcess.is_invalid() {
             bail!("Windows did not provide an uninstaller process to wait for.");
         }
+        let job = Job::attach(info.hProcess);
         let result = unsafe {
             let wait = WaitForSingleObject(info.hProcess, INFINITE);
             let mut code = 0;
@@ -925,6 +1014,16 @@ mod platform {
             let _ = CloseHandle(info.hProcess);
             result
         };
+        if let Some(job) = job {
+            // The launcher usually exits before its helper processes finish.
+            // Give those children time to complete before the inventory is checked.
+            for _ in 0..120 {
+                if job.active_processes() == Some(0) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+        }
         result.context("Windows could not read the app uninstaller result")
     }
 
@@ -1118,9 +1217,11 @@ mod platform {
                 if let Some(folder) = &app.install_dir {
                     owners.folders.insert(normalize_path(folder));
                 }
-                if let Some(key) = desktop_registry_path(app) {
-                    owners.registry.insert(key.to_lowercase());
-                }
+                owners.registry.extend(
+                    desktop_registry_paths(app)
+                        .into_iter()
+                        .map(|(key, _)| key.to_lowercase()),
+                );
             }
             owners
         }
@@ -1134,6 +1235,25 @@ mod platform {
                     .folders
                     .iter()
                     .any(|owned| normalized.starts_with(owned) || owned.starts_with(&normalized))
+        }
+
+        fn claims_registry(&self, key: &str) -> bool {
+            let key = key.to_lowercase();
+            self.registry.iter().any(|owned| {
+                owned == &key
+                    || owned.starts_with(&format!(r"{key}\"))
+                    || key.starts_with(&format!(r"{owned}\"))
+            })
+        }
+
+        fn claims_file(&self, path: &Path) -> bool {
+            self.claims_folder(path)
+                || path.file_stem().is_some_and(|stem| {
+                    // Names are stored lowercased with Unicode rules, so the
+                    // comparison must use the same case folding.
+                    self.names
+                        .contains(stem.to_string_lossy().to_lowercase().as_str())
+                })
         }
     }
 
@@ -1164,37 +1284,178 @@ mod platform {
                 let name = app_name(&app.name);
                 let publisher = publisher_name(&app.publisher);
                 if valid_product_component(name) {
+                    let mut bases = Vec::new();
                     for variable in ["LOCALAPPDATA", "APPDATA", "ProgramData"] {
-                        let Some(base) = known_path(variable) else {
-                            continue;
-                        };
+                        if let Some(base) = known_path(variable) {
+                            bases.push(base);
+                        }
+                    }
+                    if let Some(home) = known_path("USERPROFILE") {
+                        bases.push(home.join(r"AppData\LocalLow"));
+                    }
+                    for base in bases {
                         folders.push((base.join(name), "App data"));
-                        if valid_product_component(publisher)
+                        if valid_vendor_component(publisher)
                             && !publisher.eq_ignore_ascii_case(name)
                         {
                             folders.push((base.join(publisher).join(name), "App data"));
                         }
                     }
                     if let Some(path) = &app.install_dir {
-                        if allowed_install_dir(path, name, publisher) {
+                        let safe_install = !is_data_heavy_app(name)
+                            && !is_shared_vendor_root(name)
+                            && !is_shared_install_dir(path)
+                            && !has_specific_child_product(path, name);
+                        if safe_install
+                            && (allowed_install_dir(path, name, publisher)
+                                || plausible_install_dir(path, name, publisher))
+                        {
                             folders.push((path.clone(), "Former installation folder"));
                         }
                     }
+                    for variable in ["APPDATA", "ProgramData"] {
+                        let Some(base) = known_path(variable) else {
+                            continue;
+                        };
+                        let programs = base.join(r"Microsoft\Windows\Start Menu\Programs");
+                        folders.push((programs.join(name), "Start menu folder"));
+                        if valid_vendor_component(publisher)
+                            && !publisher.eq_ignore_ascii_case(name)
+                        {
+                            folders
+                                .push((programs.join(publisher).join(name), "Start menu folder"));
+                        }
+                    }
                 }
+                folders.extend(known_app_folders(app));
             }
         }
         folders.extend(model_folders(app));
         folders
     }
 
-    fn desktop_registry_path(app: &AppIdentity) -> Option<String> {
+    /// Data folders that do not follow the display-name pattern. Every entry is a
+    /// product-specific leaf, never a vendor root.
+    fn known_app_folders(app: &AppIdentity) -> Vec<(PathBuf, &'static str)> {
+        let name = app_name(&app.name).to_ascii_lowercase();
+        let roots: &[(&str, &str)] = match name.as_str() {
+            "google chrome" | "chrome" => &[("LOCALAPPDATA", r"Google\Chrome")],
+            "google chrome beta" => &[("LOCALAPPDATA", r"Google\Chrome Beta")],
+            "microsoft edge" | "microsoft edge insider" => &[("LOCALAPPDATA", r"Microsoft\Edge")],
+            "mozilla firefox" | "firefox" => &[
+                ("APPDATA", r"Mozilla\Firefox"),
+                ("LOCALAPPDATA", r"Mozilla\Firefox"),
+            ],
+            "thunderbird" | "mozilla thunderbird" => &[
+                ("APPDATA", r"Thunderbird"),
+                ("LOCALAPPDATA", r"Thunderbird"),
+            ],
+            "visual studio code" | "visual studio code - insiders" => {
+                &[("APPDATA", r"Code"), ("USERPROFILE", r".vscode")]
+            }
+            "cursor" => &[("APPDATA", r"Cursor"), ("USERPROFILE", r".cursor")],
+            "vlc media player" | "vlc" => &[("APPDATA", r"vlc")],
+            "obs studio" => &[("APPDATA", r"obs-studio"), ("LOCALAPPDATA", r"obs-studio")],
+            "discord" => &[("APPDATA", r"discord"), ("LOCALAPPDATA", r"Discord")],
+            "slack" => &[("APPDATA", r"Slack"), ("LOCALAPPDATA", r"Slack")],
+            "zoom workplace" | "zoom" => &[("APPDATA", r"Zoom"), ("LOCALAPPDATA", r"Zoom")],
+            "spotify" => &[("APPDATA", r"Spotify"), ("LOCALAPPDATA", r"Spotify")],
+            "telegram desktop" => &[("APPDATA", r"Telegram Desktop")],
+            "whatsapp" => &[("LOCALAPPDATA", r"WhatsApp")],
+            "signal" => &[("APPDATA", r"Signal")],
+            "teamviewer" => &[("APPDATA", r"TeamViewer"), ("ProgramData", r"TeamViewer")],
+            "anydesk" => &[("APPDATA", r"AnyDesk"), ("ProgramData", r"AnyDesk")],
+            "qbittorrent" => &[
+                ("APPDATA", r"qBittorrent"),
+                ("LOCALAPPDATA", r"qBittorrent"),
+            ],
+            "gimp" => &[("APPDATA", r"GIMP")],
+            "blender" => &[("APPDATA", r"Blender Foundation\Blender")],
+            "audacity" => &[("APPDATA", r"audacity")],
+            "libreoffice" => &[("APPDATA", r"LibreOffice")],
+            "openoffice" | "apache openoffice" => &[("APPDATA", r"OpenOffice")],
+            "notepad++" => &[("APPDATA", r"Notepad++")],
+            "winrar" => &[("APPDATA", r"WinRAR")],
+            "steam" => &[("LOCALAPPDATA", r"Steam")],
+            "epic games launcher" => &[("LOCALAPPDATA", r"EpicGamesLauncher")],
+            "battle.net" => &[
+                ("LOCALAPPDATA", r"Battle.net"),
+                ("ProgramData", r"Battle.net"),
+            ],
+            "ubisoft connect" => &[("LOCALAPPDATA", r"Ubisoft Game Launcher")],
+            "ea app" => &[("LOCALAPPDATA", r"Electronic Arts\EA app")],
+            "origin" => &[("APPDATA", r"Origin"), ("LOCALAPPDATA", r"Origin")],
+            "microsoft teams" => &[
+                ("APPDATA", r"Microsoft\Teams"),
+                ("LOCALAPPDATA", r"Microsoft\Teams"),
+            ],
+            "skype" => &[("APPDATA", r"Skype"), ("LOCALAPPDATA", r"Microsoft\Skype")],
+            "jetbrains toolbox" => &[("LOCALAPPDATA", r"JetBrains\Toolbox")],
+            _ => &[],
+        };
+        roots
+            .iter()
+            .filter_map(|(variable, path)| {
+                known_path(variable).map(|base| (base.join(path), "App data"))
+            })
+            .collect()
+    }
+
+    /// Standalone shortcuts left behind when an uninstaller skips them.
+    fn app_shortcuts(app: &AppIdentity) -> Vec<(PathBuf, &'static str)> {
+        if !is_desktop(app.source) {
+            return Vec::new();
+        }
         let name = app_name(&app.name);
+        if !valid_product_component(name) {
+            return Vec::new();
+        }
         let publisher = publisher_name(&app.publisher);
-        (is_desktop(app.source)
-            && valid_product_component(name)
-            && valid_product_component(publisher)
-            && !publisher.eq_ignore_ascii_case(name))
-        .then(|| format!(r"Software\{publisher}\{name}"))
+        let shortcut = format!("{name}.lnk");
+        let mut items = Vec::new();
+        for variable in ["APPDATA", "ProgramData"] {
+            let Some(base) = known_path(variable) else {
+                continue;
+            };
+            let programs = base.join(r"Microsoft\Windows\Start Menu\Programs");
+            items.push((programs.join(&shortcut), "Start menu shortcut"));
+            if valid_vendor_component(publisher) && !publisher.eq_ignore_ascii_case(name) {
+                items.push((
+                    programs.join(publisher).join(&shortcut),
+                    "Start menu shortcut",
+                ));
+            }
+        }
+        for (variable, label) in [("USERPROFILE", "Desktop shortcut")] {
+            if let Some(base) = known_path(variable) {
+                items.push((base.join("Desktop").join(&shortcut), label));
+            }
+        }
+        // The public desktop is the folder itself, not a folder under it.
+        if let Some(public) = known_path("PublicDesktop") {
+            items.push((public.join(&shortcut), "Desktop shortcut (all users)"));
+        }
+        items
+    }
+
+    fn desktop_registry_paths(app: &AppIdentity) -> Vec<(String, &'static str)> {
+        if !is_desktop(app.source) {
+            return Vec::new();
+        }
+        let name = app_name(&app.name);
+        if !valid_product_component(name) {
+            return Vec::new();
+        }
+        let publisher = publisher_name(&app.publisher);
+        let mut paths = Vec::new();
+        if valid_vendor_component(publisher) && !publisher.eq_ignore_ascii_case(name) {
+            paths.push((
+                format!(r"Software\{publisher}\{name}"),
+                "User registry settings",
+            ));
+        }
+        paths.push((format!(r"Software\{name}"), "User registry settings"));
+        paths
     }
 
     fn candidates(
@@ -1203,13 +1464,38 @@ mod platform {
         owners: &InstalledOwners,
     ) -> Vec<Leftover> {
         let mut items = Vec::new();
-        if let Some(key) = desktop_registry_path(app) {
-            if !owners.registry.contains(&key.to_lowercase()) && registry_owned_key(&key) {
-                items.push(Leftover {
-                    target: LeftoverTarget::UserRegistry(key),
-                    label: "User registry settings",
-                });
+        let name = app_name(&app.name);
+        for (key, label) in desktop_registry_paths(app) {
+            if owners.claims_registry(&key)
+                || !registry_owned_key(&key)
+                || registry_tree_has_installed_owner(&key, owners)
+            {
+                continue;
             }
+            if key.split('\\').count() == 2 && !registry_leaf_is_app_owned(&key, name) {
+                continue;
+            }
+            items.push(Leftover {
+                target: LeftoverTarget::UserRegistry(key),
+                label,
+            });
+        }
+        for (key, label) in vendor_registry_paths(app, owners) {
+            if items.iter().any(|item| {
+                matches!(&item.target, LeftoverTarget::UserRegistry(existing) if existing.eq_ignore_ascii_case(&key))
+            }) {
+                continue;
+            }
+            if owners.claims_registry(&key)
+                || !registry_owned_key(&key)
+                || registry_tree_has_installed_owner(&key, owners)
+            {
+                continue;
+            }
+            items.push(Leftover {
+                target: LeftoverTarget::UserRegistry(key),
+                label,
+            });
         }
         let mut seen = HashSet::new();
         for (folder, label) in app_folders(app, roots) {
@@ -1223,6 +1509,20 @@ mod platform {
                 });
             }
         }
+        for (file, label) in app_shortcuts(app) {
+            if file.is_file()
+                && file.parent().is_some_and(safe_folder)
+                && fs::symlink_metadata(&file).is_ok_and(|meta| !protected(&meta))
+                && !owners.claims_file(&file)
+            {
+                items.push(Leftover {
+                    target: LeftoverTarget::File(file),
+                    label,
+                });
+            }
+        }
+        let mut seen_targets = HashSet::new();
+        items.retain(|item| seen_targets.insert(item.target.clone()));
         items.sort_by_cached_key(Leftover::location);
         items
     }
@@ -1285,6 +1585,242 @@ mod platform {
             .collect()
     }
 
+    /// Uninstallers often omit InstallLocation even though DisplayIcon or the
+    /// uninstall command points at the real installation folder.
+    fn inferred_install_dir(entry: &RegKey, name: &str, publisher: &str) -> Option<PathBuf> {
+        let mut files = Vec::new();
+        if let Some(IconSource::File(path, _)) =
+            registered_icon(&registry_string(entry, "DisplayIcon"))
+        {
+            files.push(path);
+        }
+        for value in ["UninstallString", "QuietUninstallString"] {
+            if let Some((file, _)) = parse_executable(&registry_string(entry, value)) {
+                files.push(file);
+            }
+        }
+        files.into_iter().find_map(|file| {
+            let mut dir = file.parent()?;
+            for _ in 0..3 {
+                if plausible_install_dir(dir, name, publisher) {
+                    return Some(dir.to_path_buf());
+                }
+                dir = dir.parent()?;
+            }
+            None
+        })
+    }
+
+    fn plausible_install_dir(path: &Path, app: &str, publisher: &str) -> bool {
+        if !local_path(path) {
+            return false;
+        }
+        let normalized = normalize_path(path);
+        for variable in [
+            "ProgramFiles",
+            "ProgramFiles(x86)",
+            "ProgramW6432",
+            "LOCALAPPDATA",
+        ] {
+            let Some(root) = known_path(variable) else {
+                continue;
+            };
+            let root = if variable == "LOCALAPPDATA" {
+                root.join("Programs")
+            } else {
+                root
+            };
+            let Ok(relative) = normalized.strip_prefix(normalize_path(&root)) else {
+                continue;
+            };
+            let parts: Vec<&str> = relative
+                .components()
+                .filter_map(|component| match component {
+                    Component::Normal(value) => value.to_str(),
+                    _ => None,
+                })
+                .collect();
+            if parts.is_empty() || parts.len() > 2 {
+                continue;
+            }
+            let leaf = parts[parts.len() - 1];
+            if !valid_product_component(leaf)
+                || is_shared_vendor_root(leaf)
+                || (parts.len() == 2 && !valid_vendor_component(parts[0]))
+            {
+                continue;
+            }
+            if !name_matches(app, leaf) {
+                continue;
+            }
+            if parts.len() == 2 {
+                let vendor = parts[0];
+                if name_key(vendor) != name_key(publisher) && !name_matches(app, vendor) {
+                    continue;
+                }
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Vendor roots and launcher folders may contain other products or user content
+    /// such as game libraries. They are never offered as a former installation folder.
+    fn is_shared_vendor_root(name: &str) -> bool {
+        matches!(
+            name.to_ascii_lowercase().as_str(),
+            "microsoft"
+                | "google"
+                | "mozilla"
+                | "adobe"
+                | "apple"
+                | "nvidia"
+                | "intel"
+                | "amd"
+                | "java"
+                | "oracle"
+                | "dell"
+                | "hp"
+                | "lenovo"
+                | "realtek"
+                | "common files"
+                | "jetbrains"
+                | "autodesk"
+                | "corel"
+                | "steam"
+                | "epic games"
+                | "gog galaxy"
+                | "battle.net"
+                | "origin"
+                | "ubisoft"
+                | "electronic arts"
+                | "riot games"
+                | "docker"
+                | "vmware"
+                | "virtualbox"
+        )
+    }
+
+    fn is_data_heavy_app(name: &str) -> bool {
+        let normalized = name.trim().to_ascii_lowercase();
+        if normalized.starts_with("vmware ")
+            || normalized.starts_with("virtualbox")
+            || normalized.starts_with("oracle vm virtualbox")
+            || normalized.starts_with("hyper-v")
+        {
+            return true;
+        }
+        matches!(
+            normalized.as_str(),
+            "steam"
+                | "epic games launcher"
+                | "gog galaxy"
+                | "battle.net"
+                | "origin"
+                | "ea app"
+                | "ubisoft connect"
+                | "riot client"
+                | "league of legends"
+                | "valorant"
+                | "docker desktop"
+                | "virtualbox"
+                | "vmware workstation"
+                | "vmware workstation player"
+                | "hyper-v"
+        )
+    }
+
+    /// Program Files folders that host several products or installer infrastructure.
+    fn is_shared_install_dir(path: &Path) -> bool {
+        let normalized = normalize_path(path);
+        for variable in [
+            "ProgramFiles",
+            "ProgramFiles(x86)",
+            "ProgramW6432",
+            "LOCALAPPDATA",
+        ] {
+            let Some(root) = known_path(variable) else {
+                continue;
+            };
+            let root = if variable == "LOCALAPPDATA" {
+                root.join("Programs")
+            } else {
+                root
+            };
+            let Ok(relative) = normalized.strip_prefix(normalize_path(&root)) else {
+                continue;
+            };
+            let parts: Vec<String> = relative
+                .components()
+                .filter_map(|component| match component {
+                    Component::Normal(value) => Some(value.to_string_lossy().to_ascii_lowercase()),
+                    _ => None,
+                })
+                .collect();
+            if parts.is_empty() {
+                return true;
+            }
+            let joined = parts.join(" ");
+            if matches!(
+                joined.as_str(),
+                "common files"
+                    | "windowsapps"
+                    | "windows"
+                    | "internet explorer"
+                    | "windows defender"
+                    | "windows media player"
+                    | "uninstall information"
+                    | "reference assemblies"
+                    | "installshield installation information"
+            ) || joined == "microsoft office"
+                || joined.starts_with("microsoft office ")
+                || joined == "microsoft visual studio"
+                || joined == "microsoft visual studio installer"
+            {
+                return true;
+            }
+            if parts.len() == 1
+                && matches!(
+                    parts[0].as_str(),
+                    "microsoft"
+                        | "google"
+                        | "mozilla"
+                        | "adobe"
+                        | "apple"
+                        | "nvidia"
+                        | "intel"
+                        | "amd"
+                        | "jetbrains"
+                        | "autodesk"
+                        | "corel"
+                        | "epson"
+                        | "canon"
+                        | "brother"
+                )
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// A folder that only contains the product itself is a vendor root, not the product.
+    fn has_specific_child_product(dir: &Path, app: &str) -> bool {
+        let app = name_key(app);
+        fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .filter_map(std::result::Result::ok)
+            .take(64)
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+            .any(|entry| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name_key(name) == app)
+            })
+    }
+
     fn allowed_install_dir(path: &Path, app: &str, publisher: &str) -> bool {
         if !local_path(path) {
             return false;
@@ -1308,18 +1844,28 @@ mod platform {
         })
         .any(|root| {
             path == normalize_path(&root.join(app))
-                || (valid_product_component(publisher)
+                || (valid_vendor_component(publisher)
                     && path == normalize_path(&root.join(publisher).join(app)))
         })
     }
 
     fn registry_owned_key(key: &str) -> bool {
-        let mut components = key.split('\\');
-        let valid = components.next() == Some("Software")
-            && components.next().is_some_and(valid_product_component)
-            && components.next().is_some_and(valid_product_component)
-            && components.next().is_none();
-        if !valid {
+        let mut parts = key.split('\\');
+        if parts.next() != Some("Software") {
+            return false;
+        }
+        let rest: Vec<&str> = parts.collect();
+        if rest.is_empty() || rest.len() > 2 {
+            return false;
+        }
+        // The leaf must be product-specific. A vendor level may be a shared name
+        // such as Microsoft or Google because only one product key is removed.
+        let shape_valid = if rest.len() == 1 {
+            valid_product_component(rest[0])
+        } else {
+            valid_vendor_component(rest[0]) && valid_product_component(rest[1])
+        };
+        if !shape_valid {
             return false;
         }
         let mut path = String::new();
@@ -1333,6 +1879,163 @@ mod platform {
             }
         }
         true
+    }
+
+    fn registry_children(key: &str) -> Vec<String> {
+        let hive = RegKey::predef(HKEY_CURRENT_USER);
+        let Ok(key) = hive.open_subkey(key) else {
+            return Vec::new();
+        };
+        key.enum_keys()
+            .filter_map(std::result::Result::ok)
+            .collect()
+    }
+
+    /// A shared key that a still-installed product owns must never be offered.
+    fn registry_tree_has_installed_owner(key: &str, owners: &InstalledOwners) -> bool {
+        registry_children(key).iter().any(|child| {
+            owners.claims_registry(&format!(r"{key}\{child}"))
+                || owners.names.iter().any(|name| name_matches(name, child))
+        })
+    }
+
+    /// A single-name key is only safe when every child looks like part of this product.
+    fn registry_leaf_is_app_owned(key: &str, app: &str) -> bool {
+        registry_children(key)
+            .iter()
+            .all(|child| name_matches(app, child) || is_internal_registry_key(child))
+    }
+
+    /// Vendor keys such as `Software\VideoLAN\VLC` for apps whose display name differs.
+    fn vendor_registry_paths(
+        app: &AppIdentity,
+        owners: &InstalledOwners,
+    ) -> Vec<(String, &'static str)> {
+        if !is_desktop(app.source) {
+            return Vec::new();
+        }
+        let name = app_name(&app.name);
+        let publisher = publisher_name(&app.publisher);
+        if !valid_product_component(name)
+            || !valid_vendor_component(publisher)
+            || publisher.eq_ignore_ascii_case(name)
+        {
+            return Vec::new();
+        }
+        let root = format!(r"Software\{publisher}");
+        registry_children(&root)
+            .into_iter()
+            .filter(|child| valid_product_component(child) && name_matches(name, child))
+            // Fuzzy matching can point at a sibling product that is still
+            // installed (removed "Microsoft Edge WebView2 Runtime" must never
+            // offer "Software\Microsoft\Edge"). A child that looks like any
+            // installed app stays untouched.
+            .filter(|child| {
+                !owners
+                    .names
+                    .iter()
+                    .any(|installed| name_matches(installed, child))
+            })
+            .map(|child| (format!(r"{root}\{child}"), "Vendor registry settings"))
+            .collect()
+    }
+
+    fn name_key(value: &str) -> String {
+        value
+            .chars()
+            .filter(|ch| ch.is_ascii_alphanumeric())
+            .map(|ch| ch.to_ascii_lowercase())
+            .collect()
+    }
+
+    fn name_tokens(value: &str) -> Vec<String> {
+        value
+            .split(|ch: char| !ch.is_ascii_alphanumeric())
+            .filter(|token| !token.is_empty())
+            .map(str::to_ascii_lowercase)
+            .collect()
+    }
+
+    fn name_matches(app: &str, candidate: &str) -> bool {
+        let app_key = name_key(app);
+        let candidate_key = name_key(candidate);
+        if candidate_key.len() < 3 || is_generic_name(&candidate_key) {
+            return false;
+        }
+        let app_tokens = name_tokens(app);
+        let candidate_tokens = name_tokens(candidate);
+        let tokens_match = !candidate_tokens.is_empty()
+            && candidate_tokens
+                .iter()
+                .all(|token| token_matches_app(token, &app_tokens))
+            && candidate_tokens.iter().any(|token| !is_generic_name(token));
+        tokens_match || app_key.contains(&candidate_key)
+    }
+
+    fn token_matches_app(token: &str, app_tokens: &[String]) -> bool {
+        app_tokens.iter().any(|app| app == token)
+            || (token.len() >= 2
+                && token.len() <= app_tokens.len()
+                && app_tokens.windows(token.len()).any(|window| {
+                    window
+                        .iter()
+                        .zip(token.chars())
+                        .all(|(word, initial)| word.starts_with(initial))
+                }))
+    }
+
+    fn is_generic_name(value: &str) -> bool {
+        matches!(
+            value,
+            "app"
+                | "apps"
+                | "desktop"
+                | "studio"
+                | "code"
+                | "editor"
+                | "media"
+                | "player"
+                | "manager"
+                | "client"
+                | "launcher"
+                | "tool"
+                | "tools"
+                | "suite"
+                | "software"
+                | "update"
+                | "updater"
+                | "updates"
+                | "helper"
+                | "service"
+                | "services"
+                | "driver"
+                | "runtime"
+                | "core"
+                | "pro"
+                | "plus"
+        )
+    }
+
+    fn is_internal_registry_key(value: &str) -> bool {
+        matches!(
+            name_key(value).as_str(),
+            "update"
+                | "updater"
+                | "updates"
+                | "crashpad"
+                | "crashreports"
+                | "crashes"
+                | "logs"
+                | "cache"
+                | "telemetry"
+                | "metrics"
+                | "installer"
+                | "uninstall"
+                | "settings"
+                | "config"
+                | "data"
+                | "preferences"
+        )
     }
 
     fn registry_key_is_regular(key: &str) -> bool {
@@ -1418,6 +2121,12 @@ mod platform {
                         .skipped
                         .push(format!("{} · {error:#}", path.display())),
                 },
+                LeftoverTarget::File(path) => match recycle_file(path) {
+                    Ok(()) => report.recycled += 1,
+                    Err(error) => report
+                        .skipped
+                        .push(format!("{} · {error:#}", path.display())),
+                },
                 LeftoverTarget::UserRegistry(key) => {
                     if let Err(error) = backup_and_remove_key(key, &mut report) {
                         report
@@ -1435,11 +2144,18 @@ mod platform {
         candidates: &HashSet<LeftoverTarget>,
         skipped: &mut Vec<String>,
     ) -> Vec<&'a LeftoverTarget> {
+        // Windows paths and HKCU key names are case-insensitive. Compare
+        // through lowercased locations so casing drift between the UI scan and
+        // this fresh scan cannot silently skip a selected target.
+        let candidate_locations: HashSet<String> = candidates
+            .iter()
+            .map(|target| target.location().to_lowercase())
+            .collect();
         let selected: HashSet<_> = targets.iter().collect();
         let mut handled = HashSet::new();
         let mut ready = Vec::new();
         for target in targets.iter().filter(|target| handled.insert(*target)) {
-            if !candidates.contains(target) {
+            if !candidate_locations.contains(&target.location().to_lowercase()) {
                 skipped.push(format!(
                     "{} · no longer matches the current scan",
                     target.location()
@@ -1465,6 +2181,21 @@ mod platform {
 
     fn recycle_folder(path: &Path) -> Result<()> {
         verify_folder_tree(path)?;
+        crate::cleaner::move_to_recycle_bin(path)?;
+        if path.try_exists()? {
+            bail!("Windows did not move the item to the Recycle Bin");
+        }
+        Ok(())
+    }
+
+    fn recycle_file(path: &Path) -> Result<()> {
+        if !path.parent().is_some_and(safe_folder) {
+            bail!("Folder or an ancestor is unavailable or protected");
+        }
+        let metadata = fs::symlink_metadata(path)?;
+        if !metadata.is_file() || protected(&metadata) {
+            bail!("File is unavailable or protected");
+        }
         crate::cleaner::move_to_recycle_bin(path)?;
         if path.try_exists()? {
             bail!("Windows did not move the item to the Recycle Bin");
@@ -1518,18 +2249,31 @@ mod platform {
         Ok(())
     }
 
-    struct Apartment;
+    struct Apartment {
+        should_uninit: bool,
+    }
 
     impl Apartment {
         fn new() -> Result<Self> {
-            unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.ok()?;
-            Ok(Self)
+            let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+            if hr == RPC_E_CHANGED_MODE {
+                Ok(Self {
+                    should_uninit: false,
+                })
+            } else {
+                hr.ok()?;
+                Ok(Self {
+                    should_uninit: true,
+                })
+            }
         }
     }
 
     impl Drop for Apartment {
         fn drop(&mut self) {
-            unsafe { CoUninitialize() };
+            if self.should_uninit {
+                unsafe { CoUninitialize() };
+            }
         }
     }
 
@@ -1640,16 +2384,22 @@ mod platform {
 
     fn safe_folder(path: &Path) -> bool {
         local_path(path)
+            && fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir() && !protected(&meta))
             && path
                 .ancestors()
+                .skip(1)
                 .take_while(|path| path.parent().is_some())
                 .all(|path| {
-                    fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir() && !protected(&meta))
+                    fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir() && !is_reparse(&meta))
                 })
     }
 
     fn protected(meta: &fs::Metadata) -> bool {
         meta.file_attributes() & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_SYSTEM).0 != 0
+    }
+
+    fn is_reparse(meta: &fs::Metadata) -> bool {
+        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
     }
 
     fn local_path(path: &Path) -> bool {
@@ -1684,6 +2434,17 @@ mod platform {
                 | "common files"
                 | "program files"
                 | "program files (x86)"
+                | "google"
+                | "adobe"
+                | "mozilla"
+                | "apple"
+                | "nvidia"
+                | "intel"
+                | "amd"
+                | "oracle"
+                | "jetbrains"
+                | "autodesk"
+                | "corel"
                 | "users"
                 | "programdata"
                 | "desktop"
@@ -1708,6 +2469,44 @@ mod platform {
                 | "luminapro"
                 | "programs"
         )
+    }
+
+    /// Vendor folder names may be shared brands such as Microsoft or Google.
+    /// They are only ever combined with a product-specific leaf.
+    fn valid_vendor_component(name: &str) -> bool {
+        name.len() >= 3
+            && valid_component(name)
+            && !matches!(
+                name.to_ascii_lowercase().as_str(),
+                "windowsapps"
+                    | "modifiablewindowsapps"
+                    | "common files"
+                    | "program files"
+                    | "program files (x86)"
+                    | "users"
+                    | "programdata"
+                    | "desktop"
+                    | "downloads"
+                    | "documents"
+                    | "appdata"
+                    | "applications"
+                    | "packages"
+                    | "temp"
+                    | "cache"
+                    | "config"
+                    | "data"
+                    | "logs"
+                    | "local"
+                    | "roaming"
+                    | "settings"
+                    | "shared"
+                    | "system"
+                    | "scoop"
+                    | "lumina"
+                    | "luminapro"
+                    | "programs"
+                    | "windows"
+            )
     }
 
     fn valid_scoop_name(name: &str) -> bool {
@@ -1796,6 +2595,7 @@ mod platform {
                     ("LOCALAPPDATA", FOLDERID_LocalAppData),
                     ("APPDATA", FOLDERID_RoamingAppData),
                     ("ProgramData", FOLDERID_ProgramData),
+                    ("PublicDesktop", FOLDERID_PublicDesktop),
                     ("ProgramFiles", FOLDERID_ProgramFiles),
                     ("ProgramFiles(x86)", FOLDERID_ProgramFilesX86),
                     ("ProgramW6432", FOLDERID_ProgramFilesX64),
@@ -1975,6 +2775,26 @@ mod platform {
         }
 
         #[test]
+        fn cleanup_plan_matches_candidates_case_insensitively() {
+            let candidate = LeftoverTarget::Folder(r"C:\Example\Editor".into());
+            let target = LeftoverTarget::Folder(r"c:\example\editor".into());
+            let candidates = HashSet::from([candidate]);
+            let mut skipped = Vec::new();
+            assert_eq!(
+                cleanup_plan(std::slice::from_ref(&target), &candidates, &mut skipped),
+                vec![&target]
+            );
+            assert!(skipped.is_empty());
+        }
+
+        #[test]
+        fn data_heavy_blockers_match_real_vm_display_names() {
+            assert!(is_data_heavy_app("VMware Workstation Pro"));
+            assert!(is_data_heavy_app("Oracle VM VirtualBox"));
+            assert!(!is_data_heavy_app("Visual Studio Code"));
+        }
+
+        #[test]
         fn cleanup_plan_protects_unselected_children_and_merges_selected_folders() {
             let parent = LeftoverTarget::Folder(r"C:\Example\Editor".into());
             let child = LeftoverTarget::Folder(r"c:\example\editor\Models".into());
@@ -2030,6 +2850,174 @@ mod platform {
             assert!(!valid_scoop_name("--global"));
             assert!(!valid_package_name("Example|Remove"));
             assert!(valid_product_guid("{12345678-1234-1234-1234-123456789abc}"));
+        }
+
+        #[test]
+        fn known_product_folders_shortcuts_and_name_matching_are_specific() {
+            let roots = ScoopRoots {
+                user: None,
+                global: None,
+            };
+            let vlc = AppIdentity {
+                source: AppSource::Desktop64,
+                name: "VLC media player".into(),
+                key: "vlc".into(),
+                publisher: "VideoLAN".into(),
+                install_dir: None,
+            };
+            let folders = app_folders(&vlc, &roots);
+            assert!(folders
+                .iter()
+                .any(|(path, _)| path.ends_with(r"AppData\Roaming\vlc")));
+            assert!(folders
+                .iter()
+                .any(|(path, _)| path.ends_with(r"AppData\LocalLow\VLC media player")));
+            assert!(folders
+                .iter()
+                .any(|(path, label)| *label == "Start menu folder"
+                    && path.ends_with(r"Start Menu\Programs\VLC media player")));
+            let shortcuts = app_shortcuts(&vlc);
+            assert!(shortcuts
+                .iter()
+                .any(|(path, _)| path.ends_with("VLC media player.lnk")));
+
+            assert!(name_matches("VLC media player", "VLC"));
+            assert!(name_matches("Microsoft Visual Studio Code", "VS Code"));
+            assert!(!name_matches("VLC media player", "Media"));
+            assert!(!name_matches("VLC media player", "Update"));
+            assert!(!name_matches("Google Chrome", "Edge"));
+        }
+
+        #[test]
+        fn inferred_install_dirs_must_look_like_the_product() {
+            let root = known_path("ProgramFiles").expect("Windows program files is available");
+            assert!(plausible_install_dir(
+                &root.join("Example Studio").join("Example Studio"),
+                "Example Studio",
+                "Example Studio Inc."
+            ));
+            assert!(plausible_install_dir(
+                &root.join("VideoLAN").join("VLC"),
+                "VLC media player",
+                "VideoLAN"
+            ));
+            assert!(!plausible_install_dir(
+                &root.join("Microsoft").join("Edge"),
+                "VLC media player",
+                "VideoLAN"
+            ));
+            assert!(!plausible_install_dir(
+                &root.join("Common Files"),
+                "VLC media player",
+                "VideoLAN"
+            ));
+            assert!(is_shared_vendor_root("Google"));
+            assert!(is_data_heavy_app("Steam"));
+            assert!(!is_data_heavy_app("VLC media player"));
+        }
+
+        #[test]
+        fn installed_owner_claims_registry_prefixes() {
+            let roots = ScoopRoots {
+                user: None,
+                global: None,
+            };
+            let installed = AppIdentity {
+                source: AppSource::Desktop64,
+                name: "Example Editor".into(),
+                key: "example".into(),
+                publisher: "Example Vendor".into(),
+                install_dir: None,
+            };
+            let inventory = Inventory {
+                entries: vec![Entry::new(installed, String::new(), None, None, None, None)],
+                ..Default::default()
+            };
+            let owners = InstalledOwners::new(&inventory, &roots);
+            assert!(owners.claims_registry(r"Software\Example Vendor\Example Editor"));
+            assert!(owners.claims_registry(r"Software\Example Vendor"));
+            assert!(owners.claims_registry(r"Software\Example Vendor\Example Editor\Profiles"));
+            assert!(!owners.claims_registry(r"Software\Example Vendor\Other Product"));
+        }
+
+        #[test]
+        fn selected_folders_cover_their_shortcut_files() {
+            let folder = LeftoverTarget::Folder(r"C:\Example\Editor".into());
+            let file = LeftoverTarget::File(r"c:\example\editor\Editor.lnk".into());
+            assert!(folder.contains(&file));
+            assert!(!file.contains(&folder));
+            assert!(!folder.contains(&LeftoverTarget::File(r"C:\Other\Editor.lnk".into())));
+        }
+
+        #[test]
+        fn discovers_named_appdata_folder_for_an_absent_desktop_app() {
+            let Some(local) = known_path("LOCALAPPDATA") else {
+                return;
+            };
+            let name = format!("Lumina Leftover Test {}", std::process::id());
+            let folder = local.join(&name);
+            fs::create_dir(&folder).unwrap();
+            fs::write(folder.join("cache.bin"), b"x").unwrap();
+            let app = AppIdentity {
+                source: AppSource::Desktop64,
+                key: "{LUMINA-TEST}".into(),
+                name,
+                publisher: String::new(),
+                install_dir: None,
+            };
+            let roots = ScoopRoots {
+                user: None,
+                global: None,
+            };
+            let inventory = Inventory {
+                complete: HashSet::from([
+                    AppSource::DesktopUser,
+                    AppSource::Desktop64,
+                    AppSource::Desktop32,
+                ]),
+                ..Default::default()
+            };
+            let owners = InstalledOwners::new(&inventory, &roots);
+            let found = candidates(&app, &roots, &owners);
+            fs::remove_dir_all(&folder).unwrap();
+            assert!(found
+                .iter()
+                .any(|item| item.target == LeftoverTarget::Folder(folder.clone())));
+        }
+
+        #[test]
+        fn discovers_plain_user_registry_key_for_an_absent_desktop_app() {
+            let name = format!("Lumina Registry Test {}", std::process::id());
+            let hive = RegKey::predef(HKEY_CURRENT_USER);
+            let path = format!(r"Software\{name}");
+            let (key, _) = hive.create_subkey(&path).unwrap();
+            key.set_value("Setting", &"value").unwrap();
+            drop(key);
+            let app = AppIdentity {
+                source: AppSource::Desktop64,
+                key: "{LUMINA-TEST}".into(),
+                name,
+                publisher: String::new(),
+                install_dir: None,
+            };
+            let roots = ScoopRoots {
+                user: None,
+                global: None,
+            };
+            let inventory = Inventory {
+                complete: HashSet::from([
+                    AppSource::DesktopUser,
+                    AppSource::Desktop64,
+                    AppSource::Desktop32,
+                ]),
+                ..Default::default()
+            };
+            let owners = InstalledOwners::new(&inventory, &roots);
+            let found = candidates(&app, &roots, &owners);
+            let _ = hive.delete_subkey_all(&path);
+            assert!(found
+                .iter()
+                .any(|item| item.target == LeftoverTarget::UserRegistry(path.clone())));
         }
 
         #[test]

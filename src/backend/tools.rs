@@ -23,7 +23,10 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const RELEASES_URL: &str = "https://github.com/dwirx/lumina-pro/releases";
+#[cfg(not(windows))]
 const LATEST_RELEASE_API: &str = "https://api.github.com/repos/dwirx/lumina-pro/releases/latest";
+#[cfg(windows)]
+const LATEST_RELEASE_API_PATH: &str = "/repos/dwirx/lumina-pro/releases/latest";
 
 // ---------------------------------------------------------------------------
 // 1. Desktop Icons Hidden / Toggle
@@ -221,6 +224,7 @@ pub struct NetworkInfo {
     pub proxy: String,
 }
 
+#[allow(dead_code)]
 pub(crate) fn hidden_command(program: &str) -> Command {
     hidden_program(Path::new(program))
 }
@@ -253,48 +257,264 @@ pub(crate) fn hidden_program(program: &Path) -> Command {
     cmd
 }
 
+/// Formats a link speed in bits/sec into a concise Windows-style label (e.g. `"1 Gbps"`, `"866.7 Mbps"`).
+fn format_link_speed(bps: u64) -> String {
+    if bps == 0 || bps == u64::MAX {
+        return "—".into();
+    }
+    const UNITS: [(&str, f64); 4] = [
+        ("Tbps", 1_000_000_000_000.0),
+        ("Gbps", 1_000_000_000.0),
+        ("Mbps", 1_000_000.0),
+        ("Kbps", 1_000.0),
+    ];
+    for (unit, div) in UNITS {
+        if bps as f64 >= div {
+            let val = bps as f64 / div;
+            if (val - val.round()).abs() < 0.05 {
+                return format!("{} {unit}", val.round() as u64);
+            }
+            return format!("{val:.1} {unit}");
+        }
+    }
+    format!("{bps} bps")
+}
+
+#[cfg(windows)]
+fn query_active_adapter_native() -> Option<NetworkInfo> {
+    use std::ffi::c_void;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS};
+    use windows::Win32::NetworkManagement::IpHelper::IF_TYPE_SOFTWARE_LOOPBACK;
+    use windows::Win32::NetworkManagement::Ndis::{IfOperStatusUp, IF_OPER_STATUS};
+
+    const AF_UNSPEC: u32 = 0;
+    const AF_INET: u16 = 2;
+    const AF_INET6: u16 = 23;
+    const GAA_FLAG_SKIP_ANYCAST: u32 = 0x0002;
+    const GAA_FLAG_SKIP_MULTICAST: u32 = 0x0004;
+    const GAA_FLAG_INCLUDE_GATEWAYS: u32 = 0x0080;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct SocketAddress {
+        sockaddr: *const u8,
+        sockaddr_length: i32,
+    }
+
+    #[repr(C)]
+    struct AdapterAddrNode {
+        _alignment: u64,
+        next: *const AdapterAddrNode,
+        address: SocketAddress,
+    }
+
+    #[repr(C)]
+    struct IpAdapterAddressesHead {
+        _alignment: u64,
+        next: *const IpAdapterAddressesHead,
+        _adapter_name: *const u8,
+        first_unicast_address: *const AdapterAddrNode,
+        _first_anycast_address: *const c_void,
+        _first_multicast_address: *const c_void,
+        first_dns_server_address: *const AdapterAddrNode,
+        _dns_suffix: PWSTR,
+        _description: PWSTR,
+        friendly_name: PWSTR,
+        _physical_address: [u8; 8],
+        _physical_address_length: u32,
+        _flags: u32,
+        _mtu: u32,
+        if_type: u32,
+        oper_status: IF_OPER_STATUS,
+        _ipv6_if_index: u32,
+        _zone_indices: [u32; 16],
+        _first_prefix: *const c_void,
+        transmit_link_speed: u64,
+        receive_link_speed: u64,
+        _first_wins_server_address: *const c_void,
+        first_gateway_address: *const AdapterAddrNode,
+    }
+
+    #[link(name = "iphlpapi")]
+    extern "system" {
+        fn GetAdaptersAddresses(
+            family: u32,
+            flags: u32,
+            reserved: *mut c_void,
+            adapter_addresses: *mut c_void,
+            size_pointer: *mut u32,
+        ) -> u32;
+    }
+
+    unsafe fn parse_sockaddr(sa: SocketAddress) -> Option<IpAddr> {
+        let ptr = sa.sockaddr;
+        let len = usize::try_from(sa.sockaddr_length).ok()?;
+        if ptr.is_null() || len < 2 {
+            return None;
+        }
+        let raw = std::slice::from_raw_parts(ptr, len);
+        let family = u16::from_ne_bytes([raw[0], raw[1]]);
+        if family == AF_INET && len >= 8 {
+            Some(IpAddr::V4(Ipv4Addr::new(raw[4], raw[5], raw[6], raw[7])))
+        } else if family == AF_INET6 && len >= 24 {
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&raw[8..24]);
+            Some(IpAddr::V6(Ipv6Addr::from(octets)))
+        } else {
+            None
+        }
+    }
+
+    let flags = GAA_FLAG_INCLUDE_GATEWAYS | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST;
+    let mut size: u32 = 16 * 1024;
+    // Use `Vec<u64>` so the buffer is 8-byte aligned for `IpAdapterAddressesHead`.
+    let mut buffer: Vec<u64> = Vec::new();
+    let mut ok = false;
+    for _ in 0..3 {
+        if size == 0 || size > 4 * 1024 * 1024 {
+            return None;
+        }
+        buffer.resize((size as usize).div_ceil(8), 0);
+        let status = unsafe {
+            GetAdaptersAddresses(
+                AF_UNSPEC,
+                flags,
+                std::ptr::null_mut(),
+                buffer.as_mut_ptr().cast::<c_void>(),
+                &mut size,
+            )
+        };
+        if status == ERROR_SUCCESS.0 {
+            ok = true;
+            break;
+        }
+        if status != ERROR_BUFFER_OVERFLOW.0 {
+            return None;
+        }
+    }
+    if !ok || buffer.is_empty() {
+        return None;
+    }
+
+    let mut fallback: Option<NetworkInfo> = None;
+    let mut curr = buffer.as_ptr().cast::<IpAdapterAddressesHead>();
+    while !curr.is_null() {
+        let adapter = unsafe { &*curr };
+        curr = adapter.next;
+
+        if adapter.oper_status != IfOperStatusUp || adapter.if_type == IF_TYPE_SOFTWARE_LOOPBACK {
+            continue;
+        }
+
+        let mut ipv4s = Vec::new();
+        let mut ipv6s = Vec::new();
+        let mut ua = adapter.first_unicast_address;
+        while !ua.is_null() {
+            let entry = unsafe { &*ua };
+            ua = entry.next;
+            if let Some(ip) = unsafe { parse_sockaddr(entry.address) } {
+                match ip {
+                    IpAddr::V4(v4) => ipv4s.push(v4.to_string()),
+                    IpAddr::V6(v6) => ipv6s.push(v6.to_string()),
+                }
+            }
+        }
+
+        let mut gateways = Vec::new();
+        let mut gw = adapter.first_gateway_address;
+        while !gw.is_null() {
+            let entry = unsafe { &*gw };
+            gw = entry.next;
+            if let Some(ip) = unsafe { parse_sockaddr(entry.address) } {
+                gateways.push(ip.to_string());
+            }
+        }
+
+        let mut dns_servers = Vec::new();
+        let mut dns = adapter.first_dns_server_address;
+        while !dns.is_null() {
+            let entry = unsafe { &*dns };
+            dns = entry.next;
+            if let Some(ip) = unsafe { parse_sockaddr(entry.address) } {
+                dns_servers.push(ip.to_string());
+            }
+        }
+
+        let adapter_name = if !adapter.friendly_name.is_null() {
+            unsafe { adapter.friendly_name.to_string() }
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "—".into())
+        } else {
+            "—".into()
+        };
+
+        let speed_bps = if adapter.transmit_link_speed > 0 && adapter.transmit_link_speed != u64::MAX
+        {
+            adapter.transmit_link_speed
+        } else {
+            adapter.receive_link_speed
+        };
+
+        let join_or_dash = |list: Vec<String>| {
+            if list.is_empty() {
+                "—".to_owned()
+            } else {
+                list.join(", ")
+            }
+        };
+
+        let has_gateway = !gateways.is_empty();
+        let info = NetworkInfo {
+            adapter_name,
+            ipv4: join_or_dash(ipv4s),
+            ipv6: join_or_dash(ipv6s),
+            gateway: join_or_dash(gateways),
+            dns_servers: join_or_dash(dns_servers),
+            link_speed: format_link_speed(speed_bps),
+            proxy: String::new(),
+        };
+
+        if has_gateway {
+            return Some(info);
+        }
+        if fallback.is_none() {
+            fallback = Some(info);
+        }
+    }
+
+    fallback
+}
+
 /// Queries the active adapter and configured Windows proxy without contacting a remote service.
 pub fn fetch_network_info() -> NetworkInfo {
-    let script = r#"
-[Console]::OutputEncoding = [Text.Encoding]::UTF8
-$active = @(Get-NetIPConfiguration | Where-Object { $_.NetAdapter.Status -eq 'Up' })
-$cfg = $active | Where-Object { $_.IPv4DefaultGateway -or $_.IPv6DefaultGateway } | Select-Object -First 1
-if (-not $cfg) { $cfg = $active | Select-Object -First 1 }
-if ($cfg) {
-  [PSCustomObject]@{
-    adapter = $cfg.InterfaceAlias
-    ipv4 = ($cfg.IPv4Address.IPAddress -join ', ')
-    ipv6 = ($cfg.IPv6Address.IPAddress -join ', ')
-    gateway = ((@($cfg.IPv4DefaultGateway.NextHop) + @($cfg.IPv6DefaultGateway.NextHop)) | Where-Object { $_ }) -join ', '
-    dns = ($cfg.DNSServer.ServerAddresses -join ', ')
-    speed = $cfg.NetAdapter.LinkSpeed
-  } | ConvertTo-Json -Compress
-}
-"#;
-    let read = hidden_command("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .output();
-    let values = read
-        .ok()
-        .filter(|output| output.status.success())
-        .and_then(|output| serde_json::from_slice::<serde_json::Value>(&output.stdout).ok());
-    let field = |name| {
-        values
-            .as_ref()
-            .and_then(|values| values.get(name))
-            .and_then(|value| value.as_str())
-            .filter(|value| !value.is_empty())
-            .unwrap_or("—")
-            .to_string()
-    };
-    NetworkInfo {
-        adapter_name: field("adapter"),
-        ipv4: field("ipv4"),
-        ipv6: field("ipv6"),
-        gateway: field("gateway"),
-        dns_servers: field("dns"),
-        link_speed: field("speed"),
-        proxy: proxy_summary(),
+    #[cfg(windows)]
+    {
+        let mut info = query_active_adapter_native().unwrap_or_else(|| NetworkInfo {
+            adapter_name: "—".into(),
+            ipv4: "—".into(),
+            ipv6: "—".into(),
+            gateway: "—".into(),
+            dns_servers: "—".into(),
+            link_speed: "—".into(),
+            proxy: String::new(),
+        });
+        info.proxy = proxy_summary();
+        info
+    }
+    #[cfg(not(windows))]
+    {
+        NetworkInfo {
+            adapter_name: "—".into(),
+            ipv4: "—".into(),
+            ipv6: "—".into(),
+            gateway: "—".into(),
+            dns_servers: "—".into(),
+            link_speed: "—".into(),
+            proxy: proxy_summary(),
+        }
     }
 }
 
@@ -466,12 +686,15 @@ fn measure_tcp_ping() -> Option<(f64, f64)> {
         "1.1.1.1:443".parse().ok()?,
         "8.8.8.8:443".parse().ok()?,
     ];
-    let mut samples = Vec::with_capacity(5);
+    let mut samples = Vec::with_capacity(3);
     for addr in targets {
-        for _ in 0..4 {
+        for _ in 0..3 {
             let start = Instant::now();
-            if TcpStream::connect_timeout(&addr, Duration::from_secs(2)).is_ok() {
+            if TcpStream::connect_timeout(&addr, Duration::from_millis(1500)).is_ok() {
                 samples.push(start.elapsed().as_secs_f64() * 1000.0);
+            } else if samples.is_empty() {
+                // Fail fast on unreachable/offline endpoint instead of retrying 3 timeouts.
+                break;
             }
         }
         if !samples.is_empty() {
@@ -534,8 +757,32 @@ pub struct AiCleanSummary {
     pub dry_run: bool,
 }
 
-/// Returns `(free_bytes, total_bytes)` for the Windows `C:\` system drive if available.
+/// Returns `(free_bytes, total_bytes)` for the Windows system drive if available,
+/// querying it directly without enumerating sleeping or network drives.
 pub fn system_drive_space() -> Option<(u64, u64)> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::PCWSTR;
+        use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+
+        let target = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\".into());
+        let wide: Vec<u16> = target.encode_wide().chain([0]).collect();
+        let (mut free, mut total) = (0u64, 0u64);
+        if unsafe {
+            GetDiskFreeSpaceExW(
+                PCWSTR(wide.as_ptr()),
+                Some(&mut free),
+                Some(&mut total),
+                None,
+            )
+        }
+        .is_ok()
+            && total > 0
+        {
+            return Some((free.min(total), total));
+        }
+    }
     let drives = crate::cleaner::list_drives();
     drives
         .iter()
@@ -555,27 +802,25 @@ fn dir_stats_with_samples(path: &Path, max_samples: usize) -> (u64, u64, Vec<AiF
     }
     let mut bytes = 0u64;
     let mut files = 0u64;
-    let mut samples: Vec<AiFileSample> = Vec::new();
+    let mut samples: Vec<AiFileSample> = Vec::with_capacity(max_samples.min(16));
     let mut stack = vec![path.to_path_buf()];
 
-    let record_sample = |p: PathBuf, len: u64, samples: &mut Vec<AiFileSample>| {
-        if max_samples == 0 || len == 0 {
-            return;
-        }
-        if samples.len() < max_samples || samples.last().is_some_and(|s| len > s.bytes) {
-            let name = p
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| p.display().to_string());
-            samples.push(AiFileSample {
+    let insert_sample = |p: PathBuf, len: u64, samples: &mut Vec<AiFileSample>| {
+        let name = p
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| p.display().to_string());
+        let pos = samples.partition_point(|s| s.bytes >= len);
+        samples.insert(
+            pos,
+            AiFileSample {
                 path: p,
                 name,
                 bytes: len,
-            });
-            samples.sort_by_key(|sample| std::cmp::Reverse(sample.bytes));
-            if samples.len() > max_samples {
-                samples.truncate(max_samples);
-            }
+            },
+        );
+        if samples.len() > max_samples {
+            samples.truncate(max_samples);
         }
     };
 
@@ -590,27 +835,43 @@ fn dir_stats_with_samples(path: &Path, max_samples: usize) -> (u64, u64, Vec<AiF
             let len = meta.len();
             bytes = bytes.saturating_add(len);
             files = files.saturating_add(1);
-            record_sample(dir, len, &mut samples);
+            if max_samples > 0
+                && len > 0
+                && (samples.len() < max_samples || samples.last().is_some_and(|s| len > s.bytes))
+            {
+                insert_sample(dir, len, &mut samples);
+            }
             continue;
         }
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
         };
         for entry in entries.flatten() {
-            let p = entry.path();
-            let Ok(m) = fs::symlink_metadata(&p) else {
+            // On Windows, `DirEntry::metadata()` reads cached `WIN32_FIND_DATA` without an extra
+            // `GetFileAttributesExW` syscall and does not follow symlinks/reparse points.
+            #[cfg(windows)]
+            let meta_res = entry.metadata();
+            #[cfg(not(windows))]
+            let meta_res = fs::symlink_metadata(entry.path());
+            let Ok(m) = meta_res else {
                 continue;
             };
             if crate::cleaner::is_reparse(&m) {
                 continue;
             }
             if m.is_dir() {
-                stack.push(p);
+                stack.push(entry.path());
             } else if m.is_file() {
                 let len = m.len();
                 bytes = bytes.saturating_add(len);
                 files = files.saturating_add(1);
-                record_sample(p, len, &mut samples);
+                if max_samples > 0
+                    && len > 0
+                    && (samples.len() < max_samples
+                        || samples.last().is_some_and(|s| len > s.bytes))
+                {
+                    insert_sample(entry.path(), len, &mut samples);
+                }
             }
         }
     }
@@ -876,47 +1137,49 @@ pub fn scan_ai_tools() -> Vec<AiToolTarget> {
         );
     }
 
-    let mut targets = Vec::new();
-    for spec in defs {
-        if spec.paths.is_empty() {
-            continue;
-        }
-        let mut total_bytes = 0u64;
-        let mut total_files = 0u64;
-        let mut folder_details = Vec::new();
-        let mut all_samples: Vec<AiFileSample> = Vec::new();
+    use rayon::prelude::*;
 
-        for path in &spec.paths {
-            let (b, f, samples) = dir_stats_with_samples(path, 8);
-            total_bytes = total_bytes.saturating_add(b);
-            total_files = total_files.saturating_add(f);
-            folder_details.push(AiFolderBreakdown {
-                path: path.clone(),
-                label: folder_short_label(path),
-                bytes: b,
-                files: f,
-            });
-            all_samples.extend(samples);
-        }
+    let mut targets: Vec<AiToolTarget> = defs
+        .into_par_iter()
+        .filter(|spec| !spec.paths.is_empty())
+        .map(|spec| {
+            let mut total_bytes = 0u64;
+            let mut total_files = 0u64;
+            let mut folder_details = Vec::with_capacity(spec.paths.len());
+            let mut all_samples: Vec<AiFileSample> = Vec::new();
 
-        folder_details.sort_by_key(|folder| std::cmp::Reverse(folder.bytes));
-        all_samples.sort_by_key(|sample| std::cmp::Reverse(sample.bytes));
-        all_samples.truncate(8);
+            for path in &spec.paths {
+                let (b, f, samples) = dir_stats_with_samples(path, 8);
+                total_bytes = total_bytes.saturating_add(b);
+                total_files = total_files.saturating_add(f);
+                folder_details.push(AiFolderBreakdown {
+                    path: path.clone(),
+                    label: folder_short_label(path),
+                    bytes: b,
+                    files: f,
+                });
+                all_samples.extend(samples);
+            }
 
-        targets.push(AiToolTarget {
-            id: spec.id.to_owned(),
-            name: spec.name.to_owned(),
-            category: spec.category,
-            description: spec.description.to_owned(),
-            paths: spec.paths,
-            folder_details,
-            top_files: all_samples,
-            bytes: total_bytes,
-            files: total_files,
-            default_selected: spec.default_selected && total_bytes > 0,
-            is_model_cache: spec.is_model_cache,
-        });
-    }
+            folder_details.sort_by_key(|folder| std::cmp::Reverse(folder.bytes));
+            all_samples.sort_by_key(|sample| std::cmp::Reverse(sample.bytes));
+            all_samples.truncate(8);
+
+            AiToolTarget {
+                id: spec.id.to_owned(),
+                name: spec.name.to_owned(),
+                category: spec.category,
+                description: spec.description.to_owned(),
+                paths: spec.paths,
+                folder_details,
+                top_files: all_samples,
+                bytes: total_bytes,
+                files: total_files,
+                default_selected: spec.default_selected && total_bytes > 0,
+                is_model_cache: spec.is_model_cache,
+            }
+        })
+        .collect();
 
     targets.sort_by_key(|target| std::cmp::Reverse(target.bytes));
     targets
@@ -1038,18 +1301,33 @@ fn has_pending_reboot() -> bool {
 
 /// Runs an 8-point Windows system health diagnostic and returns a scored report.
 pub fn run_doctor(monitors: Vec<MonitorInfo>, audio: Option<AudioInfo>) -> DoctorReport {
-    let mut checks = Vec::new();
+    let mut checks = Vec::with_capacity(8);
     let mut score: i32 = 100;
 
+    // Run independent I/O- and network-bound checks concurrently so Doctor completes fast.
+    let (sys_drive, (dns_ok, ping_ok), (temp_bytes, temp_files)) = std::thread::scope(|s| {
+        let net_handle = s.spawn(|| {
+            let dns = ("cloudflare.com", 443).to_socket_addrs().is_ok();
+            let ping = measure_tcp_ping();
+            (dns, ping)
+        });
+        let temp_handle = s.spawn(|| {
+            let temp_dir = std::env::temp_dir();
+            dir_stats(&temp_dir)
+        });
+        let sys_drive = system_drive_space().map(|(free, total)| {
+            let root = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+            (root, free, total)
+        });
+        let net = net_handle.join().unwrap_or((false, None));
+        let temp = temp_handle.join().unwrap_or((0, 0));
+        (sys_drive, net, temp)
+    });
+
     // 1. System Drive C: Free Space
-    let drives = crate::cleaner::list_drives();
-    if let Some(c_drive) = drives
-        .iter()
-        .find(|d| d.root.to_ascii_uppercase().starts_with('C'))
-        .or_else(|| drives.first())
-    {
-        let free_pct = if c_drive.total_bytes > 0 {
-            (c_drive.free_bytes as f64 / c_drive.total_bytes as f64) * 100.0
+    if let Some((root, free_bytes, total_bytes)) = sys_drive {
+        let free_pct = if total_bytes > 0 {
+            (free_bytes as f64 / total_bytes as f64) * 100.0
         } else {
             0.0
         };
@@ -1063,11 +1341,11 @@ pub fn run_doctor(monitors: Vec<MonitorInfo>, audio: Option<AudioInfo>) -> Docto
             (CheckSeverity::Pass, None)
         };
         checks.push(DoctorCheck {
-            title: format!("System Drive ({})", c_drive.root.trim_end_matches('\\')),
+            title: format!("System Drive ({})", root.trim_end_matches('\\')),
             summary: format!(
                 "{} free of {} ({free_pct:.1}% available)",
-                format_bytes(c_drive.free_bytes),
-                format_bytes(c_drive.total_bytes)
+                format_bytes(free_bytes),
+                format_bytes(total_bytes)
             ),
             severity: sev,
             action,
@@ -1167,8 +1445,6 @@ pub fn run_doctor(monitors: Vec<MonitorInfo>, audio: Option<AudioInfo>) -> Docto
     }
 
     // 5. Network & DNS Connectivity
-    let dns_ok = ("cloudflare.com", 443).to_socket_addrs().is_ok();
-    let ping_ok = measure_tcp_ping();
     match (dns_ok, ping_ok) {
         (true, Some((ms, _))) => {
             checks.push(DoctorCheck {
@@ -1199,8 +1475,6 @@ pub fn run_doctor(monitors: Vec<MonitorInfo>, audio: Option<AudioInfo>) -> Docto
     }
 
     // 6. User Temp Folder Bloat
-    let temp_dir = std::env::temp_dir();
-    let (temp_bytes, temp_files) = dir_stats(&temp_dir);
     let (sev, action) = if temp_bytes >= 2 * 1024 * 1024 * 1024 {
         score -= 12;
         (CheckSeverity::Issue, Some((DoctorAction::OpenClean, "Clean Temp")))
@@ -1296,7 +1570,14 @@ pub fn is_newer_version(current: &str, latest: &str) -> bool {
 
 pub fn check_for_updates() -> UpdateCheckResult {
     let current = APP_VERSION.to_owned();
-    let output = hidden_command("curl.exe")
+
+    #[cfg(windows)]
+    let response_body =
+        super::windows_http::Client::github_api_get(LATEST_RELEASE_API_PATH, Duration::from_secs(8))
+            .ok();
+
+    #[cfg(not(windows))]
+    let response_body = hidden_command("curl.exe")
         .args([
             "-s",
             "--max-time",
@@ -1307,11 +1588,14 @@ pub fn check_for_updates() -> UpdateCheckResult {
             "User-Agent: LuminaPro-Updater",
             LATEST_RELEASE_API,
         ])
-        .output();
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| out.stdout);
 
-    match output {
-        Ok(out) if out.status.success() => {
-            if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
+    match response_body {
+        Some(body_bytes) => {
+            if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&body_bytes) {
                 if let Some(tag) = json.get("tag_name").and_then(|v| v.as_str()) {
                     let html_url = json
                         .get("html_url")
@@ -1346,7 +1630,7 @@ pub fn check_for_updates() -> UpdateCheckResult {
                 status_message: format!("Running v{current}. No published GitHub release found yet."),
             }
         }
-        _ => UpdateCheckResult {
+        None => UpdateCheckResult {
             latest_version: None,
             update_available: false,
             release_url: RELEASES_URL.to_owned(),
@@ -1368,5 +1652,16 @@ mod tests {
         assert!(!is_newer_version("0.2.0-beta.3", "v0.2.0-beta.3"));
         assert!(!is_newer_version("0.2.0-beta.3", "v0.1.0"));
         assert!(!is_newer_version("0.2.0", "0.2.0-beta.9"));
+    }
+
+    #[test]
+    fn format_link_speed_handles_zero_max_and_units() {
+        assert_eq!(format_link_speed(0), "—");
+        assert_eq!(format_link_speed(u64::MAX), "—");
+        assert_eq!(format_link_speed(1_000_000_000), "1 Gbps");
+        assert_eq!(format_link_speed(866_700_000), "866.7 Mbps");
+        assert_eq!(format_link_speed(100_000_000), "100 Mbps");
+        assert_eq!(format_link_speed(100_000), "100 Kbps");
+        assert_eq!(format_link_speed(500), "500 bps");
     }
 }

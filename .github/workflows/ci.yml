@@ -44,6 +44,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: LuminaPro-windows-x86_64-ci
-          path: target/release/win-brightness.exe
+          path: target/release/lumina-pro.exe
           retention-days: 7
           if-no-files-found: error

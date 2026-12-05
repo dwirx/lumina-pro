@@ -119,7 +119,7 @@ impl Settings {
                 source: WallSource::Manual,
             });
         }
-        let efficiency = self.efficiency / 100.0;
+        let efficiency = self.efficiency.clamp(10.0, 100.0) / 100.0;
         let (system_watts, source) = if self.idle_meter_watts > 0.0 {
             (self.idle_meter_watts, WallSource::Calibrated)
         } else {
@@ -310,7 +310,7 @@ impl Monitor {
         {
             Ok(worker) => Some(worker),
             Err(error) => {
-                *snapshot.lock().unwrap() = Snapshot {
+                *snapshot.lock().unwrap_or_else(|e| e.into_inner()) = Snapshot {
                     ready: true,
                     error: Some(error.to_string()),
                     ..Snapshot::default()
@@ -326,7 +326,10 @@ impl Monitor {
     }
 
     pub fn snapshot(&self) -> Snapshot {
-        self.snapshot.lock().unwrap().clone()
+        self.snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn save(&self, settings: Settings) -> bool {
@@ -555,7 +558,7 @@ fn monitor(
             if let Some(sink) = sink {
                 sink(&snapshot);
             }
-            *target.lock().unwrap() = snapshot.clone();
+            *target.lock().unwrap_or_else(|e| e.into_inner()) = snapshot.clone();
         }
         if shutdown {
             break;
@@ -568,7 +571,8 @@ fn monitor(
                 if let Ok(store) = &store {
                     if store.save_position(panel, position).is_ok() {
                         snapshot.positions = store.positions().unwrap_or(snapshot.positions);
-                        target.lock().unwrap().positions = snapshot.positions;
+                        target.lock().unwrap_or_else(|e| e.into_inner()).positions =
+                            snapshot.positions;
                     }
                 }
             }
@@ -659,6 +663,7 @@ impl Store {
 
     fn initialize(mut db: Connection) -> rusqlite::Result<Self> {
         db.busy_timeout(Duration::from_millis(750))?;
+        let _ = db.pragma_update(None, "synchronous", "NORMAL");
         db.pragma_update(None, "secure_delete", true)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(
@@ -770,6 +775,17 @@ impl Store {
     }
 
     fn mark_connected(&self) -> rusqlite::Result<()> {
+        let already_connected: Option<bool> = self
+            .0
+            .query_row(
+                "SELECT connected FROM charging_session WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if already_connected == Some(true) {
+            return Ok(());
+        }
         self.0.execute(
             "INSERT INTO charging_session VALUES (1, 1, 0, 0, 0, 0, 0, 0)
              ON CONFLICT(id) DO UPDATE SET connected = 1, home_kwh = 0, away_kwh = 0,
@@ -780,6 +796,17 @@ impl Store {
     }
 
     fn mark_disconnected(&self) -> rusqlite::Result<()> {
+        let already_connected: Option<bool> = self
+            .0
+            .query_row(
+                "SELECT connected FROM charging_session WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if already_connected != Some(true) {
+            return Ok(());
+        }
         self.0.execute(
             "UPDATE charging_session SET connected = 0 WHERE id = 1 AND connected = 1",
             [],

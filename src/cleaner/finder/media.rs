@@ -121,9 +121,12 @@ fn copy_item(item: &Item) -> Item {
 
 fn retain_best(result: &mut ResultSet) {
     result.groups.sort_by(|a, b| {
-        b.similarity
-            .cmp(&a.similarity)
-            .then_with(|| a.members[0].path.cmp(&b.members[0].path))
+        b.similarity.cmp(&a.similarity).then_with(|| {
+            a.members
+                .first()
+                .map(|m| &m.path)
+                .cmp(&b.members.first().map(|m| &m.path))
+        })
     });
     if result.groups.len() > MAX_ROWS {
         result.groups.truncate(MAX_ROWS);
@@ -170,6 +173,9 @@ fn fingerprint(
         limits.max_alloc = Some(128 * 1024 * 1024);
         reader.limits(limits);
         let image = reader.decode().ok()?;
+        if image.width() == 0 || image.height() == 0 {
+            return None;
+        }
         let ratio = f64::from(image.width()) / f64::from(image.height());
         let rgb = image
             .resize_exact(FRAME_SIDE as u32, FRAME_SIDE as u32, FilterType::Triangle)

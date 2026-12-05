@@ -379,14 +379,35 @@ fn dominant_category_from_totals(totals: &[u64; FILE_CATEGORY_COUNT]) -> FileCat
     index_to_category(best_idx)
 }
 
+/// Zero-allocation slice of a filename's extension (without leading `.`), or `None` if extensionless.
+#[inline]
+pub(crate) fn extension_slice(name: &str) -> Option<&str> {
+    let pos = name.rfind('.')?;
+    if pos > 0 && pos + 1 < name.len() {
+        Some(&name[pos + 1..])
+    } else {
+        None
+    }
+}
+
 /// Extracts the lowercase file extension without a leading dot, or `"(no ext)"` if none.
 pub(crate) fn extract_extension(name: &str) -> String {
-    if let Some(pos) = name.rfind('.') {
-        if pos > 0 && pos + 1 < name.len() {
-            return name[pos + 1..].to_ascii_lowercase();
+    match extension_slice(name) {
+        Some(ext) => ext.to_ascii_lowercase(),
+        None => "(no ext)".to_string(),
+    }
+}
+
+/// Zero-allocation case-insensitive ASCII string comparison for fast sorting.
+#[inline]
+pub(crate) fn cmp_ascii_ignore_case(a: &str, b: &str) -> CmpOrdering {
+    for (ba, bb) in a.bytes().zip(b.bytes()) {
+        let ord = ba.to_ascii_lowercase().cmp(&bb.to_ascii_lowercase());
+        if ord != CmpOrdering::Equal {
+            return ord;
         }
     }
-    "(no ext)".to_string()
+    a.len().cmp(&b.len())
 }
 
 /// Allocation-free wildcard glob matcher supporting `*` (0+ chars) and `?` (single char).
@@ -423,14 +444,14 @@ fn compare_disk_entries(a: &DiskEntry, b: &DiskEntry) -> CmpOrdering {
     b.size_bytes
         .cmp(&a.size_bytes)
         .then_with(|| b.is_dir.cmp(&a.is_dir))
-        .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+        .then_with(|| cmp_ascii_ignore_case(&a.name, &b.name))
 }
 
 fn compare_flat_files(a: &FlatFile, b: &FlatFile) -> CmpOrdering {
     b.size_bytes
         .cmp(&a.size_bytes)
         .then_with(|| b.allocated_bytes.cmp(&a.allocated_bytes))
-        .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+        .then_with(|| cmp_ascii_ignore_case(&a.name, &b.name))
 }
 
 fn names_equal(a: &str, b: &str) -> bool {
@@ -524,10 +545,12 @@ pub(crate) fn normalize_display_path(path: &Path) -> PathBuf {
         }
     }
 
-    let mut chars: Vec<char> = s.chars().collect();
-    if chars.len() >= 2 && chars[0].is_ascii_alphabetic() && chars[1] == ':' {
-        chars[0] = chars[0].to_ascii_uppercase();
-        s = chars.into_iter().collect();
+    let bytes = s.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        // Safe: byte 0 is ASCII alphabetic, so uppercasing keeps valid UTF-8.
+        unsafe {
+            s.as_bytes_mut()[0].make_ascii_uppercase();
+        }
     }
 
     PathBuf::from(s)
@@ -645,13 +668,14 @@ pub(crate) fn build_disk_tree_from_mft(
     }
 
     // Pass 4: collect all files under reachable directories
-    let mut files = Vec::new();
+    let mut files = Vec::with_capacity(output.records.len().saturating_sub(dirs.len()));
     for rec in output.records {
         if !rec.is_dir {
             if let Some(&parent_idx) = id_to_dir.get(&rec.parent_id) {
                 if reachable[parent_idx as usize] {
-                    let ext = extract_extension(&rec.name);
-                    let category = classify_extension(&ext);
+                    let category = extension_slice(&rec.name)
+                        .map(classify_extension)
+                        .unwrap_or(FileCategory::Other);
                     files.push(FlatFile {
                         parent_dir: parent_idx,
                         name: rec.name,
@@ -689,7 +713,7 @@ fn finalize_disk_tree(
     files.par_sort_unstable_by(compare_flat_files);
 
     let mut cat_totals = vec![[0u64; FILE_CATEGORY_COUNT]; dirs.len()];
-    let mut ext_map: HashMap<String, (u64, u64)> = HashMap::new();
+    let mut ext_map: HashMap<String, (u64, u64)> = HashMap::with_capacity(256);
 
     for (idx, file) in files.iter().enumerate() {
         let p = file.parent_dir as usize;
@@ -703,10 +727,31 @@ fn finalize_disk_tree(
         let cidx = category_index(file.category);
         cat_totals[p][cidx] = cat_totals[p][cidx].saturating_add(file.size_bytes);
 
-        let ext = extract_extension(&file.name);
-        let entry = ext_map.entry(ext).or_insert((0, 0));
-        entry.0 = entry.0.saturating_add(file.size_bytes);
-        entry.1 = entry.1.saturating_add(1);
+        // Zero-allocation extension lookup on hit (covers >99.9% of files).
+        let mut stack_ext = [0u8; 32];
+        let ext_lookup: Option<&str> = match extension_slice(&file.name) {
+            None => Some("(no ext)"),
+            Some(raw) if raw.len() <= stack_ext.len() && raw.is_ascii() => {
+                for (dst, &src) in stack_ext.iter_mut().zip(raw.as_bytes()) {
+                    *dst = src.to_ascii_lowercase();
+                }
+                std::str::from_utf8(&stack_ext[..raw.len()]).ok()
+            }
+            Some(_) => None,
+        };
+        if let Some(key) = ext_lookup {
+            if let Some(entry) = ext_map.get_mut(key) {
+                entry.0 = entry.0.saturating_add(file.size_bytes);
+                entry.1 = entry.1.saturating_add(1);
+            } else {
+                ext_map.insert(key.to_owned(), (file.size_bytes, 1));
+            }
+        } else {
+            let ext = extract_extension(&file.name);
+            let entry = ext_map.entry(ext).or_insert((0, 0));
+            entry.0 = entry.0.saturating_add(file.size_bytes);
+            entry.1 = entry.1.saturating_add(1);
+        }
     }
 
     // Bottom-up roll-up in reverse topological order
@@ -721,7 +766,7 @@ fn finalize_disk_tree(
             let db = &dirs[b as usize];
             db.size_bytes
                 .cmp(&da.size_bytes)
-                .then_with(|| da.name.to_ascii_lowercase().cmp(&db.name.to_ascii_lowercase()))
+                .then_with(|| cmp_ascii_ignore_case(&da.name, &db.name))
         });
         dirs[idx].subdirs = subdirs;
 
@@ -1024,8 +1069,9 @@ fn flatten_recursive_tree(root: RecursiveDir) -> (Vec<DirArenaNode>, Vec<FlatFil
     while let Some((dir_idx, raw_files, raw_subdirs)) = queue.pop_front() {
         bfs_order.push(dir_idx);
         for rf in raw_files {
-            let ext = extract_extension(&rf.name);
-            let category = classify_extension(&ext);
+            let category = extension_slice(&rf.name)
+                .map(classify_extension)
+                .unwrap_or(FileCategory::Other);
             files.push(FlatFile {
                 parent_dir: dir_idx,
                 name: rf.name,
@@ -1124,22 +1170,32 @@ pub(crate) fn scan_path_stats_with_samples(
 
     #[cfg(windows)]
     {
+        use std::ffi::c_void;
         use windows::core::PCWSTR;
         use windows::Win32::Storage::FileSystem::{
-            GetFileAttributesW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-            INVALID_FILE_ATTRIBUTES,
+            GetFileAttributesExW, GetFileExInfoStandard, FILE_ATTRIBUTE_DIRECTORY,
+            FILE_ATTRIBUTE_REPARSE_POINT, WIN32_FILE_ATTRIBUTE_DATA,
         };
 
         let wide = to_extended_wide(path, None);
-        let attrs = unsafe { GetFileAttributesW(PCWSTR(wide.as_ptr())) };
-        if attrs == INVALID_FILE_ATTRIBUTES {
+        let mut data = WIN32_FILE_ATTRIBUTE_DATA::default();
+        let ok = unsafe {
+            GetFileAttributesExW(
+                PCWSTR(wide.as_ptr()),
+                GetFileExInfoStandard,
+                (&mut data as *mut WIN32_FILE_ATTRIBUTE_DATA).cast::<c_void>(),
+            )
+        }
+        .is_ok();
+        if !ok {
             return (0, 0, Vec::new());
         }
+        let attrs = data.dwFileAttributes;
         if (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
             return (0, 0, Vec::new());
         }
         if (attrs & FILE_ATTRIBUTE_DIRECTORY.0) == 0 {
-            let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+            let size = ((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64);
             let mut samples = Vec::new();
             if sample_limit > 0 && size > 0 {
                 let name = path
@@ -1199,7 +1255,7 @@ pub(crate) fn merge_top_samples(
     a.sort_by(|x, y| {
         y.size_bytes
             .cmp(&x.size_bytes)
-            .then_with(|| x.name.to_ascii_lowercase().cmp(&y.name.to_ascii_lowercase()))
+            .then_with(|| cmp_ascii_ignore_case(&x.name, &y.name))
     });
     a.truncate(limit);
     a
@@ -1214,13 +1270,27 @@ fn scan_dir_stats_parallel(
         return (0, 0, Vec::new());
     }
 
-    let (files, subdirs, direct_bytes) = enumerate_dir_entries(dir, cancel);
+    let (mut files, subdirs, direct_bytes) = enumerate_dir_entries(dir, cancel);
     let direct_files = files.len() as u64;
 
+    // Select only the top `sample_limit` non-empty files BEFORE allocating `dir.join(&f.name)`.
     let mut local_samples: Vec<CleanFileSample> = if sample_limit > 0 {
-        let mut s: Vec<CleanFileSample> = files
+        files.retain(|f| f.size_bytes > 0);
+        if files.len() > sample_limit {
+            files.select_nth_unstable_by(sample_limit, |a, b| {
+                b.size_bytes
+                    .cmp(&a.size_bytes)
+                    .then_with(|| cmp_ascii_ignore_case(&a.name, &b.name))
+            });
+            files.truncate(sample_limit);
+        }
+        files.sort_unstable_by(|a, b| {
+            b.size_bytes
+                .cmp(&a.size_bytes)
+                .then_with(|| cmp_ascii_ignore_case(&a.name, &b.name))
+        });
+        files
             .into_iter()
-            .filter(|f| f.size_bytes > 0)
             .map(|f| {
                 let p = dir.join(&f.name);
                 CleanFileSample {
@@ -1230,10 +1300,7 @@ fn scan_dir_stats_parallel(
                     is_dir: false,
                 }
             })
-            .collect();
-        s.sort_by_key(|x| std::cmp::Reverse(x.size_bytes));
-        s.truncate(sample_limit);
-        s
+            .collect()
     } else {
         Vec::new()
     };
@@ -1279,31 +1346,57 @@ fn scan_dir_stats_parallel(
 
 /// Converts a filesystem path into a Win32 extended-length UTF-16 null-terminated path
 /// (`\\?\C:\...` or `\\?\UNC\server\share\...`), optionally appending a suffix like `\*`.
+/// Encodes directly from `OsStr` UTF-16 code units without intermediate UTF-8 allocations.
 #[cfg(windows)]
 pub(crate) fn to_extended_wide(path: &Path, suffix: Option<&str>) -> Vec<u16> {
-    let raw = path.to_string_lossy();
-    let mut s = raw.replace('/', "\\");
+    use std::os::windows::ffi::OsStrExt;
 
-    if !s.starts_with(r"\\?\") {
-        if let Some(unc_rest) = s.strip_prefix(r"\\") {
-            s = format!(r"\\?\UNC\{unc_rest}");
-        } else {
-            s = format!(r"\\?\{s}");
-        }
+    const EXT_PREFIX: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+    const UNC_PREFIX: [u16; 8] = [
+        b'\\' as u16,
+        b'\\' as u16,
+        b'?' as u16,
+        b'\\' as u16,
+        b'U' as u16,
+        b'N' as u16,
+        b'C' as u16,
+        b'\\' as u16,
+    ];
+    const SLASH: u16 = b'/' as u16;
+    const BACKSLASH: u16 = b'\\' as u16;
+
+    let mut raw: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .map(|u| if u == SLASH { BACKSLASH } else { u })
+        .collect();
+
+    let suffix_len = suffix.map_or(0, str::len);
+    let mut wide = Vec::with_capacity(raw.len() + suffix_len + 10);
+
+    if raw.starts_with(&EXT_PREFIX) {
+        wide.append(&mut raw);
+    } else if raw.len() >= 2 && raw[0] == BACKSLASH && raw[1] == BACKSLASH {
+        wide.extend_from_slice(&UNC_PREFIX);
+        wide.extend_from_slice(&raw[2..]);
+    } else {
+        wide.extend_from_slice(&EXT_PREFIX);
+        wide.append(&mut raw);
     }
 
     if let Some(sfx) = suffix {
-        if s.ends_with('\\') && sfx.starts_with('\\') {
-            s.push_str(&sfx[1..]);
-        } else if !s.ends_with('\\') && !sfx.starts_with('\\') {
-            s.push('\\');
-            s.push_str(sfx);
+        let ends_bs = wide.last() == Some(&BACKSLASH);
+        let starts_bs = sfx.starts_with('\\');
+        if ends_bs && starts_bs {
+            wide.extend(sfx[1..].encode_utf16());
+        } else if !ends_bs && !starts_bs {
+            wide.push(BACKSLASH);
+            wide.extend(sfx.encode_utf16());
         } else {
-            s.push_str(sfx);
+            wide.extend(sfx.encode_utf16());
         }
     }
 
-    let mut wide: Vec<u16> = s.encode_utf16().collect();
     wide.push(0);
     wide
 }

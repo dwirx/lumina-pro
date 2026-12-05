@@ -81,22 +81,26 @@ mod win {
         },
     };
 
-    pub struct Apartment;
+    pub struct Apartment(bool);
     impl Apartment {
         pub fn enter() -> Result<Self, crate::types::CleanerError> {
-            unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }
-                .ok()
-                .map(|_| Self)
-                .map_err(|error| {
-                    crate::types::CleanerError::Io(format!(
-                        "Windows shortcut reader failed. {error}"
-                    ))
-                })
+            use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
+            let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+            if hr == RPC_E_CHANGED_MODE {
+                return Ok(Self(false));
+            }
+            hr.ok().map(|_| Self(true)).map_err(|error| {
+                crate::types::CleanerError::Io(format!(
+                    "Windows shortcut reader failed. {error}"
+                ))
+            })
         }
     }
     impl Drop for Apartment {
         fn drop(&mut self) {
-            unsafe { CoUninitialize() }
+            if self.0 {
+                unsafe { CoUninitialize() }
+            }
         }
     }
 

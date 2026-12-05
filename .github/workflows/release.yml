@@ -74,7 +74,7 @@ jobs:
       - name: Package portable EXE, ZIP archive, and SHA-256 checksums
         run: |
           $tag = "${{ steps.meta.outputs.tag }}"
-          $srcExe = "target/x86_64-pc-windows-msvc/release/win-brightness.exe"
+          $srcExe = "target/x86_64-pc-windows-msvc/release/lumina-pro.exe"
           if (-not (Test-Path $srcExe)) {
             throw "Built executable not found at $srcExe"
           }

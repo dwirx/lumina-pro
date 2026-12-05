@@ -4,7 +4,10 @@
 //! renders beveled dark-mode category tiles with strict text clipping, hover tooltips,
 //! selection highlight, double-click folder drill-down, and a right-click context menu.
 
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use egui::{
     Align2, Color32, CursorIcon, FontId, Id, Pos2, Rect, Rounding, Sense, Stroke, Ui, Vec2,
@@ -456,6 +459,68 @@ fn clamped_rect(x0: f64, y0: f64, x1: f64, y1: f64, bounds: Rect) -> Rect {
     Rect::from_min_max(Pos2::new(min_x, min_y), Pos2::new(max_x, max_y))
 }
 
+#[derive(Clone)]
+struct CachedTreemapLayout {
+    fingerprint: u64,
+    item_count: usize,
+    bounds_bits: [u32; 4],
+    blocks: Arc<Vec<TreemapBlock>>,
+}
+
+fn treemap_fingerprint(items: &[TreemapItem], bounds_bits: [u32; 4]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    bounds_bits.hash(&mut hasher);
+    items.len().hash(&mut hasher);
+    for item in items {
+        item.size_bytes.hash(&mut hasher);
+        item.is_dir.hash(&mut hasher);
+        item.is_extension_bucket.hash(&mut hasher);
+        item.category.hash(&mut hasher);
+        item.name.hash(&mut hasher);
+        item.path.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+/// Computes (or reuses from egui frame memory) a squarified treemap layout for `(items, bounds)`.
+/// Avoids sorting, cloning items, and recomputing rectangles on hover/cursor-move frames.
+pub fn compute_squarified_treemap_cached(
+    ui: &Ui,
+    id_salt: impl Hash,
+    items: &[TreemapItem],
+    bounds: Rect,
+) -> Arc<Vec<TreemapBlock>> {
+    let bounds_bits = [
+        bounds.min.x.to_bits(),
+        bounds.min.y.to_bits(),
+        bounds.max.x.to_bits(),
+        bounds.max.y.to_bits(),
+    ];
+    let fingerprint = treemap_fingerprint(items, bounds_bits);
+    let cache_id = ui.make_persistent_id(("treemap_layout_cache", id_salt));
+    if let Some(cached) = ui.data(|d| d.get_temp::<CachedTreemapLayout>(cache_id)) {
+        if cached.fingerprint == fingerprint
+            && cached.item_count == items.len()
+            && cached.bounds_bits == bounds_bits
+        {
+            return cached.blocks;
+        }
+    }
+    let blocks = Arc::new(compute_squarified_treemap(items, bounds));
+    ui.data_mut(|d| {
+        d.insert_temp(
+            cache_id,
+            CachedTreemapLayout {
+                fingerprint,
+                item_count: items.len(),
+                bounds_bits,
+                blocks: Arc::clone(&blocks),
+            },
+        );
+    });
+    blocks
+}
+
 // ---------------------------------------------------------------------------
 // Interactive Treemap Renderer
 // ---------------------------------------------------------------------------
@@ -487,7 +552,7 @@ pub fn render_treemap(
     );
 
     let inner_bounds = canvas_rect.shrink(3.0);
-    let blocks = compute_squarified_treemap(items, inner_bounds);
+    let blocks = compute_squarified_treemap_cached(ui, "main_treemap", items, inner_bounds);
 
     if blocks.is_empty() {
         painter.text(
@@ -874,19 +939,22 @@ fn fit_ascii_label(painter: &egui::Painter, text: &str, font: FontId, max_width:
         return text.to_owned();
     }
 
-    let chars: Vec<char> = text.chars().collect();
-    if chars.len() <= 3 {
+    let byte_offsets: Vec<usize> = text.char_indices().map(|(idx, _)| idx).collect();
+    if byte_offsets.len() <= 3 {
         return text.to_owned();
     }
 
     let mut lo = 1usize;
-    let mut hi = chars.len();
+    let mut hi = byte_offsets.len();
+    let mut candidate = String::with_capacity(text.len().min(64) + 3);
     while lo < hi {
         let mid = (lo + hi).div_ceil(2);
-        let mut candidate: String = chars[..mid].iter().collect();
+        let slice_end = byte_offsets.get(mid).copied().unwrap_or(text.len());
+        candidate.clear();
+        candidate.push_str(&text[..slice_end]);
         candidate.push_str("...");
         let w = painter
-            .layout_no_wrap(candidate, font.clone(), Color32::WHITE)
+            .layout_no_wrap(candidate.clone(), font.clone(), Color32::WHITE)
             .size()
             .x;
         if w <= max_width {
@@ -896,7 +964,9 @@ fn fit_ascii_label(painter: &egui::Painter, text: &str, font: FontId, max_width:
         }
     }
 
-    let mut out: String = chars[..lo].iter().collect();
+    let slice_end = byte_offsets.get(lo).copied().unwrap_or(text.len());
+    let mut out = String::with_capacity(slice_end + 3);
+    out.push_str(&text[..slice_end]);
     out.push_str("...");
     out
 }

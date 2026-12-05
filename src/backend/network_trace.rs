@@ -42,6 +42,7 @@ pub struct ProcessTraffic {
     worker: Option<thread::JoinHandle<()>>,
     processes: System,
     rows: HashMap<(u32, u64), ProcessRow>,
+    scratch_traffic: HashMap<u32, Traffic>,
     last_poll: Instant,
 }
 
@@ -134,6 +135,7 @@ impl ProcessTraffic {
             worker: Some(worker),
             processes: System::new(),
             rows: HashMap::new(),
+            scratch_traffic: HashMap::new(),
             last_poll: Instant::now(),
         })
     }
@@ -148,13 +150,16 @@ impl ProcessTraffic {
             return None;
         }
         self.last_poll = Instant::now();
-        let traffic = self
-            .data
-            .traffic
-            .lock()
-            .ok()
-            .map(|mut data| std::mem::take(&mut *data))?;
-        let pids: Vec<_> = traffic.keys().map(|pid| Pid::from_u32(*pid)).collect();
+        self.scratch_traffic.clear();
+        {
+            let mut data = self.data.traffic.lock().ok()?;
+            std::mem::swap(&mut *data, &mut self.scratch_traffic);
+        }
+        let pids: Vec<_> = self
+            .scratch_traffic
+            .keys()
+            .map(|pid| Pid::from_u32(*pid))
+            .collect();
         if !pids.is_empty() {
             self.processes.refresh_processes_specifics(
                 ProcessesToUpdate::Some(&pids),
@@ -165,7 +170,7 @@ impl ProcessTraffic {
         for row in self.rows.values_mut() {
             row.rate = Traffic::default();
         }
-        for (pid, captured) in traffic {
+        for (&pid, &captured) in &self.scratch_traffic {
             let process = self.processes.process(Pid::from_u32(pid));
             let start = process.map_or(0, |process| process.start_time());
             let row = self.rows.entry((pid, start)).or_insert_with(|| ProcessRow {
