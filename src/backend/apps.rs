@@ -1426,10 +1426,8 @@ mod platform {
                 ));
             }
         }
-        for (variable, label) in [("USERPROFILE", "Desktop shortcut")] {
-            if let Some(base) = known_path(variable) {
-                items.push((base.join("Desktop").join(&shortcut), label));
-            }
+        if let Some(base) = known_path("USERPROFILE") {
+            items.push((base.join("Desktop").join(&shortcut), "Desktop shortcut"));
         }
         // The public desktop is the folder itself, not a folder under it.
         if let Some(public) = known_path("PublicDesktop") {
