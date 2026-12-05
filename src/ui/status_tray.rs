@@ -102,7 +102,7 @@ mod native {
 
     impl CommandTarget {
         fn post(&self, message: u32, value: usize) -> bool {
-            let target = self.hwnd.lock().unwrap();
+            let target = self.hwnd.lock().unwrap_or_else(|e| e.into_inner());
             if *target != 0 {
                 unsafe {
                     PostMessageW(
@@ -119,7 +119,7 @@ mod native {
         }
 
         fn close(&self) {
-            let target = std::mem::take(&mut *self.hwnd.lock().unwrap());
+            let target = std::mem::take(&mut *self.hwnd.lock().unwrap_or_else(|e| e.into_inner()));
             if target != 0 {
                 unsafe {
                     let _ =
@@ -185,7 +185,7 @@ mod native {
                     |wall| format!("{:.1} W ({})", wall.watts, wall.source.label()),
                 );
                 let text = format!("{power} · Today {}", rupiah(snapshot.today.rupiah));
-                let mut tip = commands.power_tip.lock().unwrap();
+                let mut tip = commands.power_tip.lock().unwrap_or_else(|e| e.into_inner());
                 if *tip != text {
                     *tip = text;
                     drop(tip);
@@ -248,18 +248,26 @@ mod native {
             }
         }
 
-        fn icon_data(&self, hwnd: HWND) -> NOTIFYICONDATAW {
-            let mut data = NOTIFYICONDATAW {
+        fn base_icon_data(&self, hwnd: HWND) -> NOTIFYICONDATAW {
+            NOTIFYICONDATAW {
                 cbSize: size_of::<NOTIFYICONDATAW>() as u32,
                 hWnd: hwnd,
                 uID: ICON_ID,
                 ..Default::default()
-            };
+            }
+        }
+
+        fn icon_data(&self, hwnd: HWND) -> NOTIFYICONDATAW {
+            let mut data = self.base_icon_data(hwnd);
             let mut tooltip = match self.cpu.get() {
                 Some(cpu) => format!("Lumina Pro Status · CPU {cpu}%"),
                 None => "Lumina Pro Status".into(),
             };
-            let power_tip = self.commands.power_tip.lock().unwrap();
+            let power_tip = self
+                .commands
+                .power_tip
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if !power_tip.is_empty() {
                 tooltip.push('\n');
                 tooltip.push_str(&power_tip);
@@ -294,7 +302,7 @@ mod native {
             }
             let frame = (self.frame.get() + 1) % self.icons.len();
             self.frame.set(frame);
-            let mut data = self.icon_data(hwnd);
+            let mut data = self.base_icon_data(hwnd);
             data.uFlags = NIF_ICON;
             data.hIcon = self.icons[frame].0;
             self.registered
@@ -407,7 +415,7 @@ mod native {
                 .0 as usize;
                 let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
                 let _ = DestroyMenu(menu);
-                let _ = Shell_NotifyIconW(NIM_SETFOCUS, &self.icon_data(hwnd));
+                let _ = Shell_NotifyIconW(NIM_SETFOCUS, &self.base_icon_data(hwnd));
                 let action = match choice {
                     OPEN_STATUS => TrayAction::OpenStatus,
                     OPEN_CHARGING => TrayAction::OpenCharging,
@@ -421,10 +429,14 @@ mod native {
         }
 
         fn destroy(&self, hwnd: HWND) {
-            *self.commands.hwnd.lock().unwrap() = 0;
+            *self
+                .commands
+                .hwnd
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = 0;
             unsafe {
                 let _ = KillTimer(hwnd, ANIMATION_TIMER);
-                let _ = Shell_NotifyIconW(NIM_DELETE, &self.icon_data(hwnd));
+                let _ = Shell_NotifyIconW(NIM_DELETE, &self.base_icon_data(hwnd));
                 if self.keep_screen_on.get() {
                     let _ = SetThreadExecutionState(ES_CONTINUOUS);
                 }
@@ -518,7 +530,11 @@ mod native {
                         None,
                     );
                 }
-                *state.commands.hwnd.lock().unwrap() = hwnd.0 as isize;
+                *state
+                    .commands
+                    .hwnd
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = hwnd.0 as isize;
                 if ready.send(()).is_ok() {
                     state.register_icon(hwnd);
                     SetTimer(hwnd, ANIMATION_TIMER, animation_interval(None), None);

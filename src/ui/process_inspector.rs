@@ -444,10 +444,12 @@ fn background<T: Send + 'static>(
 ) -> Receiver<T> {
     let (send, receive) = mpsc::channel();
     let ctx = ctx.clone();
-    std::thread::spawn(move || {
-        let _ = send.send(work());
-        ctx.request_repaint();
-    });
+    let _ = std::thread::Builder::new()
+        .name("process-inspect".into())
+        .spawn(move || {
+            let _ = send.send(work());
+            ctx.request_repaint();
+        });
     receive
 }
 
@@ -488,11 +490,13 @@ fn related<'a>(process: &'a ProcessStats, rows: &'a [ProcessStats]) -> Vec<&'a P
                     .is_some_and(|path| path.as_os_str().eq_ignore_ascii_case(exe.as_os_str()))
         }));
     }
-    list.sort_unstable_by(|a, b| {
-        b.memory_bytes
-            .cmp(&a.memory_bytes)
-            .then_with(|| a.pid.cmp(&b.pid))
-    });
+    if list.len() > 1 {
+        list.sort_unstable_by(|a, b| {
+            b.memory_bytes
+                .cmp(&a.memory_bytes)
+                .then_with(|| a.pid.cmp(&b.pid))
+        });
+    }
     list
 }
 

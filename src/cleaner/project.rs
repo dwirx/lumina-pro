@@ -1,21 +1,25 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use rayon::prelude::*;
 
 use super::cache_catalog::{is_plain_dir, is_plain_path, is_reparse};
-use super::scanner::{cmp_ascii_ignore_case, normalize_display_path, scan_path_stats_with_samples};
+use super::mft::{MftError, MftRecordSummary, NTFS_ROOT_RECORD_ID};
+use super::scanner::{
+    cmp_ascii_ignore_case, extract_drive_root_letter, normalize_display_path,
+};
 use super::{is_analyze_recyclable, move_to_recycle_bin};
-use crate::types::{CleanerError, SkippedItemReason};
+use crate::types::{CleanerError, ScanProgress, SkippedItemReason};
 
-const MAX_DIRECTORIES: usize = 60_000;
+const MAX_DIRECTORIES: usize = 250_000;
 const MAX_DEPTH: usize = 24;
 const SECONDS_PER_DAY: u64 = 86_400;
+const GIT_CLI_BATCH_SIZE: usize = 64;
 
 /// Developer ecosystem / stack detected for a project and its generated artifacts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -89,6 +93,60 @@ impl fmt::Display for ProjectEcosystem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.label())
     }
+}
+
+/// Scanning engine selected for a Project Purge scan.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ProjectScanEngine {
+    /// Elevated direct NTFS `$MFT` read + O(N) in-memory tree/size aggregation.
+    NtfsMft,
+    /// Multi-threaded Win32 `FindFirstFileExW` (`FindExInfoBasic` + `FIND_FIRST_EX_LARGE_FETCH`).
+    #[default]
+    Win32Parallel,
+}
+
+impl ProjectScanEngine {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::NtfsMft => "NTFS MFT",
+            Self::Win32Parallel => "Win32 Parallel",
+        }
+    }
+}
+
+/// Detailed performance & git-verification telemetry for a Project Purge scan.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ProjectScanStats {
+    pub engine: ProjectScanEngine,
+    pub duration_ms: u64,
+    pub dirs_visited: usize,
+    pub files_scanned: u64,
+    pub git_native_checks: usize,
+    pub git_cli_calls: usize,
+}
+
+/// Full output returned by [`scan_streaming`] and [`scan_roots_streaming`].
+#[derive(Debug, Clone, Default)]
+pub struct ProjectScanOutput {
+    pub scan: ProjectScan,
+    pub roots: Vec<PathBuf>,
+    pub stats: ProjectScanStats,
+}
+
+/// Enriched progress snapshot emitted during streaming scans.
+#[derive(Debug, Clone, Default)]
+pub struct ProjectStreamProgress {
+    pub progress: ProjectScanProgress,
+    pub engine: ProjectScanEngine,
+    pub files_scanned: u64,
+}
+
+/// Live streaming event emitted by [`scan_streaming`] and [`scan_roots_streaming`].
+#[derive(Debug, Clone)]
+pub enum ProjectScanStreamEvent {
+    Progress(ProjectStreamProgress),
+    /// Emitted as soon as a verified & measured artifact is ready for immediate UI display.
+    Artifact(ProjectArtifact),
 }
 
 /// Deletion mode for Project Purge operations.
@@ -203,7 +261,7 @@ pub struct PurgeSkippedItem {
     pub detail: String,
 }
 
-/// Detailed execution summary returned by [`purge_with_progress`].
+/// Detailed execution summary returned by [`purge_with_progress`] / [`purge_multi_root_with_progress`].
 #[derive(Debug, Clone, Default)]
 pub struct ProjectPurgeResult {
     pub mode: PurgeMode,
@@ -755,6 +813,7 @@ const RULES: &[Rule] = &[
 
 /// Directory names we never descend into during project discovery (huge speed & safety win).
 const ALWAYS_SKIP_DESCENT: &[&str] = &[
+    // Build & dependency trees
     "node_modules",
     "target",
     "dist",
@@ -773,10 +832,32 @@ const ALWAYS_SKIP_DESCENT: &[&str] = &[
     "storybook-static",
     "Pods",
     "DerivedData",
+    // Windows OS, system, and giant cache trees
+    "$Recycle.Bin",
+    "$Windows.~BT",
+    "$Windows.~WS",
+    "System Volume Information",
+    "Windows",
+    "Windows.old",
+    "WinSxS",
+    "Program Files",
+    "Program Files (x86)",
+    "ProgramData",
+    "Recovery",
+    "Boot",
+    "EFI",
+    "Config.Msi",
+    "MSOCache",
+    "PerfLogs",
+    "Documents and Settings",
+    "AppData",
+    "WindowsApps",
+    "OneDriveTemp",
+    "Package Cache",
 ];
 
 fn should_skip_descent(name: &str) -> bool {
-    if name.starts_with('.') {
+    if name.starts_with('.') || name.starts_with('$') {
         return true;
     }
     if name.len() > "cmake-build-".len()
@@ -789,6 +870,49 @@ fn should_skip_descent(name: &str) -> bool {
         .any(|skip| name.eq_ignore_ascii_case(skip))
 }
 
+/// Returns `true` when `name` matches any exact marker filename or marker extension in `RULES`
+/// (or Unity's `ProjectVersion.txt`), allowing MFT scanning to discard 99.9% of file names in O(1).
+fn is_marker_filename(name: &str) -> bool {
+    const EXACT: &[&str] = &[
+        "Cargo.toml",
+        "package.json",
+        "pyproject.toml",
+        "requirements.txt",
+        "setup.py",
+        "Pipfile",
+        "pom.xml",
+        "build.gradle",
+        "build.gradle.kts",
+        "settings.gradle",
+        "settings.gradle.kts",
+        "CMakeLists.txt",
+        "pubspec.yaml",
+        "composer.json",
+        "Package.swift",
+        "go.mod",
+        "project.godot",
+        "mix.exs",
+        "stack.yaml",
+        "cabal.project",
+        "dune-project",
+        "ProjectVersion.txt",
+    ];
+    if EXACT.iter().any(|m| name.eq_ignore_ascii_case(m)) {
+        return true;
+    }
+    if let Some((stem, ext)) = name.rsplit_once('.') {
+        if !stem.is_empty()
+            && ["csproj", "fsproj", "vbproj", "sln"]
+                .iter()
+                .any(|e| ext.eq_ignore_ascii_case(e))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Validates a specific project/workspace folder (legacy contract: rejects drive roots & profile roots).
 pub fn validate_root(root: &Path) -> Result<(), CleanerError> {
     let normalized = normalize_display_path(root);
     if !is_analyze_recyclable(&normalized) || !is_plain_dir(&normalized) {
@@ -816,6 +940,92 @@ pub fn validate_root(root: &Path) -> Result<(), CleanerError> {
         }
     }
     Ok(())
+}
+
+/// Validates a scan root for Project Purge — allows fixed local drive roots (`C:\`, `D:\`, `E:\`),
+/// user profile folders, and any valid workspace folder while blocking Windows OS/system folders.
+pub fn validate_scan_root(root: &Path) -> Result<(), CleanerError> {
+    let normalized = normalize_display_path(root);
+    if !is_plain_dir(&normalized) {
+        return Err(CleanerError::InvalidPath(
+            "Choose an existing local drive, project, or workspace folder.".into(),
+        ));
+    }
+    #[cfg(windows)]
+    {
+        if !super::storage_review::on_fixed_drive(&normalized) {
+            return Err(CleanerError::InvalidPath(
+                "Project Purge requires a fixed local drive.".into(),
+            ));
+        }
+    }
+
+    // Fixed local drive roots (e.g. `C:\`, `D:\`, `E:\`) are safe to scan because OS trees are
+    // pruned and every discovered artifact must still pass `is_analyze_recyclable` + manifest + git.
+    if extract_drive_root_letter(&normalized).is_some() {
+        return Ok(());
+    }
+
+    // Allow scanning the user profile root directly (e.g. `C:\Users\<name>`) since `AppData` is pruned.
+    if super::targets::env_path("USERPROFILE").is_some_and(|profile| {
+        profile
+            .to_string_lossy()
+            .trim_end_matches('\\')
+            .eq_ignore_ascii_case(normalized.to_string_lossy().trim_end_matches('\\'))
+    }) {
+        return Ok(());
+    }
+
+    // Reject AppData / ProgramData / Windows / Program Files directly.
+    for env in ["LOCALAPPDATA", "APPDATA", "PROGRAMDATA"] {
+        if super::targets::env_path(env).is_some_and(|path| {
+            path.to_string_lossy()
+                .trim_end_matches('\\')
+                .eq_ignore_ascii_case(normalized.to_string_lossy().trim_end_matches('\\'))
+        }) {
+            return Err(CleanerError::InvalidPath(
+                "Choose a specific project, workspace, or drive folder.".into(),
+            ));
+        }
+    }
+    if !is_analyze_recyclable(&normalized) {
+        return Err(CleanerError::InvalidPath(
+            "Choose an existing local drive, project, or workspace folder.".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Returns `true` when `path` is a wide scan target (fixed drive root, top-level drive directory,
+/// or user profile root) where elevated NTFS `$MFT` scanning provides a dramatic speedup.
+pub fn is_wide_scan_root(path: &Path) -> bool {
+    let norm = normalize_display_path(path);
+    if extract_drive_root_letter(&norm).is_some() {
+        return true;
+    }
+    if super::targets::env_path("USERPROFILE").is_some_and(|profile| {
+        profile
+            .to_string_lossy()
+            .trim_end_matches('\\')
+            .eq_ignore_ascii_case(norm.to_string_lossy().trim_end_matches('\\'))
+    }) {
+        return true;
+    }
+    // Depth 1 under a drive root (e.g. `D:\Projects`, `E:\Workspaces`).
+    let s = norm.to_string_lossy();
+    let trimmed = s.trim_end_matches('\\');
+    trimmed.len() > 3 && trimmed.matches('\\').count() == 1
+}
+
+/// Returns normalized fixed local drive roots (e.g. `C:\`, `D:\`, `E:\`) for Drive Chips.
+pub fn discover_fixed_drives() -> Vec<PathBuf> {
+    let mut drives: Vec<PathBuf> = super::drives::list_fixed_drive_roots()
+        .into_iter()
+        .map(|d| normalize_display_path(Path::new(&d)))
+        .collect();
+    drives.sort_by(|a, b| cmp_ascii_ignore_case(&a.to_string_lossy(), &b.to_string_lossy()));
+    drives.dedup();
+    drives
 }
 
 /// Discovers common existing developer workspace folders on local fixed drives (fast, <5 ms).
@@ -860,10 +1070,17 @@ pub fn discover_default_roots() -> Vec<PathBuf> {
     valid
 }
 
+#[derive(Clone)]
 struct DiscoveredCandidate {
     project_root: PathBuf,
     artifact_path: PathBuf,
     rule: Rule,
+    /// Pre-aggregated `(bytes, files)` when discovered via NTFS `$MFT` (saves disk sizing walk).
+    mft_size: Option<(u64, u64)>,
+    /// Pre-observed newest source mtime in `project_root` during discovery.
+    discovered_proj_mtime: u64,
+    /// Pre-observed artifact directory mtime during discovery.
+    discovered_art_mtime: u64,
 }
 
 /// Scans `root` for manifest-backed generated build/dependency artifacts.
@@ -872,141 +1089,149 @@ pub fn scan(root: &Path, cancel: &AtomicBool) -> Result<ProjectScan, CleanerErro
     scan_with_progress(root, cancel, |_| {})
 }
 
-/// Scans `root` in two fast phases (single-pass tree discovery + parallel `rayon` git verification
-/// & sizing), reporting live [`ProjectScanProgress`] snapshots and honoring `cancel`.
+/// Scans `root` using the hybrid NTFS `$MFT` / Parallel Win32 + native `.git/index` engine,
+/// reporting live [`ProjectScanProgress`] snapshots and honoring `cancel`.
+#[allow(dead_code)]
 pub fn scan_with_progress(
     root: &Path,
     cancel: &AtomicBool,
     on_progress: impl Fn(ProjectScanProgress) + Sync,
 ) -> Result<ProjectScan, CleanerError> {
-    let started = Instant::now();
-    let normalized_root = normalize_display_path(root);
-    validate_root(&normalized_root)?;
+    let output = scan_streaming(root, cancel, |event| {
+        if let ProjectScanStreamEvent::Progress(stream) = event {
+            on_progress(stream.progress);
+        }
+    })?;
+    Ok(output.scan)
+}
 
-    let mut pending: Vec<(PathBuf, usize)> = vec![(normalized_root.clone(), 0)];
-    let mut visited = 0usize;
-    let mut limited = false;
+/// Scans a single `root`, streaming verified & measured [`ProjectArtifact`]s and enriched
+/// [`ProjectStreamProgress`] telemetry as soon as each item completes.
+pub fn scan_streaming(
+    root: &Path,
+    cancel: &AtomicBool,
+    on_event: impl Fn(ProjectScanStreamEvent) + Sync,
+) -> Result<ProjectScanOutput, CleanerError> {
+    scan_roots_streaming(&[root.to_path_buf()], cancel, on_event)
+}
+
+/// Scans one or more roots in a single deduplicated pass (ideal for "Scan All Workspaces"),
+/// using elevated NTFS `$MFT` per-drive when beneficial and falling back seamlessly to
+/// parallel Win32 `FindFirstFileExW`, streaming verified artifacts live via `on_event`.
+pub fn scan_roots_streaming(
+    roots: &[PathBuf],
+    cancel: &AtomicBool,
+    on_event: impl Fn(ProjectScanStreamEvent) + Sync,
+) -> Result<ProjectScanOutput, CleanerError> {
+    let started = Instant::now();
+    if roots.is_empty() {
+        return Err(CleanerError::InvalidPath(
+            "Choose at least one existing local drive, project, or workspace folder.".into(),
+        ));
+    }
+
+    let mut validated: Vec<PathBuf> = Vec::with_capacity(roots.len());
+    for root in roots {
+        let norm = normalize_display_path(root);
+        validate_scan_root(&norm)?;
+        validated.push(norm);
+    }
+    let validated = deduplicate_nested_paths(validated);
+    let primary_root = if validated.len() == 1 {
+        validated[0].clone()
+    } else {
+        PathBuf::new()
+    };
+
+    // Group validated roots by drive letter so elevated NTFS MFT scans each volume at most once.
+    let mut by_drive: HashMap<Option<char>, Vec<PathBuf>> = HashMap::new();
+    for root in &validated {
+        let drive = extract_any_drive_letter(root);
+        by_drive.entry(drive).or_default().push(root.clone());
+    }
+
+    let dirs_visited = AtomicUsize::new(0);
+    let files_scanned = AtomicU64::new(0);
+    let limited = AtomicBool::new(false);
+    let mut used_mft = false;
     let mut raw_candidates: Vec<DiscoveredCandidate> = Vec::new();
     let mut matched_projects: HashSet<String> = HashSet::new();
 
-    // Phase 1: Single-pass directory walk (reads each dir ONCE, never descends into artifacts).
-    while let Some((dir, depth)) = pending.pop() {
+    for (drive_opt, drive_roots) in by_drive {
         if cancel.load(Ordering::Relaxed) {
             return Err(CleanerError::Cancelled);
         }
-        if visited >= MAX_DIRECTORIES {
-            limited = true;
-            break;
-        }
-        visited += 1;
 
-        if visited == 1 || visited.is_multiple_of(64) {
-            on_progress(ProjectScanProgress {
-                phase: "Discovering projects",
-                dirs_visited: visited,
-                projects_found: matched_projects.len(),
-                artifacts_found: raw_candidates.len(),
-                artifacts_measured: 0,
-                bytes_found: 0,
-                current_path: dir.to_string_lossy().into_owned(),
-                elapsed_ms: started.elapsed().as_millis() as u64,
-            });
-        }
+        let try_mft = drive_opt.is_some()
+            && cfg!(windows)
+            && super::is_elevated()
+            && (drive_roots.len() >= 2 || drive_roots.iter().any(|r| is_wide_scan_root(r)));
 
-        let Ok(read_dir) = std::fs::read_dir(&dir) else {
-            continue;
-        };
+        let mut remaining_win32_roots = Vec::new();
+        if let (true, Some(drive_letter)) = (try_mft, drive_opt) {
+            on_event(ProjectScanStreamEvent::Progress(ProjectStreamProgress {
+                progress: ProjectScanProgress {
+                    phase: "Reading NTFS $MFT",
+                    dirs_visited: dirs_visited.load(Ordering::Relaxed),
+                    projects_found: matched_projects.len(),
+                    artifacts_found: raw_candidates.len(),
+                    artifacts_measured: 0,
+                    bytes_found: 0,
+                    current_path: format!(r"{drive_letter}:\$MFT"),
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                },
+                engine: ProjectScanEngine::NtfsMft,
+                files_scanned: files_scanned.load(Ordering::Relaxed),
+            }));
 
-        let mut direct_files: Vec<String> = Vec::new();
-        let mut direct_dirs: Vec<(String, PathBuf)> = Vec::new();
-        for entry in read_dir.flatten() {
-            let Some(name_str) = entry.file_name().to_str().map(str::to_owned) else {
-                continue;
-            };
-            #[cfg(windows)]
-            let (is_dir, is_file, is_rp) = {
-                use std::os::windows::fs::MetadataExt;
-                use windows::Win32::Storage::FileSystem::{
-                    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-                };
-                match entry.metadata() {
-                    Ok(meta) => {
-                        let attrs = meta.file_attributes();
-                        (
-                            (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0,
-                            (attrs & FILE_ATTRIBUTE_DIRECTORY.0) == 0,
-                            (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0,
-                        )
+            let mft_progress = Arc::new(Mutex::new(ScanProgress::default()));
+            match super::mft::scan_ntfs_volume_with_cancel(drive_letter, &mft_progress, cancel) {
+                Ok(mft_out) => {
+                    used_mft = true;
+                    let mft_res = discover_from_mft_records(
+                        drive_letter,
+                        &drive_roots,
+                        mft_out.records,
+                        cancel,
+                    )?;
+                    dirs_visited.fetch_add(mft_res.dirs_visited, Ordering::Relaxed);
+                    files_scanned.fetch_add(mft_res.files_scanned, Ordering::Relaxed);
+                    for c in mft_res.candidates {
+                        matched_projects.insert(normalize_key(&c.project_root));
+                        raw_candidates.push(c);
                     }
-                    Err(_) => continue,
+                    // Any root not located in MFT (e.g. symlinked parent) falls back to Win32.
+                    remaining_win32_roots.extend(mft_res.unmatched_roots);
                 }
-            };
-            #[cfg(not(windows))]
-            let (is_dir, is_file, is_rp) = match std::fs::symlink_metadata(entry.path()) {
-                Ok(meta) => (meta.is_dir(), meta.is_file(), is_reparse(&meta)),
-                Err(_) => continue,
-            };
-
-            if is_rp {
-                continue;
-            }
-            if is_dir {
-                direct_dirs.push((name_str, entry.path()));
-            } else if is_file {
-                direct_files.push(name_str);
-            }
-        }
-
-        // Check manifest rules in-memory using the single read_dir snapshot.
-        let mut matched_dir_keys: HashSet<String> = HashSet::new();
-        if !direct_dirs.is_empty() {
-            let has_unity = direct_dirs
-                .iter()
-                .any(|(n, _)| n.eq_ignore_ascii_case("Assets"))
-                && direct_dirs
-                    .iter()
-                    .any(|(n, _)| n.eq_ignore_ascii_case("ProjectSettings"))
-                && is_plain_file(&dir.join("ProjectSettings").join("ProjectVersion.txt"));
-
-            for &rule in RULES {
-                if !marker_matches_snapshot(rule.marker, &direct_files, has_unity) {
-                    continue;
-                }
-                for (sub_name, sub_path) in &direct_dirs {
-                    if !rule.folder.matches(sub_name) {
-                        continue;
-                    }
-                    let lower_name = sub_name.to_ascii_lowercase();
-                    if !matched_dir_keys.insert(lower_name) {
-                        continue;
-                    }
-                    let proj_key = normalize_key(&dir);
-                    matched_projects.insert(proj_key);
-                    raw_candidates.push(DiscoveredCandidate {
-                        project_root: dir.clone(),
-                        artifact_path: sub_path.clone(),
-                        rule,
-                    });
+                Err(MftError::Cancelled) => return Err(CleanerError::Cancelled),
+                Err(MftError::AccessDenied | MftError::NotNtfs | MftError::Io(_)) => {
+                    remaining_win32_roots.extend(drive_roots);
                 }
             }
+        } else {
+            remaining_win32_roots.extend(drive_roots);
         }
 
-        // Recurse only into non-artifact, non-hidden child directories.
-        let mut child_count = 0usize;
-        for (sub_name, sub_path) in direct_dirs {
-            if matched_dir_keys.contains(&sub_name.to_ascii_lowercase())
-                || should_skip_descent(&sub_name)
-            {
-                continue;
-            }
-            if depth < MAX_DEPTH {
-                pending.push((sub_path, depth + 1));
+        if !remaining_win32_roots.is_empty() {
+            let engine_now = if used_mft {
+                ProjectScanEngine::NtfsMft
             } else {
-                child_count += 1;
+                ProjectScanEngine::Win32Parallel
+            };
+            let win32_candidates = discover_win32_parallel(
+                &remaining_win32_roots,
+                cancel,
+                &dirs_visited,
+                &files_scanned,
+                &limited,
+                started,
+                engine_now,
+                &on_event,
+            )?;
+            for c in win32_candidates {
+                matched_projects.insert(normalize_key(&c.project_root));
+                raw_candidates.push(c);
             }
-        }
-        if depth >= MAX_DEPTH && child_count > 0 {
-            limited = true;
         }
     }
 
@@ -1014,72 +1239,103 @@ pub fn scan_with_progress(
         return Err(CleanerError::Cancelled);
     }
 
-    // Deduplicate nested candidate paths so monorepos never double-count.
+    let engine = if used_mft {
+        ProjectScanEngine::NtfsMft
+    } else {
+        ProjectScanEngine::Win32Parallel
+    };
+    let total_dirs_visited = dirs_visited.load(Ordering::Relaxed);
     let candidates = deduplicate_nested_candidates(raw_candidates);
     let total_candidates = candidates.len();
 
-    on_progress(ProjectScanProgress {
-        phase: "Measuring artifacts",
-        dirs_visited: visited,
-        projects_found: matched_projects.len(),
-        artifacts_found: total_candidates,
-        artifacts_measured: 0,
-        bytes_found: 0,
-        current_path: String::new(),
-        elapsed_ms: started.elapsed().as_millis() as u64,
-    });
+    on_event(ProjectScanStreamEvent::Progress(ProjectStreamProgress {
+        progress: ProjectScanProgress {
+            phase: "Verifying & measuring",
+            dirs_visited: total_dirs_visited,
+            projects_found: matched_projects.len(),
+            artifacts_found: total_candidates,
+            artifacts_measured: 0,
+            bytes_found: 0,
+            current_path: String::new(),
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        },
+        engine,
+        files_scanned: files_scanned.load(Ordering::Relaxed),
+    }));
 
-    // Compute project-level last-modified timestamps once per unique project root in parallel.
+    // Phase 2A: Grouped, native `.git/index` + batched `git.exe` verification.
+    let git_stats = GitVerifyCounters::default();
+    let verified_candidates = verify_candidates_batched(candidates, cancel, &git_stats)?;
+
+    if cancel.load(Ordering::Relaxed) {
+        return Err(CleanerError::Cancelled);
+    }
+
+    let verified_total = verified_candidates.len();
     let now_unix = unix_now();
-    let unique_project_roots: Vec<PathBuf> = {
-        let mut seen = HashSet::new();
-        let mut out = Vec::new();
-        for c in &candidates {
+
+    // Compute project-level `.git/index`/`.git/HEAD` mtimes once per unique project root in parallel.
+    let unique_project_roots: Vec<(String, PathBuf, u64)> = {
+        let mut map: HashMap<String, (PathBuf, u64)> = HashMap::new();
+        for (c, _) in &verified_candidates {
             let key = normalize_key(&c.project_root);
-            if seen.insert(key) {
-                out.push(c.project_root.clone());
-            }
+            map.entry(key)
+                .and_modify(|(_, m)| *m = (*m).max(c.discovered_proj_mtime))
+                .or_insert_with(|| (c.project_root.clone(), c.discovered_proj_mtime));
         }
-        out
+        map.into_iter().map(|(k, (p, m))| (k, p, m)).collect()
     };
     let project_mtimes: HashMap<String, u64> = unique_project_roots
-        .par_iter()
-        .map(|root| (normalize_key(root), project_last_modified_unix(root)))
+        .into_par_iter()
+        .map(|(key, root, discovered_mtime)| {
+            let effective = project_last_modified_fast(&root, discovered_mtime);
+            (key, effective)
+        })
         .collect();
 
-    // Phase 2: Parallel git/manifest safety verification & Win32 artifact sizing.
+    on_event(ProjectScanStreamEvent::Progress(ProjectStreamProgress {
+        progress: ProjectScanProgress {
+            phase: "Measuring artifacts",
+            dirs_visited: total_dirs_visited,
+            projects_found: matched_projects.len(),
+            artifacts_found: verified_total,
+            artifacts_measured: 0,
+            bytes_found: 0,
+            current_path: String::new(),
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        },
+        engine,
+        files_scanned: files_scanned.load(Ordering::Relaxed),
+    }));
+
+    // Phase 2B: Parallel zero-alloc Win32 sizing (or O(1) MFT size) + live streaming emission.
     let measured_count = AtomicUsize::new(0);
     let bytes_so_far = AtomicU64::new(0);
 
-    let mut artifacts: Vec<ProjectArtifact> = candidates
+    let mut artifacts: Vec<ProjectArtifact> = verified_candidates
         .into_par_iter()
-        .filter_map(|cand| {
+        .filter_map(|(cand, git_verified)| {
             if cancel.load(Ordering::Relaxed) {
                 return None;
             }
-            let git_verified = allowed_detailed(&cand.artifact_path, cand.rule)?;
-            let (bytes, files, _) =
-                scan_path_stats_with_samples(&cand.artifact_path, 0, Some(cancel));
+            let (bytes, files) = if let Some((b, f)) = cand.mft_size {
+                (b, f)
+            } else {
+                let (b, f) = measure_dir_tree_fast(&cand.artifact_path, cancel);
+                files_scanned.fetch_add(f, Ordering::Relaxed);
+                (b, f)
+            };
             if cancel.load(Ordering::Relaxed) {
                 return None;
             }
-
-            let done = measured_count.fetch_add(1, Ordering::Relaxed) + 1;
-            let total_b = bytes_so_far.fetch_add(bytes, Ordering::Relaxed) + bytes;
-            on_progress(ProjectScanProgress {
-                phase: "Measuring artifacts",
-                dirs_visited: visited,
-                projects_found: matched_projects.len(),
-                artifacts_found: total_candidates,
-                artifacts_measured: done,
-                bytes_found: total_b,
-                current_path: cand.artifact_path.to_string_lossy().into_owned(),
-                elapsed_ms: started.elapsed().as_millis() as u64,
-            });
 
             let proj_key = normalize_key(&cand.project_root);
             let proj_mtime = project_mtimes.get(&proj_key).copied().unwrap_or(0);
-            let art_mtime = path_modified_unix(&cand.artifact_path);
+            let art_mtime = if cand.discovered_art_mtime > 0 {
+                cand.discovered_art_mtime
+            } else {
+                path_modified_unix(&cand.artifact_path)
+            };
             let effective_mtime = if proj_mtime > 0 { proj_mtime } else { art_mtime };
             let stale_days = compute_stale_days(now_unix, effective_mtime);
 
@@ -1089,7 +1345,7 @@ pub fn scan_with_progress(
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| cand.project_root.to_string_lossy().into_owned());
 
-            Some(ProjectArtifact {
+            let artifact = ProjectArtifact {
                 path: normalize_display_path(&cand.artifact_path),
                 project_root: normalize_display_path(&cand.project_root),
                 project_name,
@@ -1100,7 +1356,27 @@ pub fn scan_with_progress(
                 modified_unix: effective_mtime,
                 stale_days,
                 git_verified,
-            })
+            };
+
+            let done = measured_count.fetch_add(1, Ordering::Relaxed) + 1;
+            let total_b = bytes_so_far.fetch_add(bytes, Ordering::Relaxed) + bytes;
+            on_event(ProjectScanStreamEvent::Artifact(artifact.clone()));
+            on_event(ProjectScanStreamEvent::Progress(ProjectStreamProgress {
+                progress: ProjectScanProgress {
+                    phase: "Measuring artifacts",
+                    dirs_visited: total_dirs_visited,
+                    projects_found: matched_projects.len(),
+                    artifacts_found: verified_total,
+                    artifacts_measured: done,
+                    bytes_found: total_b,
+                    current_path: artifact.path.to_string_lossy().into_owned(),
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                },
+                engine,
+                files_scanned: files_scanned.load(Ordering::Relaxed),
+            }));
+
+            Some(artifact)
         })
         .collect();
 
@@ -1157,28 +1433,1288 @@ pub fn scan_with_progress(
             .then_with(|| cmp_ascii_ignore_case(&a.name, &b.name))
     });
 
-    Ok(ProjectScan {
-        root: normalized_root,
-        artifacts,
-        projects,
-        total_bytes,
-        total_files,
-        dirs_visited: visited,
-        duration_ms: started.elapsed().as_millis() as u64,
-        limited,
+    let duration_ms = started.elapsed().as_millis() as u64;
+    let final_files_scanned = files_scanned.load(Ordering::Relaxed);
+    let stats = ProjectScanStats {
+        engine,
+        duration_ms,
+        dirs_visited: total_dirs_visited,
+        files_scanned: final_files_scanned,
+        git_native_checks: git_stats.native_checks.load(Ordering::Relaxed),
+        git_cli_calls: git_stats.cli_calls.load(Ordering::Relaxed),
+    };
+
+    Ok(ProjectScanOutput {
+        scan: ProjectScan {
+            root: primary_root,
+            artifacts,
+            projects,
+            total_bytes,
+            total_files,
+            dirs_visited: total_dirs_visited,
+            duration_ms,
+            limited: limited.load(Ordering::Relaxed),
+        },
+        roots: validated,
+        stats,
     })
 }
+
+// =============================================================================
+// Phase 1A: NTFS $MFT Ultra-Fast In-Memory Discovery & Subtree Size Aggregation
+// =============================================================================
+
+struct MftDirNode {
+    parent_idx: u32,
+    name: String,
+    modified_unix: u64,
+    max_source_mtime: u64,
+    subtree_bytes: u64,
+    subtree_files: u64,
+    subdirs: Vec<u32>,
+    /// Only filenames matching `is_marker_filename` (99.9% of files take 0 String RAM).
+    marker_files: Vec<String>,
+}
+
+struct MftDiscoveryResult {
+    candidates: Vec<DiscoveredCandidate>,
+    unmatched_roots: Vec<PathBuf>,
+    dirs_visited: usize,
+    files_scanned: u64,
+}
+
+fn discover_from_mft_records(
+    drive_letter: char,
+    target_roots: &[PathBuf],
+    records: Vec<MftRecordSummary>,
+    cancel: &AtomicBool,
+) -> Result<MftDiscoveryResult, CleanerError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(CleanerError::Cancelled);
+    }
+
+    let drive_prefix = format!("{drive_letter}:\\");
+    let mut dirs: Vec<MftDirNode> = Vec::with_capacity(records.len() / 8 + 16);
+    dirs.push(MftDirNode {
+        parent_idx: u32::MAX,
+        name: drive_prefix.clone(),
+        modified_unix: 0,
+        max_source_mtime: 0,
+        subtree_bytes: 0,
+        subtree_files: 0,
+        subdirs: Vec::new(),
+        marker_files: Vec::new(),
+    });
+
+    let mut id_to_dir: HashMap<u64, u32> = HashMap::with_capacity(records.len() / 8 + 16);
+    id_to_dir.insert(NTFS_ROOT_RECORD_ID, 0);
+    let mut dir_parent_ids: Vec<u64> = vec![NTFS_ROOT_RECORD_ID];
+
+    // Pass 1: register all directory records.
+    for rec in &records {
+        if rec.is_dir && rec.record_id != NTFS_ROOT_RECORD_ID {
+            if let std::collections::hash_map::Entry::Vacant(slot) = id_to_dir.entry(rec.record_id)
+            {
+                let idx = dirs.len() as u32;
+                slot.insert(idx);
+                dirs.push(MftDirNode {
+                    parent_idx: u32::MAX,
+                    name: rec.name.clone(),
+                    modified_unix: rec.modified_unix,
+                    max_source_mtime: 0,
+                    subtree_bytes: 0,
+                    subtree_files: 0,
+                    subdirs: Vec::new(),
+                    marker_files: Vec::new(),
+                });
+                dir_parent_ids.push(rec.parent_id);
+            }
+        }
+    }
+
+    // Pass 2: link children to parents.
+    for idx in 1..dirs.len() {
+        let parent_id = dir_parent_ids[idx];
+        if let Some(&parent_idx) = id_to_dir.get(&parent_id) {
+            if parent_idx as usize != idx {
+                dirs[idx].parent_idx = parent_idx;
+                dirs[parent_idx as usize].subdirs.push(idx as u32);
+            }
+        }
+    }
+
+    // Pass 3: cycle-free BFS topological order from volume root `0`.
+    let mut reachable = vec![false; dirs.len()];
+    let mut bfs_order = Vec::with_capacity(dirs.len());
+    let mut queue = VecDeque::new();
+    reachable[0] = true;
+    queue.push_back(0u32);
+    while let Some(u) = queue.pop_front() {
+        bfs_order.push(u);
+        let children = std::mem::take(&mut dirs[u as usize].subdirs);
+        let mut clean = Vec::with_capacity(children.len());
+        for child in children {
+            if !reachable[child as usize] {
+                reachable[child as usize] = true;
+                clean.push(child);
+                queue.push_back(child);
+            }
+        }
+        dirs[u as usize].subdirs = clean;
+    }
+
+    // Pass 4: attach direct file stats and retain ONLY marker filenames.
+    let mut total_mft_files = 0u64;
+    for rec in records {
+        if !rec.is_dir {
+            if let Some(&parent_idx) = id_to_dir.get(&rec.parent_id) {
+                if reachable[parent_idx as usize] {
+                    total_mft_files += 1;
+                    let dir = &mut dirs[parent_idx as usize];
+                    dir.subtree_bytes = dir.subtree_bytes.saturating_add(rec.size_bytes);
+                    dir.subtree_files = dir.subtree_files.saturating_add(1);
+                    if rec.modified_unix > dir.max_source_mtime {
+                        dir.max_source_mtime = rec.modified_unix;
+                    }
+                    if is_marker_filename(&rec.name) {
+                        dir.marker_files.push(rec.name);
+                    }
+                }
+            }
+        }
+    }
+
+    if cancel.load(Ordering::Relaxed) {
+        return Err(CleanerError::Cancelled);
+    }
+
+    // Pass 5: O(N) bottom-up subtree size & file count aggregation.
+    for &u in bfs_order.iter().rev() {
+        let parent = dirs[u as usize].parent_idx;
+        if parent != u32::MAX {
+            let bytes = dirs[u as usize].subtree_bytes;
+            let files = dirs[u as usize].subtree_files;
+            dirs[parent as usize].subtree_bytes =
+                dirs[parent as usize].subtree_bytes.saturating_add(bytes);
+            dirs[parent as usize].subtree_files =
+                dirs[parent as usize].subtree_files.saturating_add(files);
+        }
+    }
+
+    // Pass 6: locate each target root in the MFT directory arena and walk top-down with pruning.
+    let mut candidates = Vec::new();
+    let mut unmatched_roots = Vec::new();
+    let mut visited_count = 0usize;
+
+    for target_root in target_roots {
+        let Some(root_idx) = resolve_mft_dir_index(&dirs, drive_letter, target_root) else {
+            unmatched_roots.push(target_root.clone());
+            continue;
+        };
+
+        let mut stack: Vec<(u32, PathBuf, usize)> = vec![(root_idx, target_root.clone(), 0)];
+        while let Some((dir_idx, dir_path, depth)) = stack.pop() {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(CleanerError::Cancelled);
+            }
+            visited_count += 1;
+            let node = &dirs[dir_idx as usize];
+
+            let mut matched_child_indices: HashSet<u32> = HashSet::new();
+            if !node.subdirs.is_empty() {
+                let has_unity = has_mft_unity_markers(&dirs, node);
+                if has_unity || !node.marker_files.is_empty() {
+                    let mut matched_names: HashSet<String> = HashSet::new();
+                    for &rule in RULES {
+                        if !marker_matches_snapshot(rule.marker, &node.marker_files, has_unity) {
+                            continue;
+                        }
+                        for &sub_idx in &node.subdirs {
+                            let sub = &dirs[sub_idx as usize];
+                            if !rule.folder.matches(&sub.name) {
+                                continue;
+                            }
+                            let lower = sub.name.to_ascii_lowercase();
+                            if !matched_names.insert(lower) {
+                                continue;
+                            }
+                            matched_child_indices.insert(sub_idx);
+                            let art_path = dir_path.join(&sub.name);
+                            candidates.push(DiscoveredCandidate {
+                                project_root: dir_path.clone(),
+                                artifact_path: art_path,
+                                rule,
+                                mft_size: Some((sub.subtree_bytes, sub.subtree_files)),
+                                discovered_proj_mtime: node.max_source_mtime.max(node.modified_unix),
+                                discovered_art_mtime: sub.modified_unix,
+                            });
+                        }
+                    }
+                }
+            }
+
+            if depth < MAX_DEPTH {
+                for &sub_idx in &node.subdirs {
+                    if matched_child_indices.contains(&sub_idx) {
+                        continue;
+                    }
+                    let sub = &dirs[sub_idx as usize];
+                    if should_skip_descent(&sub.name) {
+                        continue;
+                    }
+                    stack.push((sub_idx, dir_path.join(&sub.name), depth + 1));
+                }
+            }
+        }
+    }
+
+    Ok(MftDiscoveryResult {
+        candidates,
+        unmatched_roots,
+        dirs_visited: visited_count,
+        files_scanned: total_mft_files,
+    })
+}
+
+fn resolve_mft_dir_index(dirs: &[MftDirNode], drive_letter: char, target: &Path) -> Option<u32> {
+    let norm = normalize_display_path(target);
+    let s = norm.to_string_lossy();
+    let trimmed = s.trim_end_matches('\\');
+    let expected_prefix = format!("{drive_letter}:");
+    if trimmed.eq_ignore_ascii_case(&expected_prefix) {
+        return Some(0);
+    }
+    let rest = if trimmed.len() > 3
+        && trimmed.as_bytes()[0].eq_ignore_ascii_case(&(drive_letter as u8))
+        && trimmed.as_bytes()[1] == b':'
+        && trimmed.as_bytes()[2] == b'\\'
+    {
+        &trimmed[3..]
+    } else {
+        return None;
+    };
+
+    let mut cur = 0u32;
+    for seg in rest.split('\\').filter(|s| !s.is_empty()) {
+        let next = dirs[cur as usize]
+            .subdirs
+            .iter()
+            .copied()
+            .find(|&child| dirs[child as usize].name.eq_ignore_ascii_case(seg))?;
+        cur = next;
+    }
+    Some(cur)
+}
+
+fn has_mft_unity_markers(dirs: &[MftDirNode], node: &MftDirNode) -> bool {
+    let has_assets = node
+        .subdirs
+        .iter()
+        .any(|&idx| dirs[idx as usize].name.eq_ignore_ascii_case("Assets"));
+    if !has_assets {
+        return false;
+    }
+    node.subdirs.iter().any(|&idx| {
+        let sub = &dirs[idx as usize];
+        sub.name.eq_ignore_ascii_case("ProjectSettings")
+            && sub
+                .marker_files
+                .iter()
+                .any(|f| f.eq_ignore_ascii_case("ProjectVersion.txt"))
+    })
+}
+
+// =============================================================================
+// Phase 1B: Parallel Win32 FindFirstFileExW Work-Stealing Discovery
+// =============================================================================
+
+struct Win32WalkCtx<'a, F: Fn(ProjectScanStreamEvent) + Sync> {
+    cancel: &'a AtomicBool,
+    dirs_visited: &'a AtomicUsize,
+    files_scanned: &'a AtomicU64,
+    limited: &'a AtomicBool,
+    projects_found: AtomicUsize,
+    artifacts_found: AtomicUsize,
+    candidates: Mutex<Vec<DiscoveredCandidate>>,
+    started: Instant,
+    engine: ProjectScanEngine,
+    on_event: &'a F,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn discover_win32_parallel<F: Fn(ProjectScanStreamEvent) + Sync>(
+    roots: &[PathBuf],
+    cancel: &AtomicBool,
+    dirs_visited: &AtomicUsize,
+    files_scanned: &AtomicU64,
+    limited: &AtomicBool,
+    started: Instant,
+    engine: ProjectScanEngine,
+    on_event: &F,
+) -> Result<Vec<DiscoveredCandidate>, CleanerError> {
+    let ctx = Win32WalkCtx {
+        cancel,
+        dirs_visited,
+        files_scanned,
+        limited,
+        projects_found: AtomicUsize::new(0),
+        artifacts_found: AtomicUsize::new(0),
+        candidates: Mutex::new(Vec::new()),
+        started,
+        engine,
+        on_event,
+    };
+
+    if roots.len() > 1 {
+        roots.par_iter().for_each(|root| {
+            walk_dir_parallel(root, 0, &ctx);
+        });
+    } else if let Some(root) = roots.first() {
+        walk_dir_parallel(root, 0, &ctx);
+    }
+
+    if cancel.load(Ordering::Relaxed) {
+        return Err(CleanerError::Cancelled);
+    }
+
+    Ok(ctx
+        .candidates
+        .into_inner()
+        .unwrap_or_else(|e| e.into_inner()))
+}
+
+struct DirSnapshot {
+    direct_files: Vec<String>,
+    /// `(name, modified_unix)`
+    direct_dirs: Vec<(String, u64)>,
+    file_count: u64,
+    max_source_mtime: u64,
+}
+
+/// Lists direct non-reparse files & subdirectories of `dir` in a single Win32
+/// `FindFirstFileExW(FindExInfoBasic, FIND_FIRST_EX_LARGE_FETCH)` batch call.
+#[cfg(windows)]
+fn read_dir_snapshot_fast(dir: &Path, cancel: &AtomicBool) -> Option<DirSnapshot> {
+    use std::ffi::c_void;
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::{
+        FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FIND_FIRST_EX_LARGE_FETCH,
+        WIN32_FIND_DATAW,
+    };
+
+    use super::mft::filetime_to_unix_secs;
+    use super::scanner::{decode_wide_name, is_dot_or_dotdot, to_extended_wide, FindHandleGuard};
+
+    let pattern = to_extended_wide(dir, Some("*"));
+    let mut data = WIN32_FIND_DATAW::default();
+
+    let handle = match unsafe {
+        FindFirstFileExW(
+            PCWSTR(pattern.as_ptr()),
+            FindExInfoBasic,
+            (&mut data as *mut WIN32_FIND_DATAW).cast::<c_void>(),
+            FindExSearchNameMatch,
+            None,
+            FIND_FIRST_EX_LARGE_FETCH,
+        )
+    } {
+        Ok(h) if !h.is_invalid() => FindHandleGuard(h),
+        _ => return None,
+    };
+
+    let mut direct_files = Vec::new();
+    let mut direct_dirs = Vec::new();
+    let mut file_count = 0u64;
+    let mut max_source_mtime = 0u64;
+
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        if !is_dot_or_dotdot(&data.cFileName) {
+            let attrs = data.dwFileAttributes;
+            if (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) == 0 {
+                let ft = ((data.ftLastWriteTime.dwHighDateTime as u64) << 32)
+                    | (data.ftLastWriteTime.dwLowDateTime as u64);
+                let mtime = filetime_to_unix_secs(ft);
+                if (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
+                    let name = decode_wide_name(&data.cFileName);
+                    direct_dirs.push((name, mtime));
+                } else {
+                    file_count += 1;
+                    if mtime > max_source_mtime {
+                        max_source_mtime = mtime;
+                    }
+                    let name = decode_wide_name(&data.cFileName);
+                    if is_marker_filename(&name) {
+                        direct_files.push(name);
+                    }
+                }
+            }
+        }
+        if unsafe { FindNextFileW(handle.0, &mut data) }.is_err() {
+            break;
+        }
+    }
+
+    Some(DirSnapshot {
+        direct_files,
+        direct_dirs,
+        file_count,
+        max_source_mtime,
+    })
+}
+
+#[cfg(not(windows))]
+fn read_dir_snapshot_fast(dir: &Path, cancel: &AtomicBool) -> Option<DirSnapshot> {
+    let read_dir = std::fs::read_dir(dir).ok()?;
+    let mut direct_files = Vec::new();
+    let mut direct_dirs = Vec::new();
+    let mut file_count = 0u64;
+    let mut max_source_mtime = 0u64;
+
+    for entry in read_dir.flatten() {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if is_reparse(&meta) {
+            continue;
+        }
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_secs());
+        if meta.is_dir() {
+            direct_dirs.push((name, mtime));
+        } else if meta.is_file() {
+            file_count += 1;
+            if mtime > max_source_mtime {
+                max_source_mtime = mtime;
+            }
+            if is_marker_filename(&name) {
+                direct_files.push(name);
+            }
+        }
+    }
+
+    Some(DirSnapshot {
+        direct_files,
+        direct_dirs,
+        file_count,
+        max_source_mtime,
+    })
+}
+
+fn walk_dir_parallel<F: Fn(ProjectScanStreamEvent) + Sync>(
+    dir: &Path,
+    depth: usize,
+    ctx: &Win32WalkCtx<'_, F>,
+) {
+    if ctx.cancel.load(Ordering::Relaxed) {
+        return;
+    }
+    let visited = ctx.dirs_visited.fetch_add(1, Ordering::Relaxed) + 1;
+    if visited > MAX_DIRECTORIES {
+        ctx.limited.store(true, Ordering::Relaxed);
+        return;
+    }
+
+    let Some(snap) = read_dir_snapshot_fast(dir, ctx.cancel) else {
+        return;
+    };
+    let total_files = ctx
+        .files_scanned
+        .fetch_add(snap.file_count, Ordering::Relaxed)
+        + snap.file_count;
+
+    if visited == 1 || visited.is_multiple_of(128) {
+        (ctx.on_event)(ProjectScanStreamEvent::Progress(ProjectStreamProgress {
+            progress: ProjectScanProgress {
+                phase: "Discovering projects",
+                dirs_visited: visited,
+                projects_found: ctx.projects_found.load(Ordering::Relaxed),
+                artifacts_found: ctx.artifacts_found.load(Ordering::Relaxed),
+                artifacts_measured: 0,
+                bytes_found: 0,
+                current_path: dir.to_string_lossy().into_owned(),
+                elapsed_ms: ctx.started.elapsed().as_millis() as u64,
+            },
+            engine: ctx.engine,
+            files_scanned: total_files,
+        }));
+    }
+
+    let mut matched_dir_keys: HashSet<String> = HashSet::new();
+    let mut local_candidates: Vec<DiscoveredCandidate> = Vec::new();
+
+    if !snap.direct_dirs.is_empty() {
+        let has_unity = snap
+            .direct_dirs
+            .iter()
+            .any(|(n, _)| n.eq_ignore_ascii_case("Assets"))
+            && snap
+                .direct_dirs
+                .iter()
+                .any(|(n, _)| n.eq_ignore_ascii_case("ProjectSettings"))
+            && is_plain_file(&dir.join("ProjectSettings").join("ProjectVersion.txt"));
+
+        if has_unity || !snap.direct_files.is_empty() {
+            for &rule in RULES {
+                if !marker_matches_snapshot(rule.marker, &snap.direct_files, has_unity) {
+                    continue;
+                }
+                for (sub_name, sub_mtime) in &snap.direct_dirs {
+                    if !rule.folder.matches(sub_name) {
+                        continue;
+                    }
+                    let lower = sub_name.to_ascii_lowercase();
+                    if !matched_dir_keys.insert(lower) {
+                        continue;
+                    }
+                    local_candidates.push(DiscoveredCandidate {
+                        project_root: dir.to_path_buf(),
+                        artifact_path: dir.join(sub_name),
+                        rule,
+                        mft_size: None,
+                        discovered_proj_mtime: snap.max_source_mtime,
+                        discovered_art_mtime: *sub_mtime,
+                    });
+                }
+            }
+        }
+    }
+
+    if !local_candidates.is_empty() {
+        ctx.projects_found.fetch_add(1, Ordering::Relaxed);
+        ctx.artifacts_found
+            .fetch_add(local_candidates.len(), Ordering::Relaxed);
+        if let Ok(mut guard) = ctx.candidates.lock() {
+            guard.extend(local_candidates);
+        }
+    }
+
+    let mut children: Vec<PathBuf> = Vec::new();
+    let mut skipped_by_depth = false;
+    for (sub_name, _) in snap.direct_dirs {
+        if matched_dir_keys.contains(&sub_name.to_ascii_lowercase())
+            || should_skip_descent(&sub_name)
+        {
+            continue;
+        }
+        if depth < MAX_DEPTH {
+            children.push(dir.join(sub_name));
+        } else {
+            skipped_by_depth = true;
+        }
+    }
+    if skipped_by_depth {
+        ctx.limited.store(true, Ordering::Relaxed);
+    }
+
+    if children.len() > 1 {
+        children.par_iter().for_each(|child| {
+            walk_dir_parallel(child, depth + 1, ctx);
+        });
+    } else if let Some(child) = children.first() {
+        walk_dir_parallel(child, depth + 1, ctx);
+    }
+}
+
+// =============================================================================
+// Phase 2B Helper: Zero-File-Name-Alloc Parallel Win32 Artifact Tree Sizer
+// =============================================================================
+
+/// Parallel Win32 `FindFirstFileExW` tree sizer that accumulates `(bytes, files)` without
+/// allocating `String` filenames for files, never crosses reparse points, and honors `cancel`.
+fn measure_dir_tree_fast(dir: &Path, cancel: &AtomicBool) -> (u64, u64) {
+    if cancel.load(Ordering::Relaxed) {
+        return (0, 0);
+    }
+
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        use windows::core::PCWSTR;
+        use windows::Win32::Storage::FileSystem::{
+            FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
+            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FIND_FIRST_EX_LARGE_FETCH,
+            WIN32_FIND_DATAW,
+        };
+
+        use super::scanner::{decode_wide_name, is_dot_or_dotdot, to_extended_wide, FindHandleGuard};
+
+        let pattern = to_extended_wide(dir, Some("*"));
+        let mut data = WIN32_FIND_DATAW::default();
+
+        let handle = match unsafe {
+            FindFirstFileExW(
+                PCWSTR(pattern.as_ptr()),
+                FindExInfoBasic,
+                (&mut data as *mut WIN32_FIND_DATAW).cast::<c_void>(),
+                FindExSearchNameMatch,
+                None,
+                FIND_FIRST_EX_LARGE_FETCH,
+            )
+        } {
+            Ok(h) if !h.is_invalid() => FindHandleGuard(h),
+            _ => return (0, 0),
+        };
+
+        let mut direct_bytes = 0u64;
+        let mut direct_files = 0u64;
+        let mut subdirs: Vec<PathBuf> = Vec::new();
+        let mut iter_count = 0u32;
+
+        loop {
+            iter_count = iter_count.wrapping_add(1);
+            if iter_count.is_multiple_of(256) && cancel.load(Ordering::Relaxed) {
+                return (direct_bytes, direct_files);
+            }
+            if !is_dot_or_dotdot(&data.cFileName) {
+                let attrs = data.dwFileAttributes;
+                if (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) == 0 {
+                    if (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
+                        let name = decode_wide_name(&data.cFileName);
+                        subdirs.push(dir.join(name));
+                    } else {
+                        let size =
+                            ((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64);
+                        direct_bytes = direct_bytes.saturating_add(size);
+                        direct_files += 1;
+                    }
+                }
+            }
+            if unsafe { FindNextFileW(handle.0, &mut data) }.is_err() {
+                break;
+            }
+        }
+        drop(handle);
+
+        if cancel.load(Ordering::Relaxed) || subdirs.is_empty() {
+            return (direct_bytes, direct_files);
+        }
+
+        let (sub_bytes, sub_files) = if subdirs.len() > 1 {
+            subdirs
+                .par_iter()
+                .map(|sub| measure_dir_tree_fast(sub, cancel))
+                .reduce(
+                    || (0u64, 0u64),
+                    |(b1, f1), (b2, f2)| (b1.saturating_add(b2), f1.saturating_add(f2)),
+                )
+        } else {
+            measure_dir_tree_fast(&subdirs[0], cancel)
+        };
+
+        (
+            direct_bytes.saturating_add(sub_bytes),
+            direct_files.saturating_add(sub_files),
+        )
+    }
+
+    #[cfg(not(windows))]
+    {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return (0, 0);
+        };
+        let mut bytes = 0u64;
+        let mut files = 0u64;
+        let mut subdirs = Vec::new();
+        for entry in entries.flatten() {
+            if cancel.load(Ordering::Relaxed) {
+                return (bytes, files);
+            }
+            let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+                continue;
+            };
+            if is_reparse(&meta) {
+                continue;
+            }
+            if meta.is_dir() {
+                subdirs.push(entry.path());
+            } else if meta.is_file() {
+                bytes = bytes.saturating_add(meta.len());
+                files += 1;
+            }
+        }
+        let (sb, sf) = subdirs
+            .par_iter()
+            .map(|sub| measure_dir_tree_fast(sub, cancel))
+            .reduce(
+                || (0u64, 0u64),
+                |(b1, f1), (b2, f2)| (b1.saturating_add(b2), f1.saturating_add(f2)),
+            );
+        (bytes.saturating_add(sb), files.saturating_add(sf))
+    }
+}
+
+// =============================================================================
+// Phase 2A: Native `.git/index` v2/v3 Parser + Repo-Batched Git Verification
+// =============================================================================
+
+#[derive(Default)]
+struct GitVerifyCounters {
+    native_checks: AtomicUsize,
+    cli_calls: AtomicUsize,
+}
+
+/// Strictly parses a Git `.git/index` v2 or v3 (SHA-1) file into a sorted list of lowercase
+/// forward-slash relative paths.
+///
+/// **Conservative Safety Rule**: Returns `None` on ANY ambiguity — v4, SHA-256, split-index
+/// (`link` extension), sparse-directory index (`sdir`), unknown v3 extended flags, unknown
+/// mandatory extensions, bad padding, non-UTF-8 paths, or length/checksum mismatch — forcing
+/// the caller to fall back to `git.exe`.
+fn parse_git_index_v2_v3(data: &[u8]) -> Option<Vec<String>> {
+    // Minimum valid file: 12-byte header + 20-byte trailing SHA-1 checksum.
+    if data.len() < 32 || &data[0..4] != b"DIRC" {
+        return None;
+    }
+
+    let version = u32::from_be_bytes(data[4..8].try_into().ok()?);
+    if version != 2 && version != 3 {
+        return None;
+    }
+
+    let entry_count = u32::from_be_bytes(data[8..12].try_into().ok()?) as usize;
+    if entry_count > 5_000_000 {
+        return None;
+    }
+    // Each v2/v3 entry takes at least 64 bytes; reject impossibly high counts early.
+    let min_entries_bytes = entry_count.checked_mul(64)?;
+    if 12usize.checked_add(min_entries_bytes)?.checked_add(20)? > data.len() {
+        return None;
+    }
+
+    let mut pos = 12usize;
+    let body_limit = data.len() - 20;
+    let mut paths = Vec::with_capacity(entry_count);
+
+    for _ in 0..entry_count {
+        let entry_start = pos;
+        if entry_start.checked_add(62)? > body_limit {
+            return None;
+        }
+        let flags = u16::from_be_bytes(data[entry_start + 60..entry_start + 62].try_into().ok()?);
+        let extended = (flags & 0x4000) != 0;
+        let name_len_field = usize::from(flags & 0x0FFF);
+
+        let header_len = if extended {
+            if version < 3 {
+                return None;
+            }
+            if entry_start.checked_add(64)? > body_limit {
+                return None;
+            }
+            let ext_flags =
+                u16::from_be_bytes(data[entry_start + 62..entry_start + 64].try_into().ok()?);
+            // Only accept documented v3 extended flags: skip-worktree (0x4000) & intent-to-add (0x2000).
+            const KNOWN_V3_EXT_FLAGS: u16 = 0x4000 | 0x2000;
+            if (ext_flags & !KNOWN_V3_EXT_FLAGS) != 0 {
+                return None;
+            }
+            64usize
+        } else {
+            62usize
+        };
+
+        let path_start = entry_start + header_len;
+        let path_end = if name_len_field < 0x0FFF {
+            let end = path_start.checked_add(name_len_field)?;
+            if end >= body_limit || data[end] != 0 {
+                return None;
+            }
+            end
+        } else {
+            let rel_nul = data[path_start..body_limit].iter().position(|&b| b == 0)?;
+            path_start + rel_nul
+        };
+
+        let path_len = path_end - path_start;
+        if path_len == 0 {
+            return None;
+        }
+        let path_str = std::str::from_utf8(&data[path_start..path_end]).ok()?;
+
+        // v2/v3 entry length is padded with 1..=8 NUL bytes to a multiple of 8 bytes.
+        let raw_len = header_len.checked_add(path_len)?;
+        let padded_len = (raw_len.checked_add(8)?) & !7usize;
+        let next_pos = entry_start.checked_add(padded_len)?;
+        if next_pos > body_limit {
+            return None;
+        }
+        if data[path_end..next_pos].iter().any(|&b| b != 0) {
+            return None;
+        }
+
+        // Normalize to lowercase forward-slash for case-insensitive Windows prefix checks.
+        let normalized = if path_str.bytes().any(|b| b.is_ascii_uppercase() || b == b'\\') {
+            path_str.replace('\\', "/").to_lowercase()
+        } else {
+            path_str.to_lowercase()
+        };
+        paths.push(normalized);
+        pos = next_pos;
+    }
+
+    // Walk index extensions up to the 20-byte trailing SHA-1 checksum.
+    while pos < body_limit {
+        if pos.checked_add(8)? > body_limit {
+            return None;
+        }
+        let sig = &data[pos..pos + 4];
+        let ext_len = u32::from_be_bytes(data[pos + 4..pos + 8].try_into().ok()?) as usize;
+
+        // Split-index (`link`) and sparse-directory (`sdir`) alter how tracked entries are stored.
+        if sig == b"link" || sig == b"sdir" {
+            return None;
+        }
+        // Reject unknown mandatory extensions (uppercase first byte not in known safe set).
+        if sig[0].is_ascii_uppercase()
+            && !matches!(sig, b"TREE" | b"REUC" | b"UNTR" | b"FSMN" | b"EOIE" | b"IEOT")
+        {
+            return None;
+        }
+
+        pos = pos.checked_add(8)?.checked_add(ext_len)?;
+        if pos > body_limit {
+            return None;
+        }
+    }
+
+    if pos != body_limit {
+        return None;
+    }
+
+    paths.sort_unstable();
+    paths.dedup();
+    Some(paths)
+}
+
+/// Attempts to load and parse `<repo>/.git/index` natively. Returns `None` for worktrees,
+/// submodules, SHA-256 repos, split indexes, missing index files, or any unrecognized format.
+fn try_load_native_git_index(repo: &Path) -> Option<Vec<String>> {
+    let git_dir = repo.join(".git");
+    if !is_plain_dir(&git_dir) {
+        return None;
+    }
+    // Conservatively bail out on SHA-256 repositories (`objectformat = sha256`).
+    let config_path = git_dir.join("config");
+    if let Ok(meta) = std::fs::symlink_metadata(&config_path) {
+        if meta.is_file() && !is_reparse(&meta) && meta.len() <= 256 * 1024 {
+            if let Ok(cfg) = std::fs::read_to_string(&config_path) {
+                if cfg.to_ascii_lowercase().contains("sha256") {
+                    return None;
+                }
+            }
+        }
+    }
+
+    let index_path = git_dir.join("index");
+    if !is_plain_file(&index_path) {
+        return None;
+    }
+    let data = std::fs::read(&index_path).ok()?;
+    parse_git_index_v2_v3(&data)
+}
+
+/// Returns `true` if `sorted_lower_paths` contains an exact match for `rel_lower` or any file
+/// nested inside `"{rel_lower}/"`.
+fn index_contains_prefix(sorted_lower_paths: &[String], rel_lower: &str) -> bool {
+    if rel_lower.is_empty() {
+        return true;
+    }
+    if sorted_lower_paths
+        .binary_search_by(|entry| entry.as_str().cmp(rel_lower))
+        .is_ok()
+    {
+        return true;
+    }
+    let prefix = format!("{rel_lower}/");
+    let idx = sorted_lower_paths.partition_point(|entry| entry.as_str() < prefix.as_str());
+    sorted_lower_paths
+        .get(idx)
+        .is_some_and(|entry| entry.starts_with(&prefix))
+}
+
+fn relative_git_path(repo: &Path, artifact: &Path) -> Option<String> {
+    let repo_norm = normalize_display_path(repo);
+    let art_norm = normalize_display_path(artifact);
+    let repo_s = repo_norm.to_string_lossy();
+    let art_s = art_norm.to_string_lossy();
+    let repo_trim = repo_s.trim_end_matches('\\');
+    let art_trim = art_s.trim_end_matches('\\');
+
+    if art_trim.len() <= repo_trim.len() + 1 {
+        return None;
+    }
+    if !art_trim
+        .get(..repo_trim.len())?
+        .eq_ignore_ascii_case(repo_trim)
+        || art_trim.as_bytes().get(repo_trim.len()) != Some(&b'\\')
+    {
+        return None;
+    }
+    let rel = &art_trim[repo_trim.len() + 1..];
+    if rel.is_empty() {
+        return None;
+    }
+    Some(rel.replace('\\', "/"))
+}
+
+fn find_git_root_cached(dir: &Path, cache: &mut HashMap<String, Option<PathBuf>>) -> Option<PathBuf> {
+    let mut chain: Vec<(String, PathBuf)> = Vec::new();
+    let mut found: Option<PathBuf> = None;
+
+    for ancestor in dir.ancestors() {
+        let key = normalize_key(ancestor);
+        if let Some(cached) = cache.get(&key) {
+            found = cached.clone();
+            break;
+        }
+        chain.push((key, ancestor.to_path_buf()));
+        if ancestor.join(".git").exists() {
+            found = Some(normalize_display_path(ancestor));
+            break;
+        }
+    }
+
+    for (key, _) in chain {
+        cache.insert(key, found.clone());
+    }
+    found
+}
+
+struct PreCheckedCandidate {
+    cand: DiscoveredCandidate,
+    has_cmake_cache: bool,
+}
+
+fn verify_candidates_batched(
+    candidates: Vec<DiscoveredCandidate>,
+    cancel: &AtomicBool,
+    counters: &GitVerifyCounters,
+) -> Result<Vec<(DiscoveredCandidate, bool)>, CleanerError> {
+    let mut git_root_cache: HashMap<String, Option<PathBuf>> = HashMap::new();
+    let mut non_git_verified: Vec<(DiscoveredCandidate, bool)> = Vec::new();
+    let mut by_repo: HashMap<String, (PathBuf, Vec<PreCheckedCandidate>)> = HashMap::new();
+
+    for cand in candidates {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(CleanerError::Cancelled);
+        }
+        // Live filesystem safety rails (essential for both Win32 and NTFS MFT candidates).
+        if !is_plain_dir(&cand.artifact_path)
+            || !is_analyze_recyclable(&cand.artifact_path)
+            || cand.artifact_path.join(".git").exists()
+        {
+            continue;
+        }
+        let has_cmake_cache = cand.rule.verify == ExtraVerify::CMakeCacheOrIgnore
+            && is_plain_file(&cand.artifact_path.join("CMakeCache.txt"));
+        if cand.rule.verify == ExtraVerify::PyVenvCfg
+            && !is_plain_file(&cand.artifact_path.join("pyvenv.cfg"))
+        {
+            continue;
+        }
+
+        let Some(parent) = cand.artifact_path.parent() else {
+            continue;
+        };
+        let Some(repo) = find_git_root_cached(parent, &mut git_root_cache) else {
+            let ok = match cand.rule.verify {
+                ExtraVerify::None | ExtraVerify::PyVenvCfg => true,
+                ExtraVerify::CMakeCacheOrIgnore => has_cmake_cache,
+                ExtraVerify::GitIgnoredOnly => false,
+            };
+            if ok {
+                non_git_verified.push((cand, false));
+            }
+            continue;
+        };
+
+        let repo_key = normalize_key(&repo);
+        by_repo
+            .entry(repo_key)
+            .or_insert_with(|| (repo, Vec::new()))
+            .1
+            .push(PreCheckedCandidate {
+                cand,
+                has_cmake_cache,
+            });
+    }
+
+    let repo_groups: Vec<(PathBuf, Vec<PreCheckedCandidate>)> = by_repo.into_values().collect();
+    let mut repo_verified: Vec<(DiscoveredCandidate, bool)> = repo_groups
+        .into_par_iter()
+        .flat_map(|(repo, group)| verify_repo_group(&repo, group, cancel, counters))
+        .collect();
+
+    if cancel.load(Ordering::Relaxed) {
+        return Err(CleanerError::Cancelled);
+    }
+
+    non_git_verified.append(&mut repo_verified);
+    Ok(non_git_verified)
+}
+
+fn verify_repo_group(
+    repo: &Path,
+    group: Vec<PreCheckedCandidate>,
+    cancel: &AtomicBool,
+    counters: &GitVerifyCounters,
+) -> Vec<(DiscoveredCandidate, bool)> {
+    if cancel.load(Ordering::Relaxed) || group.is_empty() || !is_plain_path(&repo.join(".git")) {
+        return Vec::new();
+    }
+
+    // Prepare relative paths for each candidate in this repo.
+    let items: Vec<(PreCheckedCandidate, String, String)> = group
+        .into_iter()
+        .filter_map(|pc| {
+            let rel = relative_git_path(repo, &pc.cand.artifact_path)?;
+            let rel_lower = rel.to_lowercase();
+            Some((pc, rel, rel_lower))
+        })
+        .collect();
+    if items.is_empty() {
+        return Vec::new();
+    }
+
+    // Step 1: Verify zero tracked files — prefer native `.git/index` v2/v3 parser (<1 ms, 0 spawns).
+    let untracked_survivors: Vec<(PreCheckedCandidate, String, String)> =
+        if let Some(native_index) = try_load_native_git_index(repo) {
+            counters
+                .native_checks
+                .fetch_add(items.len(), Ordering::Relaxed);
+            items
+                .into_iter()
+                .filter(|(_, _, rel_lower)| !index_contains_prefix(&native_index, rel_lower))
+                .collect()
+        } else {
+            let Some(tracked_paths) = git_batched_ls_files_tracked(repo, &items, counters) else {
+                // Git missing or failed -> conservatively reject all candidates in this git repo.
+                return Vec::new();
+            };
+            items
+                .into_iter()
+                .filter(|(_, _, rel_lower)| !index_contains_prefix(&tracked_paths, rel_lower))
+                .collect()
+        };
+
+    if cancel.load(Ordering::Relaxed) || untracked_survivors.is_empty() {
+        return Vec::new();
+    }
+
+    // Partition into immediately-verified vs `needs_git_ignore` (`dist`, `build`, `bin`, `out`, etc.).
+    let mut verified = Vec::new();
+    let mut need_ignore: Vec<(PreCheckedCandidate, String, String)> = Vec::new();
+
+    for (pc, rel, rel_lower) in untracked_survivors {
+        let needs_git_ignore = match pc.cand.rule.verify {
+            ExtraVerify::None | ExtraVerify::PyVenvCfg => false,
+            ExtraVerify::CMakeCacheOrIgnore => !pc.has_cmake_cache,
+            ExtraVerify::GitIgnoredOnly => true,
+        };
+        if needs_git_ignore {
+            need_ignore.push((pc, rel, rel_lower));
+        } else {
+            verified.push((pc.cand, true));
+        }
+    }
+
+    if need_ignore.is_empty() || cancel.load(Ordering::Relaxed) {
+        return verified;
+    }
+
+    // Step 2: ONE batched `git check-ignore -z -- <rel1/> <rel2/> ...` per repo.
+    let Some(ignored_set) = git_batched_check_ignore(repo, &need_ignore, counters) else {
+        return verified;
+    };
+    let ignored_survivors: Vec<(PreCheckedCandidate, String, String)> = need_ignore
+        .into_iter()
+        .filter(|(_, _, rel_lower)| ignored_set.contains(rel_lower))
+        .collect();
+
+    if ignored_survivors.is_empty() || cancel.load(Ordering::Relaxed) {
+        return verified;
+    }
+
+    // Step 3: ONE batched `git ls-files --others --exclude-standard -z -- <rel1> <rel2> ...`
+    // to confirm no unignored files (e.g. negated rules like `!dist/keep.js`) sit inside the folder.
+    let Some(unignored_paths) = git_batched_ls_files_unignored(repo, &ignored_survivors, counters)
+    else {
+        return verified;
+    };
+    for (pc, _, rel_lower) in ignored_survivors {
+        if !index_contains_prefix(&unignored_paths, &rel_lower) {
+            verified.push((pc.cand, true));
+        }
+    }
+
+    verified
+}
+
+fn git_command(git_path: &Path, repo: &Path) -> std::process::Command {
+    let mut command = crate::backend::tools::hidden_program(git_path);
+    command
+        .current_dir(repo)
+        .args(["-c", "core.fsmonitor=false"])
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null());
+    command
+}
+
+fn parse_nul_git_paths(stdout: &[u8]) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in stdout.split(|&b| b == 0) {
+        if raw.is_empty() {
+            continue;
+        }
+        let s = String::from_utf8_lossy(raw);
+        let norm = s
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_lowercase();
+        if !norm.is_empty() {
+            out.push(norm);
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+fn git_batched_ls_files_tracked(
+    repo: &Path,
+    items: &[(PreCheckedCandidate, String, String)],
+    counters: &GitVerifyCounters,
+) -> Option<Vec<String>> {
+    let git_path = installed_git()?;
+    let mut all_paths = Vec::new();
+    for chunk in items.chunks(GIT_CLI_BATCH_SIZE) {
+        counters.cli_calls.fetch_add(1, Ordering::Relaxed);
+        let mut cmd = git_command(git_path, repo);
+        cmd.args(["--literal-pathspecs", "ls-files", "-z", "--"]);
+        for (_, rel, _) in chunk {
+            cmd.arg(rel);
+        }
+        let output = cmd.output().ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        all_paths.extend(parse_nul_git_paths(&output.stdout));
+    }
+    all_paths.sort_unstable();
+    all_paths.dedup();
+    Some(all_paths)
+}
+
+fn git_batched_check_ignore(
+    repo: &Path,
+    items: &[(PreCheckedCandidate, String, String)],
+    counters: &GitVerifyCounters,
+) -> Option<HashSet<String>> {
+    use std::io::Write;
+
+    let git_path = installed_git()?;
+    if items.is_empty() {
+        return Some(HashSet::new());
+    }
+
+    // `git check-ignore -z` requires `--stdin`. Chunking by `GIT_CLI_BATCH_SIZE` keeps both
+    // stdin and stdout well under the Windows pipe buffer size (zero pipe deadlock risk) while
+    // running in a single `git.exe` spawn for almost every repository.
+    let mut ignored = HashSet::new();
+    for chunk in items.chunks(GIT_CLI_BATCH_SIZE) {
+        counters.cli_calls.fetch_add(1, Ordering::Relaxed);
+        let mut cmd = git_command(git_path, repo);
+        cmd.args(["check-ignore", "-z", "--stdin"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        let mut child = cmd.spawn().ok()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let mut payload = Vec::with_capacity(chunk.len() * 32);
+            for (_, rel, _) in chunk {
+                payload.extend_from_slice(rel.as_bytes());
+                payload.push(b'/');
+                payload.push(0);
+            }
+            stdin.write_all(&payload).ok()?;
+        }
+        let output = child.wait_with_output().ok()?;
+        // `git check-ignore` exits 0 if >=1 path is ignored, 1 if 0 paths are ignored, 128 on error.
+        if !matches!(output.status.code(), Some(0 | 1)) {
+            return None;
+        }
+        for p in parse_nul_git_paths(&output.stdout) {
+            ignored.insert(p);
+        }
+    }
+    Some(ignored)
+}
+
+fn git_batched_ls_files_unignored(
+    repo: &Path,
+    items: &[(PreCheckedCandidate, String, String)],
+    counters: &GitVerifyCounters,
+) -> Option<Vec<String>> {
+    let git_path = installed_git()?;
+    let mut all_paths = Vec::new();
+    for chunk in items.chunks(GIT_CLI_BATCH_SIZE) {
+        counters.cli_calls.fetch_add(1, Ordering::Relaxed);
+        let mut cmd = git_command(git_path, repo);
+        cmd.args([
+            "--literal-pathspecs",
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "-z",
+            "--",
+        ]);
+        for (_, rel, _) in chunk {
+            cmd.arg(rel);
+        }
+        let output = cmd.output().ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        all_paths.extend(parse_nul_git_paths(&output.stdout));
+    }
+    all_paths.sort_unstable();
+    all_paths.dedup();
+    Some(all_paths)
+}
+
+// =============================================================================
+// Purge Operations (Single-Root & Multi-Root Safe Verification)
+// =============================================================================
 
 /// Moves verified project artifact folders to the Windows Recycle Bin (backward-compatible API).
 #[allow(dead_code)]
 pub fn recycle(root: &Path, paths: Vec<PathBuf>) -> Vec<(PathBuf, Result<(), CleanerError>)> {
     let normalized_root = normalize_display_path(root);
-    let valid_root = validate_root(&normalized_root).is_ok();
+    let valid_roots = if validate_scan_root(&normalized_root).is_ok() {
+        vec![normalized_root]
+    } else {
+        Vec::new()
+    };
     paths
         .into_iter()
         .map(|path| {
             let norm = normalize_display_path(&path);
-            let valid = valid_root && verify_artifact_under_root(&normalized_root, &norm);
+            let valid = !valid_roots.is_empty() && verify_artifact_under_any_root(&valid_roots, &norm);
             let result = if valid {
                 move_to_recycle_bin(&norm).and_then(|()| match std::fs::symlink_metadata(&norm) {
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -1196,9 +2732,9 @@ pub fn recycle(root: &Path, paths: Vec<PathBuf>) -> Vec<(PathBuf, Result<(), Cle
         .collect()
 }
 
-/// Purges verified project artifact folders via either [`PurgeMode::RecycleBin`] or
-/// [`PurgeMode::Permanent`] with live [`ProjectPurgeProgress`], cancellation, and rich
-/// [`ProjectPurgeResult`] reporting (freed bytes, deleted counts, and typed skip reasons).
+/// Purges verified project artifact folders under a single root via [`PurgeMode::RecycleBin`] or
+/// [`PurgeMode::Permanent`].
+#[allow(dead_code)]
 pub fn purge_with_progress(
     root: &Path,
     paths: Vec<PathBuf>,
@@ -1206,9 +2742,25 @@ pub fn purge_with_progress(
     cancel: &AtomicBool,
     on_progress: impl Fn(ProjectPurgeProgress) + Sync,
 ) -> ProjectPurgeResult {
+    purge_multi_root_with_progress(&[root.to_path_buf()], paths, mode, cancel, on_progress)
+}
+
+/// Purges verified project artifact folders discovered across one or more roots (e.g., from
+/// [`scan_roots_streaming`]) with live [`ProjectPurgeProgress`], cancellation, and rich
+/// [`ProjectPurgeResult`] reporting.
+pub fn purge_multi_root_with_progress(
+    roots: &[PathBuf],
+    paths: Vec<PathBuf>,
+    mode: PurgeMode,
+    cancel: &AtomicBool,
+    on_progress: impl Fn(ProjectPurgeProgress) + Sync,
+) -> ProjectPurgeResult {
     let started = Instant::now();
-    let normalized_root = normalize_display_path(root);
-    let valid_root = validate_root(&normalized_root).is_ok();
+    let valid_roots: Vec<PathBuf> = roots
+        .iter()
+        .map(|r| normalize_display_path(r))
+        .filter(|r| validate_scan_root(r).is_ok())
+        .collect();
     let deduped = deduplicate_nested_paths(paths);
     let total = deduped.len();
 
@@ -1231,7 +2783,7 @@ pub fn purge_with_progress(
             elapsed_ms: started.elapsed().as_millis() as u64,
         });
 
-        if !valid_root || !verify_artifact_under_root(&normalized_root, &norm) {
+        if valid_roots.is_empty() || !verify_artifact_under_any_root(&valid_roots, &norm) {
             result.skipped.push(PurgeSkippedItem {
                 path: norm,
                 reason: SkippedItemReason::RuleNotMatched,
@@ -1242,7 +2794,7 @@ pub fn purge_with_progress(
 
         match mode {
             PurgeMode::RecycleBin => {
-                let (bytes, files, _) = scan_path_stats_with_samples(&norm, 0, Some(cancel));
+                let (bytes, files) = measure_dir_tree_fast(&norm, cancel);
                 if cancel.load(Ordering::Relaxed) {
                     result.cancelled = true;
                     break;
@@ -1319,13 +2871,15 @@ pub fn purge_with_progress(
     result
 }
 
-fn verify_artifact_under_root(normalized_root: &Path, norm_artifact: &Path) -> bool {
-    let root_key = normalize_key(normalized_root);
+fn verify_artifact_under_any_root(valid_roots: &[PathBuf], norm_artifact: &Path) -> bool {
     let art_key = normalize_key(norm_artifact);
-    let is_descendant = art_key
-        .strip_prefix(&root_key)
-        .is_some_and(|tail| tail.starts_with('\\'));
-    if !is_descendant || !is_plain_dir(norm_artifact) {
+    let is_descendant = valid_roots.iter().any(|root| {
+        let root_key = normalize_key(root);
+        art_key
+            .strip_prefix(&root_key)
+            .is_some_and(|tail| tail.starts_with('\\'))
+    });
+    if !is_descendant || !is_plain_dir(norm_artifact) || !is_analyze_recyclable(norm_artifact) {
         return false;
     }
     let Some(parent) = norm_artifact.parent() else {
@@ -1334,11 +2888,34 @@ fn verify_artifact_under_root(normalized_root: &Path, norm_artifact: &Path) -> b
     let Some(folder_name) = norm_artifact.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
+    let counters = GitVerifyCounters::default();
+    let never_cancel = AtomicBool::new(false);
     RULES.iter().any(|&rule| {
-        rule.folder.matches(folder_name)
-            && marker_exists_on_disk(parent, rule.marker)
-            && allowed_detailed(norm_artifact, rule).is_some()
+        if !rule.folder.matches(folder_name) || !marker_exists_on_disk(parent, rule.marker) {
+            return false;
+        }
+        let cand = DiscoveredCandidate {
+            project_root: parent.to_path_buf(),
+            artifact_path: norm_artifact.to_path_buf(),
+            rule,
+            mft_size: None,
+            discovered_proj_mtime: 0,
+            discovered_art_mtime: 0,
+        };
+        verify_candidates_batched(vec![cand], &never_cancel, &counters)
+            .is_ok_and(|verified| !verified.is_empty())
     })
+}
+
+fn extract_any_drive_letter(path: &Path) -> Option<char> {
+    let norm = normalize_display_path(path);
+    let s = norm.to_string_lossy();
+    let bytes = s.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        Some((bytes[0] as char).to_ascii_uppercase())
+    } else {
+        None
+    }
 }
 
 fn normalize_key(path: &Path) -> String {
@@ -1366,11 +2943,7 @@ fn deduplicate_nested_candidates(
             !key.rmatch_indices('\\')
                 .any(|(end, _)| all_keys.contains(&key[..end]))
         })
-        .map(|(_, c)| DiscoveredCandidate {
-            project_root: c.project_root.clone(),
-            artifact_path: c.artifact_path.clone(),
-            rule: c.rule,
-        })
+        .map(|(_, c)| c.clone())
         .collect()
 }
 
@@ -1431,100 +3004,6 @@ fn is_plain_file(path: &Path) -> bool {
         && std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file() && !is_reparse(&meta))
 }
 
-/// Validates safety rails for a candidate artifact folder.
-/// Returns `Some(git_verified)` if safe to purge, or `None` if blocked.
-fn allowed_detailed(path: &Path, rule: Rule) -> Option<bool> {
-    // Never touch non-directories, reparse points, Windows-managed trees, or nested git repos.
-    if !is_plain_dir(path)
-        || !is_analyze_recyclable(path)
-        || path.join(".git").exists()
-    {
-        return None;
-    }
-
-    // Ecosystem-specific structural guards before touching git.
-    let has_cmake_cache = rule.verify == ExtraVerify::CMakeCacheOrIgnore
-        && is_plain_file(&path.join("CMakeCache.txt"));
-    if rule.verify == ExtraVerify::PyVenvCfg && !is_plain_file(&path.join("pyvenv.cfg")) {
-        return None;
-    }
-
-    let parent = path.parent()?;
-    let Some(repo) = parent.ancestors().find(|dir| dir.join(".git").exists()) else {
-        // Outside a git repository: allow rules that don't strictly require git-ignore,
-        // and allow CMake build dirs verified by `CMakeCache.txt`.
-        let ok = match rule.verify {
-            ExtraVerify::None | ExtraVerify::PyVenvCfg => true,
-            ExtraVerify::CMakeCacheOrIgnore => has_cmake_cache,
-            ExtraVerify::GitIgnoredOnly => false,
-        };
-        return ok.then_some(false);
-    };
-
-    if !is_plain_path(&repo.join(".git")) {
-        return None;
-    }
-    let name = path.file_name()?;
-    let git_path = installed_git()?;
-
-    let git = || {
-        let mut command = crate::backend::tools::hidden_program(git_path);
-        command
-            .current_dir(parent)
-            .args(["-c", "core.fsmonitor=false"])
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_INDEX_FILE")
-            .stdin(Stdio::null())
-            .stderr(Stdio::null());
-        command
-    };
-
-    // 1. NEVER allow any directory containing git-tracked files.
-    let tracked = git()
-        .args(["--literal-pathspecs", "ls-files", "-z", "--"])
-        .arg(name)
-        .output();
-    if !tracked.is_ok_and(|result| result.status.success() && result.stdout.is_empty()) {
-        return None;
-    }
-
-    // 2. If structurally verified (or always-generated), zero tracked files is sufficient.
-    let needs_git_ignore = match rule.verify {
-        ExtraVerify::None | ExtraVerify::PyVenvCfg => false,
-        ExtraVerify::CMakeCacheOrIgnore => !has_cmake_cache,
-        ExtraVerify::GitIgnoredOnly => true,
-    };
-    if !needs_git_ignore {
-        return Some(true);
-    }
-
-    // 3. For generic output folders (`dist`, `build`, `bin`, `out`), verify git ignores the folder
-    //    and no unignored files exist inside it.
-    let name_str = name.to_string_lossy();
-    let ignored = git()
-        .args(["check-ignore", "-q", "--"])
-        .arg(format!("{name_str}/"))
-        .status()
-        .is_ok_and(|status| status.success());
-    if !ignored {
-        return None;
-    }
-    let unignored_others = git()
-        .args([
-            "--literal-pathspecs",
-            "ls-files",
-            "--others",
-            "--exclude-standard",
-            "-z",
-            "--",
-        ])
-        .arg(name)
-        .output()
-        .is_ok_and(|result| result.status.success() && result.stdout.is_empty());
-    unignored_others.then_some(true)
-}
-
 fn installed_git() -> Option<&'static Path> {
     static GIT_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
     GIT_PATH
@@ -1563,30 +3042,12 @@ fn path_modified_unix(path: &Path) -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// Estimates when a project was last actively touched using O(1) metadata checks on
-/// `.git/index`, `.git/HEAD`, and direct non-artifact source/manifest entries (falling back to
-/// `project_root` mtime only if no non-artifact children are readable).
-fn project_last_modified_unix(project_root: &Path) -> u64 {
-    let mut newest = 0u64;
+/// Estimates when a project was last actively touched using O(1) checks on `.git/index` and
+/// `.git/HEAD` combined with the newest direct source-file mtime already observed during discovery.
+fn project_last_modified_fast(project_root: &Path, discovered_mtime: u64) -> u64 {
+    let mut newest = discovered_mtime;
     for git_file in [r".git\index", r".git\HEAD"] {
         newest = newest.max(path_modified_unix(&project_root.join(git_file)));
-    }
-    if let Ok(entries) = std::fs::read_dir(project_root) {
-        for entry in entries.flatten().take(64) {
-            let name = entry.file_name();
-            if let Some(s) = name.to_str() {
-                if should_skip_descent(s) {
-                    continue;
-                }
-            }
-            if let Ok(meta) = entry.metadata() {
-                if let Ok(modified) = meta.modified() {
-                    if let Ok(dur) = modified.duration_since(UNIX_EPOCH) {
-                        newest = newest.max(dur.as_secs());
-                    }
-                }
-            }
-        }
     }
     if newest == 0 {
         path_modified_unix(project_root)
@@ -1716,7 +3177,10 @@ mod tests {
 
         let result = scan(&root, &cancel).unwrap();
         assert_eq!(result.artifacts.len(), 1);
-        assert_eq!(result.artifacts[0].path, normalize_display_path(&root.join("node_modules")));
+        assert_eq!(
+            result.artifacts[0].path,
+            normalize_display_path(&root.join("node_modules"))
+        );
         assert_eq!(result.artifacts[0].ecosystem, ProjectEcosystem::JavaScript);
         if let Some(git) = installed_git() {
             let git = || {
@@ -1735,7 +3199,10 @@ mod tests {
                 .success());
             let result = scan(&root, &cancel).unwrap();
             assert_eq!(result.artifacts.len(), 1);
-            assert_eq!(result.artifacts[0].path, normalize_display_path(&root.join("dist")));
+            assert_eq!(
+                result.artifacts[0].path,
+                normalize_display_path(&root.join("dist"))
+            );
             assert!(result.artifacts[0].git_verified);
             let skipped = recycle(&root, vec![root.join("node_modules")]);
             assert!(skipped[0].1.is_err());
@@ -1766,7 +3233,11 @@ mod tests {
         let cpp = root.join("cpp-app");
         fs::create_dir_all(cpp.join("cmake-build-debug")).unwrap();
         fs::create_dir_all(cpp.join("build")).unwrap();
-        fs::write(cpp.join("CMakeLists.txt"), b"cmake_minimum_required(VERSION 3.20)").unwrap();
+        fs::write(
+            cpp.join("CMakeLists.txt"),
+            b"cmake_minimum_required(VERSION 3.20)",
+        )
+        .unwrap();
         fs::write(cpp.join("cmake-build-debug").join("CMakeCache.txt"), b"# cache").unwrap();
         fs::write(cpp.join("build").join("manual.cpp"), b"// hand-written").unwrap();
 
@@ -1790,7 +3261,11 @@ mod tests {
         fs::create_dir_all(unity.join("Assets")).unwrap();
         fs::create_dir_all(unity.join("ProjectSettings")).unwrap();
         fs::create_dir_all(unity.join("Library")).unwrap();
-        fs::write(unity.join("ProjectSettings").join("ProjectVersion.txt"), b"2023.2").unwrap();
+        fs::write(
+            unity.join("ProjectSettings").join("ProjectVersion.txt"),
+            b"2023.2",
+        )
+        .unwrap();
         fs::write(unity.join("Library").join("artifact.bin"), vec![2u8; 4096]).unwrap();
 
         let godot = root.join("godot-game");
@@ -1809,9 +3284,15 @@ mod tests {
         let paths: HashSet<PathBuf> = scan.artifacts.iter().map(|a| a.path.clone()).collect();
         assert!(paths.contains(&normalize_display_path(&rust.join("target"))));
         assert!(paths.contains(&normalize_display_path(&py.join(".venv"))));
-        assert!(!paths.contains(&normalize_display_path(&py.join("venv"))), "bogus venv without pyvenv.cfg must be ignored");
+        assert!(
+            !paths.contains(&normalize_display_path(&py.join("venv"))),
+            "bogus venv without pyvenv.cfg must be ignored"
+        );
         assert!(paths.contains(&normalize_display_path(&cpp.join("cmake-build-debug"))));
-        assert!(!paths.contains(&normalize_display_path(&cpp.join("build"))), "non-git CMake build without CMakeCache.txt must be ignored");
+        assert!(
+            !paths.contains(&normalize_display_path(&cpp.join("build"))),
+            "non-git CMake build without CMakeCache.txt must be ignored"
+        );
         assert!(paths.contains(&normalize_display_path(&flutter.join(".dart_tool"))));
         assert!(paths.contains(&normalize_display_path(&php.join("vendor"))));
         assert!(paths.contains(&normalize_display_path(&swift.join(".build"))));
@@ -1828,7 +3309,12 @@ mod tests {
     fn groups_monorepo_artifacts_without_descending_or_double_counting() {
         let root = make_temp_workspace("monorepo");
         let web = root.join("web-app");
-        fs::create_dir_all(web.join("node_modules").join("nested-pkg").join("node_modules")).unwrap();
+        fs::create_dir_all(
+            web.join("node_modules")
+                .join("nested-pkg")
+                .join("node_modules"),
+        )
+        .unwrap();
         fs::create_dir_all(web.join(".next")).unwrap();
         fs::create_dir_all(web.join(".turbo")).unwrap();
         fs::write(web.join("package.json"), b"{}").unwrap();
@@ -1890,7 +3376,11 @@ mod tests {
         fs::write(proj_locked.join("package.json"), b"{}").unwrap();
         let locked_file = proj_locked.join("node_modules").join("busy.node");
         fs::write(&locked_file, vec![7u8; 512]).unwrap();
-        fs::write(proj_locked.join("node_modules").join("free.js"), vec![8u8; 1024]).unwrap();
+        fs::write(
+            proj_locked.join("node_modules").join("free.js"),
+            vec![8u8; 1024],
+        )
+        .unwrap();
         let junc = proj_locked.join("node_modules").join("ext_link");
         make_junction(&junc, &external);
 
@@ -1913,7 +3403,11 @@ mod tests {
             .iter()
             .find(|p| p.name == "old-rust")
             .unwrap();
-        assert!(old_proj.stale_days >= 44, "expected stale_days >= 44, got {}", old_proj.stale_days);
+        assert!(
+            old_proj.stale_days >= 44,
+            "expected stale_days >= 44, got {}",
+            old_proj.stale_days
+        );
 
         let purge_res = purge_with_progress(
             &root,
@@ -1925,7 +3419,10 @@ mod tests {
         assert!(!purge_res.cancelled);
         assert_eq!(purge_res.mode, PurgeMode::Permanent);
         assert!(!proj_clean.join("target").exists());
-        assert_eq!(purge_res.purged_paths, vec![normalize_display_path(&proj_clean.join("target"))]);
+        assert_eq!(
+            purge_res.purged_paths,
+            vec![normalize_display_path(&proj_clean.join("target"))]
+        );
         assert_eq!(purge_res.freed_bytes, 4096 + 1024);
         assert!(purge_res
             .skipped
@@ -1948,8 +3445,305 @@ mod tests {
         assert!(validate_root(Path::new(r"C:\")).is_err());
         assert!(validate_root(Path::new(r"C:\Windows")).is_err());
         assert!(validate_root(Path::new(r"C:\__missing_lumina_project_root__")).is_err());
+        assert!(validate_scan_root(Path::new(r"C:\Windows")).is_err());
         for root in discover_default_roots() {
-            assert!(validate_root(&root).is_ok(), "invalid default root {}", root.display());
+            assert!(
+                validate_root(&root).is_ok(),
+                "invalid default root {}",
+                root.display()
+            );
         }
+        for drive in discover_fixed_drives() {
+            assert!(
+                validate_scan_root(&drive).is_ok(),
+                "fixed drive should be scan-valid: {}",
+                drive.display()
+            );
+            assert!(is_wide_scan_root(&drive));
+        }
+    }
+
+    fn build_synthetic_index(
+        version: u32,
+        entries: &[(&str, u16, Option<u16>)],
+        extensions: &[(&[u8; 4], &[u8])],
+    ) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"DIRC");
+        buf.extend_from_slice(&version.to_be_bytes());
+        buf.extend_from_slice(&(entries.len() as u32).to_be_bytes());
+        for &(name, flags, ext_flags) in entries {
+            let start = buf.len();
+            buf.extend_from_slice(&[0u8; 60]); // stat + 20-byte SHA-1
+            let name_len_bits = (name.len().min(0x0FFF)) as u16;
+            let combined_flags = (flags & !0x0FFF) | name_len_bits;
+            buf.extend_from_slice(&combined_flags.to_be_bytes());
+            if let Some(ef) = ext_flags {
+                buf.extend_from_slice(&ef.to_be_bytes());
+            }
+            buf.extend_from_slice(name.as_bytes());
+            buf.push(0);
+            while !(buf.len() - start).is_multiple_of(8) {
+                buf.push(0);
+            }
+        }
+        for &(sig, body) in extensions {
+            buf.extend_from_slice(sig);
+            buf.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            buf.extend_from_slice(body);
+        }
+        buf.extend_from_slice(&[0xAAu8; 20]); // trailing SHA-1 checksum
+        buf
+    }
+
+    #[test]
+    fn native_git_index_parser_handles_v2_v3_and_rejects_ambiguous_formats() {
+        // Valid v2 with TREE extension + mixed-case Windows path
+        let v2 = build_synthetic_index(
+            2,
+            &[("Cargo.toml", 0, None), ("Sub/Target/kept.bin", 0, None)],
+            &[(b"TREE", &[1, 2, 3, 4])],
+        );
+        let parsed = parse_git_index_v2_v3(&v2).expect("valid v2 index");
+        assert!(index_contains_prefix(&parsed, "sub/target"));
+        assert!(!index_contains_prefix(&parsed, "target"));
+
+        // Valid v3 with skip-worktree extended flag (0x4000)
+        let v3 = build_synthetic_index(3, &[("src/main.rs", 0x4000, Some(0x4000))], &[]);
+        let parsed_v3 = parse_git_index_v2_v3(&v3).expect("valid v3 index");
+        assert!(index_contains_prefix(&parsed_v3, "src"));
+
+        // Must conservatively reject:
+        // 1. Version 4
+        let v4 = build_synthetic_index(4, &[("a.txt", 0, None)], &[]);
+        assert!(parse_git_index_v2_v3(&v4).is_none());
+        // 2. Split-index (`link` extension)
+        let split = build_synthetic_index(2, &[("a.txt", 0, None)], &[(b"link", &[0; 20])]);
+        assert!(parse_git_index_v2_v3(&split).is_none());
+        // 3. Sparse directory index (`sdir` extension)
+        let sparse = build_synthetic_index(2, &[("a.txt", 0, None)], &[(b"sdir", &[])]);
+        assert!(parse_git_index_v2_v3(&sparse).is_none());
+        // 4. Unknown v3 extended flag bit
+        let bad_ext_flag = build_synthetic_index(3, &[("a.txt", 0x4000, Some(0x0001))], &[]);
+        assert!(parse_git_index_v2_v3(&bad_ext_flag).is_none());
+        // 5. Unknown mandatory extension (uppercase)
+        let bad_mand_ext = build_synthetic_index(2, &[("a.txt", 0, None)], &[(b"XXXX", &[1, 2])]);
+        assert!(parse_git_index_v2_v3(&bad_mand_ext).is_none());
+        // 6. Truncated buffer / corrupt magic
+        assert!(parse_git_index_v2_v3(&v2[..v2.len() - 5]).is_none());
+        let mut bad_magic = v2.clone();
+        bad_magic[0] = b'X';
+        assert!(parse_git_index_v2_v3(&bad_magic).is_none());
+    }
+
+    #[test]
+    fn native_git_index_and_batched_ignore_match_real_git_repo() {
+        let Some(git) = installed_git() else {
+            return;
+        };
+        let root = make_temp_workspace("git_native");
+        let run_git = |args: &[&str]| {
+            let status = crate::backend::tools::hidden_program(git)
+                .current_dir(&root)
+                .args(args)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {:?} failed", args);
+        };
+
+        fs::create_dir_all(root.join("pkg-a").join("target")).unwrap();
+        fs::create_dir_all(root.join("pkg-b").join("target")).unwrap();
+        fs::create_dir_all(root.join("web").join("dist")).unwrap();
+        fs::create_dir_all(root.join("web").join("build")).unwrap();
+        fs::create_dir_all(root.join("web").join("out")).unwrap();
+
+        fs::write(root.join("pkg-a").join("Cargo.toml"), b"[package]\nname=\"a\"").unwrap();
+        fs::write(root.join("pkg-a").join("target").join("untracked.o"), vec![1u8; 512]).unwrap();
+
+        fs::write(root.join("pkg-b").join("Cargo.toml"), b"[package]\nname=\"b\"").unwrap();
+        fs::write(root.join("pkg-b").join("target").join("tracked.o"), vec![2u8; 512]).unwrap();
+
+        fs::write(root.join("web").join("package.json"), b"{}").unwrap();
+        fs::write(root.join("web").join("dist").join("app.js"), vec![3u8; 1024]).unwrap();
+        fs::write(root.join("web").join("build").join("manual.js"), vec![4u8; 1024]).unwrap();
+        fs::write(root.join("web").join("out").join("keep.js"), vec![5u8; 1024]).unwrap();
+        // Ignore `web/dist/` cleanly; ignore `web/out/` EXCEPT `!web/out/keep.js` -> `out` must NOT be purged!
+        fs::write(
+            root.join(".gitignore"),
+            b"web/dist/\nweb/out/*\n!web/out/keep.js\n",
+        )
+        .unwrap();
+
+        run_git(&["init", "--quiet"]);
+        run_git(&["add", "--force", "pkg-a/Cargo.toml", "pkg-b/target/tracked.o"]);
+
+        // Native `.git/index` parser must succeed on real Git repo!
+        let parsed = try_load_native_git_index(&root).expect("real git index should parse natively");
+        assert!(index_contains_prefix(&parsed, "pkg-b/target"));
+        assert!(!index_contains_prefix(&parsed, "pkg-a/target"));
+
+        let cancel = AtomicBool::new(false);
+        let out = scan_streaming(&root, &cancel, |_| {}).unwrap();
+        let paths: HashSet<PathBuf> = out.scan.artifacts.iter().map(|a| a.path.clone()).collect();
+        assert!(paths.contains(&normalize_display_path(&root.join("pkg-a").join("target"))));
+        assert!(!paths.contains(&normalize_display_path(&root.join("pkg-b").join("target"))));
+        assert!(paths.contains(&normalize_display_path(&root.join("web").join("dist"))));
+        assert!(!paths.contains(&normalize_display_path(&root.join("web").join("build"))));
+        assert!(!paths.contains(&normalize_display_path(&root.join("web").join("out"))));
+        assert!(out.stats.git_native_checks >= 4);
+        // Batched check-ignore + ls-files --others = at most 2 CLI calls total for all 3 ignore candidates!
+        assert!(out.stats.git_cli_calls <= 2);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parallel_win32_sizer_skips_junctions_and_measures_exact_bytes() {
+        let root = make_temp_workspace("sizer");
+        let external = make_temp_workspace("sizer_ext");
+        fs::write(external.join("huge.bin"), vec![9u8; 50_000]).unwrap();
+
+        fs::create_dir_all(root.join("a").join("nested")).unwrap();
+        fs::create_dir_all(root.join("b")).unwrap();
+        fs::write(root.join("root.txt"), vec![1u8; 100]).unwrap();
+        fs::write(root.join("a").join("one.bin"), vec![2u8; 250]).unwrap();
+        fs::write(root.join("a").join("nested").join("two.bin"), vec![3u8; 750]).unwrap();
+        fs::write(root.join("b").join("three.bin"), vec![4u8; 400]).unwrap();
+        let junc = root.join("b").join("ext_junc");
+        make_junction(&junc, &external);
+
+        let cancel = AtomicBool::new(false);
+        let (bytes, files) = measure_dir_tree_fast(&root, &cancel);
+        assert_eq!(bytes, 100 + 250 + 750 + 400);
+        assert_eq!(files, 4);
+
+        let _ = fs::remove_dir(&junc);
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&external);
+    }
+
+    #[test]
+    fn mft_in_memory_discovery_finds_projects_prunes_os_and_aggregates_exact_sizes() {
+        let rec = |id, parent, name: &str, size, is_dir| MftRecordSummary {
+            record_id: id,
+            parent_id: parent,
+            name: name.to_owned(),
+            size_bytes: size,
+            allocated_bytes: size,
+            modified_unix: 1_700_000_000,
+            is_dir,
+        };
+
+        let records = vec![
+            // E:\Windows\target (must be pruned!)
+            rec(100, NTFS_ROOT_RECORD_ID, "Windows", 0, true),
+            rec(101, 100, "Cargo.toml", 10, false),
+            rec(102, 100, "target", 0, true),
+            rec(103, 102, "sys.dll", 9999, false),
+            // E:\Projects\my-rust\Cargo.toml + target\debug\app.exe
+            rec(200, NTFS_ROOT_RECORD_ID, "Projects", 0, true),
+            rec(201, 200, "my-rust", 0, true),
+            rec(202, 201, "Cargo.toml", 42, false),
+            rec(203, 201, "target", 0, true),
+            rec(204, 203, "debug", 0, true),
+            rec(205, 204, "app.exe", 12_345, false),
+            rec(206, 204, "app.pdb", 5_432, false),
+            // E:\Projects\web\package.json + node_modules\nested\node_modules\x.js (no double count!)
+            rec(300, 200, "web", 0, true),
+            rec(301, 300, "package.json", 20, false),
+            rec(302, 300, "node_modules", 0, true),
+            rec(303, 302, "nested", 0, true),
+            rec(304, 303, "package.json", 20, false),
+            rec(305, 303, "node_modules", 0, true),
+            rec(306, 305, "x.js", 4_000, false),
+        ];
+
+        let cancel = AtomicBool::new(false);
+        let res =
+            discover_from_mft_records('E', &[PathBuf::from(r"E:\")], records, &cancel).unwrap();
+        assert!(res.unmatched_roots.is_empty());
+        assert_eq!(res.candidates.len(), 2);
+
+        let rust_cand = res
+            .candidates
+            .iter()
+            .find(|c| c.artifact_path == Path::new(r"E:\Projects\my-rust\target"))
+            .expect("rust target found");
+        assert_eq!(rust_cand.mft_size, Some((12_345 + 5_432, 2)));
+
+        let web_cand = res
+            .candidates
+            .iter()
+            .find(|c| c.artifact_path == Path::new(r"E:\Projects\web\node_modules"))
+            .expect("web node_modules found");
+        assert_eq!(web_cand.mft_size, Some((4_000 + 20, 2)));
+    }
+
+    #[test]
+    fn multi_root_streaming_deduplicates_emits_live_artifacts_and_purges_across_roots() {
+        let root_a = make_temp_workspace("multi_a");
+        let root_b = make_temp_workspace("multi_b");
+
+        let rust_a = root_a.join("crate-a");
+        fs::create_dir_all(rust_a.join("target")).unwrap();
+        fs::write(rust_a.join("Cargo.toml"), b"[package]\nname=\"a\"").unwrap();
+        fs::write(rust_a.join("target").join("a.bin"), vec![1u8; 2048]).unwrap();
+
+        let node_b = root_b.join("app-b");
+        fs::create_dir_all(node_b.join("node_modules")).unwrap();
+        fs::write(node_b.join("package.json"), b"{}").unwrap();
+        fs::write(node_b.join("node_modules").join("b.js"), vec![2u8; 4096]).unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let streamed_paths: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+        let progress_events = AtomicUsize::new(0);
+
+        // Pass `root_a`, overlapping child `rust_a`, and `root_b` -> must deduplicate cleanly!
+        let output = scan_roots_streaming(
+            &[root_a.clone(), rust_a.clone(), root_b.clone()],
+            &cancel,
+            |ev| match ev {
+                ProjectScanStreamEvent::Progress(p) => {
+                    assert!(!p.engine.label().is_empty());
+                    let _ = p.files_scanned;
+                    progress_events.fetch_add(1, Ordering::Relaxed);
+                }
+                ProjectScanStreamEvent::Artifact(art) => {
+                    streamed_paths.lock().unwrap().push(art.path);
+                }
+            },
+        )
+        .unwrap();
+
+        assert_eq!(output.roots.len(), 2, "overlapping child root should dedup");
+        assert_eq!(output.scan.artifacts.len(), 2);
+        assert_eq!(output.scan.total_bytes, 2048 + 4096);
+        assert!(output.stats.dirs_visited >= 2);
+        assert!(output.stats.files_scanned >= 4);
+        assert!(progress_events.load(Ordering::Relaxed) >= 2);
+
+        let streamed = streamed_paths.into_inner().unwrap();
+        assert_eq!(streamed.len(), 2);
+        let streamed_set: HashSet<PathBuf> = streamed.into_iter().collect();
+        assert!(streamed_set.contains(&normalize_display_path(&rust_a.join("target"))));
+        assert!(streamed_set.contains(&normalize_display_path(&node_b.join("node_modules"))));
+
+        // Purge artifacts from BOTH roots using `purge_multi_root_with_progress`.
+        let purge = purge_multi_root_with_progress(
+            &output.roots,
+            vec![rust_a.join("target"), node_b.join("node_modules")],
+            PurgeMode::Permanent,
+            &cancel,
+            |_| {},
+        );
+        assert!(!purge.cancelled);
+        assert_eq!(purge.purged_paths.len(), 2);
+        assert_eq!(purge.freed_bytes, 2048 + 4096);
+        assert!(purge.skipped.is_empty());
+
+        let _ = fs::remove_dir_all(&root_a);
+        let _ = fs::remove_dir_all(&root_b);
     }
 }

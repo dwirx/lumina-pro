@@ -1,5 +1,6 @@
 use egui::{
-    pos2, vec2, Align, Layout, Rect, RichText, ScrollArea, Sense, Stroke, Ui, UiBuilder,
+    pos2, vec2, Align, Color32, Layout, Rect, RichText, ScrollArea, Sense, Shape, Stroke, Ui,
+    UiBuilder,
 };
 
 use crate::backend::apps::IconSource;
@@ -11,6 +12,95 @@ use super::{rate, theme, DOWN, UP};
 const ROW_HEIGHT: f32 = 44.0;
 const HEADER_HEIGHT: f32 = 32.0;
 const CELL_PADDING: f32 = 12.0;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum ProcessSortColumn {
+    Application,
+    #[default]
+    DownloadRate,
+    UploadRate,
+    Downloaded,
+    Uploaded,
+}
+
+impl ProcessSortColumn {
+    const ALL: [Self; 5] = [
+        Self::Application,
+        Self::DownloadRate,
+        Self::UploadRate,
+        Self::Downloaded,
+        Self::Uploaded,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Application => "Application",
+            Self::DownloadRate => "Download/s",
+            Self::UploadRate => "Upload/s",
+            Self::Downloaded => "Downloaded",
+            Self::Uploaded => "Uploaded",
+        }
+    }
+
+    fn default_descending(self) -> bool {
+        !matches!(self, Self::Application)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ProcessSort {
+    pub(super) column: ProcessSortColumn,
+    pub(super) descending: bool,
+}
+
+impl Default for ProcessSort {
+    fn default() -> Self {
+        Self {
+            column: ProcessSortColumn::DownloadRate,
+            descending: true,
+        }
+    }
+}
+
+impl ProcessSort {
+    pub(super) fn toggle(&mut self, column: ProcessSortColumn) {
+        if self.column == column {
+            self.descending = !self.descending;
+        } else {
+            self.column = column;
+            self.descending = column.default_descending();
+        }
+    }
+
+    pub(super) fn compare(self, a: &ProcessRow, b: &ProcessRow) -> std::cmp::Ordering {
+        let primary = match self.column {
+            ProcessSortColumn::Application => {
+                a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase())
+            }
+            ProcessSortColumn::DownloadRate => a.rate.down.cmp(&b.rate.down),
+            ProcessSortColumn::UploadRate => a.rate.up.cmp(&b.rate.up),
+            ProcessSortColumn::Downloaded => a.captured.down.cmp(&b.captured.down),
+            ProcessSortColumn::Uploaded => a.captured.up.cmp(&b.captured.up),
+        };
+        let ordered = if self.descending {
+            primary.reverse()
+        } else {
+            primary
+        };
+        ordered
+            .then_with(|| {
+                let a_total = a.rate.down.saturating_add(a.rate.up);
+                let b_total = b.rate.down.saturating_add(b.rate.up);
+                b_total.cmp(&a_total)
+            })
+            .then_with(|| {
+                let a_cap = a.captured.down.saturating_add(a.captured.up);
+                let b_cap = b.captured.down.saturating_add(b.captured.up);
+                b_cap.cmp(&a_cap)
+            })
+            .then_with(|| a.pid.cmp(&b.pid))
+    }
+}
 
 struct Columns {
     width: f32,
@@ -36,14 +126,16 @@ impl Columns {
         }
     }
 
+    fn raw_cell(&self, row: Rect, index: usize) -> Rect {
+        let left = row.left() + self.edge(index);
+        let right = (row.left() + self.edge(index + 1)).max(left);
+        Rect::from_min_max(pos2(left, row.top()), pos2(right, row.bottom()))
+    }
+
     fn cell(&self, row: Rect, index: usize) -> Rect {
-        Rect::from_min_max(
-            pos2(row.left() + self.edge(index) + CELL_PADDING, row.top()),
-            pos2(
-                row.left() + self.edge(index + 1) - CELL_PADDING,
-                row.bottom(),
-            ),
-        )
+        let left = row.left() + self.edge(index) + CELL_PADDING;
+        let right = (row.left() + self.edge(index + 1) - CELL_PADDING).max(left);
+        Rect::from_min_max(pos2(left, row.top()), pos2(right, row.bottom()))
     }
 
     fn divide_rates_and_totals(&self, ui: &Ui, band: Rect) {
@@ -55,11 +147,22 @@ impl Columns {
     }
 }
 
+#[cfg(test)]
 pub(super) fn show_process_table(
     ui: &mut Ui,
     rows: &[&ProcessRow],
     running: bool,
     footer_height: f32,
+) {
+    show_process_table_sortable(ui, rows, running, footer_height, None);
+}
+
+pub(super) fn show_process_table_sortable(
+    ui: &mut Ui,
+    rows: &[&ProcessRow],
+    running: bool,
+    footer_height: f32,
+    sort: Option<&mut ProcessSort>,
 ) {
     // The same geometry is used for the header and every virtual row. The
     // dedicated scrollbar gutter is outside the last column, even on hover.
@@ -70,7 +173,7 @@ pub(super) fn show_process_table(
         let columns = Columns::new((ui.available_width() - gutter).max(0.0));
         let (header, _) =
             ui.allocate_exact_size(vec2(columns.width, HEADER_HEIGHT), Sense::hover());
-        show_header(ui, header, &columns);
+        show_header(ui, header, &columns, sort);
         ui.add_space(2.0);
         let height = (ui.available_height() - footer_height).max(0.0);
         ScrollArea::vertical()
@@ -81,6 +184,9 @@ pub(super) fn show_process_table(
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
             .show_rows(ui, ROW_HEIGHT, rows.len(), |ui, range| {
                 for index in range {
+                    let Some(row) = rows.get(index) else {
+                        continue;
+                    };
                     let (rect, response) =
                         ui.allocate_exact_size(vec2(columns.width, ROW_HEIGHT), Sense::hover());
                     let fill = if response.hovered() {
@@ -97,37 +203,95 @@ pub(super) fn show_process_table(
                         Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
                     );
                     columns.divide_rates_and_totals(ui, rect);
-                    show_row(ui, rect, &columns, rows[index], running);
+                    show_row(ui, rect, &columns, row, running);
                 }
             });
     });
 }
 
-fn show_header(ui: &mut Ui, rect: Rect, columns: &Columns) {
+fn show_header(
+    ui: &mut Ui,
+    rect: Rect,
+    columns: &Columns,
+    mut sort: Option<&mut ProcessSort>,
+) {
     ui.painter().rect_filled(rect, 7.0, theme::CONTROL_BG);
     columns.divide_rates_and_totals(ui, rect);
-    for (index, text) in [
-        "Application",
-        "Download/s",
-        "Upload/s",
-        "Downloaded",
-        "Uploaded",
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let color = match index {
-            1 => DOWN,
-            2 => UP,
+    for (index, column) in ProcessSortColumn::ALL.into_iter().enumerate() {
+        let color = match column {
+            ProcessSortColumn::DownloadRate => DOWN,
+            ProcessSortColumn::UploadRate => UP,
             _ => theme::TEXT_SECONDARY,
         };
-        cell_label(
+        let raw = columns.raw_cell(rect, index);
+        let cell_rect = columns.cell(rect, index);
+        let is_active = sort.as_ref().is_some_and(|s| s.column == column);
+
+        if let Some(active_sort) = sort.as_deref_mut() {
+            let interact = ui.interact(raw, ui.id().with(("net-proc-col", index)), Sense::click());
+            if interact.hovered() {
+                ui.painter()
+                    .rect_filled(raw.shrink(1.0), 5.0, theme::CONTROL_BG_HOVER);
+            }
+            if interact.clicked() {
+                active_sort.toggle(column);
+            }
+            let _ = interact.on_hover_ui(|ui| {
+                ui.label(
+                    RichText::new(format!("Sort by {}", column.label()))
+                        .size(11.0)
+                        .color(theme::TEXT_SECONDARY),
+                );
+            });
+        }
+
+        let label_resp = cell_label(
             ui,
-            columns.cell(rect, index),
-            RichText::new(text).size(11.0).strong().color(color),
+            cell_rect,
+            RichText::new(column.label()).size(11.0).strong().color(color),
             index != 0,
         );
+
+        // Draw a crisp vector sort triangle without altering label text or right-edge alignment.
+        if is_active {
+            if let Some(active_sort) = sort.as_ref() {
+                let arrow_center = if index == 0 {
+                    pos2(
+                        (label_resp.rect.right() + 7.0).min(cell_rect.right() - 3.0),
+                        rect.center().y,
+                    )
+                } else {
+                    pos2(
+                        (label_resp.rect.left() - 7.0).max(cell_rect.left() + 3.0),
+                        rect.center().y,
+                    )
+                };
+                draw_sort_arrow(ui.painter(), arrow_center, active_sort.descending, color);
+                ui.painter().hline(
+                    (raw.left() + 6.0)..=(raw.right() - 6.0),
+                    rect.bottom() - 1.0,
+                    Stroke::new(1.5_f32, color.gamma_multiply(0.7)),
+                );
+            }
+        }
     }
+}
+
+fn draw_sort_arrow(painter: &egui::Painter, center: egui::Pos2, descending: bool, color: Color32) {
+    let points = if descending {
+        vec![
+            pos2(center.x - 3.0, center.y - 1.5),
+            pos2(center.x + 3.0, center.y - 1.5),
+            pos2(center.x, center.y + 2.5),
+        ]
+    } else {
+        vec![
+            pos2(center.x - 3.0, center.y + 1.5),
+            pos2(center.x + 3.0, center.y + 1.5),
+            pos2(center.x, center.y - 2.5),
+        ]
+    };
+    painter.add(Shape::convex_polygon(points, color, Stroke::NONE));
 }
 
 fn show_row(ui: &mut Ui, rect: Rect, columns: &Columns, row: &ProcessRow, running: bool) {
@@ -151,7 +315,9 @@ fn show_row(ui: &mut Ui, rect: Rect, columns: &Columns, row: &ProcessRow, runnin
             RichText::new(&value).size(11.5).monospace().color(color),
             true,
         )
-        .on_hover_text(value);
+        .on_hover_ui(|ui| {
+            ui.label(RichText::new(&value).monospace().size(11.5));
+        });
     }
 }
 
@@ -164,7 +330,8 @@ fn show_identity(ui: &mut Ui, rect: Rect, row: &ProcessRow) {
         .map(|path| IconSource::File(path.clone(), 0));
     super::super::app_icons::paint(ui, tile.shrink(2.0), &row.name, source.as_ref());
 
-    let label_rect = Rect::from_min_max(pos2(tile.right() + 9.0, rect.top()), rect.right_bottom());
+    let label_left = (tile.right() + 9.0).min(rect.right());
+    let label_rect = Rect::from_min_max(pos2(label_left, rect.top()), rect.right_bottom());
     let mut labels = ui.new_child(
         UiBuilder::new()
             .max_rect(label_rect)
@@ -172,10 +339,6 @@ fn show_identity(ui: &mut Ui, rect: Rect, row: &ProcessRow) {
     );
     labels.set_clip_rect(ui.clip_rect().intersect(label_rect));
     labels.spacing_mut().item_spacing.y = 1.0;
-    let tooltip = row
-        .executable
-        .as_ref()
-        .map_or_else(|| row.name.clone(), |path| path.display().to_string());
     labels
         .add(
             egui::Label::new(
@@ -187,7 +350,13 @@ fn show_identity(ui: &mut Ui, rect: Rect, row: &ProcessRow) {
             .truncate()
             .selectable(false),
         )
-        .on_hover_text(tooltip);
+        .on_hover_ui(|ui| {
+            if let Some(path) = &row.executable {
+                ui.label(RichText::new(path.display().to_string()).size(11.0));
+            } else {
+                ui.label(RichText::new(&row.name).size(11.0));
+            }
+        });
     labels.label(
         RichText::new(format!("PID {}", row.pid))
             .size(10.5)

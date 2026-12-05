@@ -4,6 +4,31 @@ All notable changes to **Lumina Pro (`lumina-pro`)** are documented in this file
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0-beta.14] - 2026-12-06
+
+### Added
+
+- **Ultra-Fast Project Purge Scanner**:
+  - Added a hybrid **NTFS `$MFT` + Parallel Win32 `FindFirstFileExW`** scanning engine: elevated NTFS wide/drive/multi-workspace scans read directly from `$MFT` with a cycle-safe O(N) directory arena and bottom-up subtree sizing, seamlessly falling back to work-stealing `rayon` + `FindFirstFileExW(FindExInfoBasic, FIND_FIRST_EX_LARGE_FETCH)` discovery and zero-filename-allocation parallel tree sizing while pruning OS/system/cache trees and enforcing full reparse-point, manifest, and git safety.
+  - Added a strict native Rust `.git/index` v2/v3 parser (`DIRC` header, 20-byte SHA-1 layout, v3 extended flags, extension/worktree/SHA-256 validation) for `<1ms` zero-subprocess tracked-file checks, with conservative fallback to repo-batched `git ls-files -z` and chunked `git check-ignore -z --stdin` + unignored verification.
+  - Added **live streaming results** (`scan_streaming` / `scan_roots_streaming`), one-click **Scan All Workspaces**, fixed local drive chips (`C:\`, `D:\`, …), multi-root verified purging, scan engine & speed telemetry (`NTFS MFT` / `Win32 Parallel`, duration, dirs/files scanned, throughput), and an inline Admin MFT tip when running non-elevated on wide scans.
+- **Native Optimize Engine & Diagnostics Dashboard**:
+  - Added a live **System Diagnostics** strip (`optimize::diagnose()`) showing physical memory usage, uptime with pending-reboot detection, active Windows power plan, and privilege status.
+  - Added safe current-user **Idle RAM Trim** (`K32EmptyWorkingSet`, reporting reclaimed bytes while skipping critical/system/other-session processes), elevated **ARP Neighbor Cache Flush** (`netsh`), Quick Optimize presets, live step progress (`StepProgress`) with elapsed timer and cancellation, and a detailed copyable Results Report.
+- **Interactive Charts & Sortable Network Table**:
+  - Upgraded **Status**, **Charging**, and **Network** charts with smooth nice-step ceilings, horizontal gridlines, gradient area fills, live endpoint dots, rounded-top grouped history bars, interactive hover crosshairs with rich exact-value tooltips, inline 30s live Download/Upload sparklines, and Speed Test metric bars.
+  - Added clickable 5-column sorting with vector sort indicators to the virtualized per-app Network Process Table.
+
+### Changed
+
+- **Zero-PowerShell Optimize Backend**: Replaced PowerShell spawns in Optimize with native Win32/registry/COM implementations for startup preview and removal (with `blake3`-verified backups and UTF-16LE `.reg` exports), `dnsapi.dll` `DnsFlushResolverCache` (with `ipconfig` fallback), and native Start menu / Search shell restarts (`ProcessIdToSessionId` + `EqualSid` + `SystemApps` verification).
+- **UI & Backend Frame Performance**: Added atomic `NetworkMonitor::generation()` and `charging::Monitor::revision()` change counters + cached `ChartModel` / `CachedAppView` / process-list caches so hover and idle frames skip mutex locks, snapshot clones, and per-frame string allocations; switched `ProcessTraffic::sample()` to incremental PID refreshes; reused `gpu_usage()` PDH buffers with headroom (halving steady-state syscalls); and removed redundant tray animation locks, UTF-16 re-encoding, and 0ms/static-toast wakeup loops.
+
+### Fixed
+
+- **Graph Accuracy & Stability**: Fixed Network live-chart timer-jitter 0-gaps (fixed-deadline 1s ticker + nearest-second binning + `u128` bin indexing), Status GPU chart dropouts (`PDH_MORE_DATA` buffer retries), fake 100x Status Network rate spikes on rapid tab/mode switches (`[0.05s, 15.0s]` window guard + baseline preservation), and NaN/Inf/negative watt or zero-division edge cases across Charging, Status, and Network charts.
+- **Tab & Dialog Responsiveness**: Preserved Status history across quick tab switches, added immediate UI repaints on Charging backup dialog completion, and added poison-safe mutex recovery in the status tray.
+
 ## [0.2.0-beta.13] - 2026-12-05
 
 ### Added

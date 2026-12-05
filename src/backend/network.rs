@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -93,6 +93,7 @@ pub struct NetworkMonitor {
     stop: mpsc::Sender<()>,
     worker: Option<thread::JoinHandle<()>>,
     visible: Arc<AtomicBool>,
+    generation: Arc<AtomicU64>,
     state: Arc<Mutex<State>>,
 }
 
@@ -101,21 +102,31 @@ impl NetworkMonitor {
         let (stop, receiver) = mpsc::channel();
         let state = Arc::new(Mutex::new(State::default()));
         let visible = Arc::new(AtomicBool::new(false));
+        let generation = Arc::new(AtomicU64::new(0));
         let worker = {
             let state = Arc::clone(&state);
             let visible = Arc::clone(&visible);
-            thread::spawn(move || sample_loop(receiver, &state, &visible, &ctx))
+            let generation = Arc::clone(&generation);
+            thread::spawn(move || sample_loop(receiver, &state, &visible, &generation, &ctx))
         };
         Self {
             stop,
             worker: Some(worker),
             visible,
+            generation,
             state,
         }
     }
 
     pub fn set_visible(&self, visible: bool) {
         self.visible.store(visible, Ordering::Relaxed);
+    }
+
+    /// Monotonically increasing counter bumped whenever new network data is sampled.
+    /// UI panels can compare this against their last rendered generation to skip redundant
+    /// mutex locks and history recomputation on unchanged frames.
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
     }
 
     #[cfg(test)]
@@ -125,6 +136,7 @@ impl NetworkMonitor {
             stop,
             worker: None,
             visible: Arc::new(AtomicBool::new(false)),
+            generation: Arc::new(AtomicU64::new(1)),
             state: Arc::new(Mutex::new(State {
                 interface: "Ethernet".into(),
                 rate: Some(traffic),
@@ -178,7 +190,8 @@ impl NetworkMonitor {
                 continue;
             }
             totals.add(sample.traffic, sample.seconds);
-            let index = ((sample.minute - start) * count as u64 / minutes) as usize;
+            let index =
+                ((sample.minute - start) as u128 * count as u128 / minutes as u128) as usize;
             if let Some(bin) = bins.get_mut(index) {
                 bin.add(sample.traffic, sample.seconds);
             }
@@ -196,7 +209,9 @@ fn recent_history(samples: &VecDeque<(Instant, HistoryBand)>, now: Instant) -> H
     let mut bins = vec![HistoryBand::default(); LIVE_HISTORY_SECONDS as usize];
     let mut totals = HistoryBand::default();
     for (sampled_at, sample) in samples {
-        let age = now.saturating_duration_since(*sampled_at).as_secs();
+        // Round to the nearest second so slight timer jitter (~1.01s / ~0.99s) does not skip
+        // integer slots and create artificial zero gaps in the live chart.
+        let age = now.saturating_duration_since(*sampled_at).as_secs_f64().round() as u64;
         if age < LIVE_HISTORY_SECONDS {
             let slot = (LIVE_HISTORY_SECONDS - 1 - age) as usize;
             bins[slot].add(sample.traffic, sample.monitored_seconds);
@@ -227,29 +242,40 @@ fn sample_loop(
     stop: mpsc::Receiver<()>,
     state: &Mutex<State>,
     visible: &AtomicBool,
+    generation: &AtomicU64,
     ctx: &egui::Context,
 ) {
     let mut store = match HistoryStore::open() {
         Ok((store, history)) => {
             state.lock().unwrap_or_else(|e| e.into_inner()).history = history;
+            generation.fetch_add(1, Ordering::Release);
             Some(store)
         }
         Err(error) => {
             state.lock().unwrap_or_else(|e| e.into_inner()).storage_error =
                 Some(format!("History storage unavailable: {error}"));
+            generation.fetch_add(1, Ordering::Release);
             None
         }
     };
     #[cfg(windows)]
     let mut previous = NetworkSample::read();
+    // Fixed-deadline 1s ticker avoids cumulative wake-up drift that previously skipped live slots.
+    let mut next_tick = Instant::now() + Duration::from_secs(1);
     loop {
+        let wait = next_tick.saturating_duration_since(Instant::now());
         if !matches!(
-            stop.recv_timeout(Duration::from_secs(1)),
+            stop.recv_timeout(wait),
             Err(mpsc::RecvTimeoutError::Timeout)
         ) {
             let current = state.lock().unwrap_or_else(|e| e.into_inner()).current;
             persist(&mut store, state, current);
             break;
+        }
+        let tick_now = Instant::now();
+        next_tick += Duration::from_secs(1);
+        if tick_now.saturating_duration_since(next_tick) >= Duration::from_secs(2) {
+            next_tick = tick_now + Duration::from_secs(1);
         }
         #[cfg(windows)]
         let (interface, bytes) = {
@@ -274,7 +300,8 @@ fn sample_loop(
             state.interface = interface;
             state.rate = None;
             while state.recent.front().is_some_and(|(time, _)| {
-                sampled_at.saturating_duration_since(*time).as_secs() >= LIVE_HISTORY_SECONDS
+                sampled_at.saturating_duration_since(*time).as_secs_f64().round() as u64
+                    >= LIVE_HISTORY_SECONDS
             }) {
                 state.recent.pop_front();
             }
@@ -315,7 +342,9 @@ fn sample_loop(
                     state.history.pop_back();
                 }
             }
-            if let Some((down, up, seconds)) = bytes.filter(|(_, _, seconds)| *seconds <= 5.0) {
+            if let Some((down, up, seconds)) =
+                bytes.filter(|(_, _, seconds)| seconds.is_finite() && (0.05..=5.0).contains(seconds))
+            {
                 state.rate = Some(Traffic {
                     down: (down as f64 / seconds).round() as u64,
                     up: (up as f64 / seconds).round() as u64,
@@ -334,6 +363,7 @@ fn sample_loop(
             }
             finished
         };
+        generation.fetch_add(1, Ordering::Release);
         persist(&mut store, state, finished);
         if visible.load(Ordering::Relaxed) {
             ctx.request_repaint();
@@ -532,5 +562,30 @@ mod tests {
         // Includes the -10m sample (500) + current sample (150), excludes -120m (999).
         assert_eq!(view.totals.traffic.down, 500);
         assert_eq!(view.totals.traffic.up, 150);
+        assert_eq!(monitor.generation(), 1);
+    }
+
+    #[test]
+    fn live_history_handles_subsecond_timer_jitter_without_fake_gaps() {
+        let base = Instant::now();
+        let now = base + Duration::from_secs(10);
+        let reading = |down| HistoryBand {
+            traffic: Traffic { down, up: 0 },
+            monitored_seconds: 1.0,
+        };
+        // Slight OS timer jitter: 2.02s, 0.98s, and 0.01s ago should map cleanly to slots 57, 58, 59
+        // without creating artificial empty slots between consecutive 1s samples.
+        let history = recent_history(
+            &VecDeque::from([
+                (now - Duration::from_millis(2020), reading(100)),
+                (now - Duration::from_millis(980), reading(200)),
+                (now - Duration::from_millis(10), reading(300)),
+            ]),
+            now,
+        );
+        assert_eq!(history.bins[57].traffic.down, 100);
+        assert_eq!(history.bins[58].traffic.down, 200);
+        assert_eq!(history.bins[59].traffic.down, 300);
+        assert_eq!(history.totals.traffic.down, 600);
     }
 }

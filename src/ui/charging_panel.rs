@@ -25,6 +25,8 @@ enum View {
 #[derive(Default)]
 pub struct ChargingPanel {
     monitor: Option<Monitor>,
+    cached_revision: Option<u64>,
+    cached_snapshot: Snapshot,
     view: View,
     draft: Option<Settings>,
     save_failed: bool,
@@ -38,12 +40,24 @@ pub struct ChargingPanel {
 impl ChargingPanel {
     pub fn attach(&mut self, database: Option<PathBuf>, sink: Option<SnapshotSink>) {
         self.monitor = Some(Monitor::new(database, sink));
+        self.cached_revision = None;
     }
 
     pub fn snapshot(&self) -> Snapshot {
         self.monitor
             .as_ref()
             .map_or_else(Snapshot::default, Monitor::snapshot)
+    }
+
+    fn refresh_cached_snapshot(&mut self) -> &Snapshot {
+        if let Some(monitor) = &self.monitor {
+            let rev = monitor.revision();
+            if self.cached_revision != Some(rev) {
+                self.cached_snapshot = monitor.snapshot();
+                self.cached_revision = Some(rev);
+            }
+        }
+        &self.cached_snapshot
     }
 
     pub fn save_position(&self, panel: charging::PanelWindow, position: [f32; 2]) -> bool {
@@ -53,9 +67,11 @@ impl ChargingPanel {
     }
 
     pub fn show(&mut self, ui: &mut Ui) {
-        let snapshot = self.snapshot();
-        ui.ctx()
-            .request_repaint_after(charging::CONNECTION_INTERVAL / 2);
+        let snapshot = self.refresh_cached_snapshot().clone();
+        if ui.input(|input| input.viewport().minimized != Some(true)) {
+            ui.ctx()
+                .request_repaint_after(charging::CONNECTION_INTERVAL / 2);
+        }
         let state = (snapshot.battery.plugged_in, snapshot.battery.charging);
         if snapshot.ready && self.last_power_state != Some(state) {
             self.last_power_state = Some(state);
@@ -344,11 +360,13 @@ fn live_card(ui: &mut Ui, snapshot: &Snapshot, pulse: Option<f32>) {
                     );
             }
             if let Some((full, design)) = battery.full_wh.zip(battery.design_wh) {
-                let health = (100.0 * full / design).min(100.0);
-                muted(
-                    right,
-                    format!("Battery capacity {full:.1} / {design:.1} Wh · {health:.0}% health"),
-                );
+                if full.is_finite() && design.is_finite() && design > 0.0 && full >= 0.0 {
+                    let health = (100.0 * full / design).clamp(0.0, 100.0);
+                    muted(
+                        right,
+                        format!("Battery capacity {full:.1} / {design:.1} Wh · {health:.0}% health"),
+                    );
+                }
             }
         });
         if let Some(power) = power {
@@ -412,9 +430,16 @@ pub(super) fn recording_phase(ui: &Ui, active: bool) -> Option<f32> {
     {
         return None;
     }
-    ui.ctx().request_repaint_after(Duration::from_millis(100));
     let phase = ui.input(|input| (input.time % 2.8) as f32);
-    (phase < 1.4).then_some(phase / 1.4)
+    if phase < 1.4 {
+        ui.ctx().request_repaint_after(Duration::from_millis(90));
+        Some(phase / 1.4)
+    } else {
+        let sleep_secs = (2.8 - phase).clamp(0.15, 1.4);
+        ui.ctx()
+            .request_repaint_after(Duration::from_secs_f32(sleep_secs));
+        None
+    }
 }
 
 fn power_icon(ui: &mut Ui, connected: bool, phase: Option<f32>) {
@@ -444,18 +469,58 @@ fn power_icon(ui: &mut Ui, connected: bool, phase: Option<f32>) {
     }
 }
 
+fn nice_watt_ceiling(raw_max: f64) -> f64 {
+    if !raw_max.is_finite() || raw_max <= 0.0 {
+        return 10.0;
+    }
+    let target = (raw_max * 1.15).max(5.0);
+    const STEPS: [f64; 18] = [
+        5.0, 10.0, 15.0, 20.0, 30.0, 40.0, 50.0, 75.0, 100.0, 125.0, 150.0, 200.0, 250.0, 300.0,
+        400.0, 500.0, 750.0, 1000.0,
+    ];
+    for step in STEPS {
+        if target <= step {
+            return step;
+        }
+    }
+    (target / 100.0).ceil() * 100.0
+}
+
 fn power_chart(ui: &mut Ui, snapshot: &Snapshot) {
-    let max = snapshot.live_watts.iter().copied().fold(0.0_f64, f64::max);
+    let mut max_w = 0.0_f64;
+    let mut sum_w = 0.0_f64;
+    let mut valid_count = 0usize;
+    for &w in &snapshot.live_watts {
+        if w.is_finite() && w >= 0.0 {
+            max_w = max_w.max(w);
+            sum_w += w;
+            valid_count += 1;
+        }
+    }
+    let avg_w = if valid_count > 0 {
+        sum_w / valid_count as f64
+    } else {
+        0.0
+    };
+
     ui.horizontal(|ui| {
         muted(ui, "Recent wall power");
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            muted(ui, format!("Peak {max:.1} W"));
+            if valid_count > 0 {
+                muted(ui, format!("Avg {avg_w:.1} W · Peak {max_w:.1} W"));
+            } else {
+                muted(ui, "Peak — W");
+            }
         });
     });
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 33.0), Sense::hover());
-    let painter = ui.painter();
+
+    let avail_w = ui.available_width().max(80.0);
+    let (rect, response) = ui.allocate_exact_size(vec2(avail_w, 72.0), Sense::hover());
+    let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 6.0, theme::SURFACE_ALT);
-    if snapshot.live_watts.len() < 2 {
+    painter.rect_stroke(rect, 6.0, Stroke::new(1.0_f32, theme::BORDER_SUBTLE));
+
+    if valid_count < 2 {
         painter.text(
             rect.center(),
             egui::Align2::CENTER_CENTER,
@@ -465,23 +530,154 @@ fn power_chart(ui: &mut Ui, snapshot: &Snapshot) {
         );
         return;
     }
-    let plot: Rect = rect.shrink(5.0);
-    let points: Vec<_> = snapshot
-        .live_watts
-        .iter()
-        .enumerate()
-        .map(|(index, &watts)| {
-            let fraction = index as f32 / (snapshot.live_watts.len() - 1) as f32;
-            pos2(
-                plot.left() + plot.width() * fraction,
-                plot.bottom() - plot.height() * (watts / (max * 1.15).max(1.0)) as f32,
-            )
-        })
-        .collect();
-    if let Some(&tip) = points.last() {
+
+    let ceiling = nice_watt_ceiling(max_w);
+    let plot: Rect = Rect::from_min_max(
+        pos2(rect.left() + 8.0, rect.top() + 8.0),
+        pos2(rect.right() - 40.0, rect.bottom() - 8.0),
+    );
+    if plot.width() <= 4.0 || plot.height() <= 4.0 {
+        return;
+    }
+
+    // Subtle horizontal gridlines and right-side Y-axis ticks
+    let grid_col = theme::BORDER_SUBTLE.gamma_multiply(0.65);
+    for (frac, label) in [
+        (1.0_f32, format!("{ceiling:.0} W")),
+        (0.5_f32, format!("{:.0} W", ceiling * 0.5)),
+        (0.0_f32, "0 W".to_owned()),
+    ] {
+        let y = plot.bottom() - plot.height() * frac;
+        painter.hline(plot.x_range(), y, Stroke::new(1.0_f32, grid_col));
+        painter.text(
+            pos2(rect.right() - 5.0, y),
+            egui::Align2::RIGHT_CENTER,
+            label,
+            egui::FontId::proportional(9.0),
+            theme::TEXT_MUTED,
+        );
+    }
+
+    let n = snapshot.live_watts.len();
+    let sample_x = |idx: usize| -> f32 {
+        if n <= 1 {
+            plot.center().x
+        } else {
+            plot.left() + plot.width() * (idx as f32 / (n - 1) as f32)
+        }
+    };
+    let sample_y = |watts: f64| -> f32 {
+        let ratio = if watts.is_finite() && ceiling > 0.0 {
+            (watts / ceiling).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        plot.bottom() - plot.height() * ratio
+    };
+
+    // Build contiguous finite runs and draw translucent area fill + crisp polyline
+    let mut run: Vec<egui::Pos2> = Vec::with_capacity(n);
+    let mut last_tip: Option<egui::Pos2> = None;
+
+    let flush_run = |pts: &mut Vec<egui::Pos2>| {
+        if pts.len() >= 2 {
+            let mut mesh = egui::Mesh::default();
+            mesh.vertices.reserve(pts.len() * 2);
+            mesh.indices.reserve((pts.len() - 1) * 6);
+            let top_col = ACCENT.gamma_multiply(0.24);
+            let bot_col = ACCENT.gamma_multiply(0.02);
+            for (i, &pt) in pts.iter().enumerate() {
+                let base = (i * 2) as u32;
+                mesh.vertices.push(egui::epaint::Vertex {
+                    pos: pt,
+                    uv: egui::epaint::WHITE_UV,
+                    color: top_col,
+                });
+                mesh.vertices.push(egui::epaint::Vertex {
+                    pos: pos2(pt.x, plot.bottom()),
+                    uv: egui::epaint::WHITE_UV,
+                    color: bot_col,
+                });
+                if i + 1 < pts.len() {
+                    mesh.indices.extend_from_slice(&[
+                        base,
+                        base + 1,
+                        base + 2,
+                        base + 1,
+                        base + 3,
+                        base + 2,
+                    ]);
+                }
+            }
+            painter.add(egui::Shape::mesh(mesh));
+            painter.add(egui::Shape::line(
+                std::mem::take(pts),
+                Stroke::new(1.8_f32, ACCENT),
+            ));
+        } else {
+            pts.clear();
+        }
+    };
+
+    for (idx, &watts) in snapshot.live_watts.iter().enumerate() {
+        if watts.is_finite() && watts >= 0.0 {
+            let pt = pos2(sample_x(idx), sample_y(watts));
+            run.push(pt);
+            last_tip = Some(pt);
+        } else {
+            flush_run(&mut run);
+        }
+    }
+    flush_run(&mut run);
+
+    if let Some(tip) = last_tip {
+        painter.circle_filled(tip, 4.5, ACCENT.gamma_multiply(0.28));
         painter.circle_filled(tip, 2.5, ACCENT);
     }
-    painter.add(egui::Shape::line(points, Stroke::new(1.5_f32, ACCENT)));
+
+    // Interactive hover crosshair + exact sample tooltip
+    let mut hovered_info: Option<(usize, f64)> = None;
+    if response.hovered() {
+        if let Some(pointer) = ui.ctx().pointer_hover_pos() {
+            if rect.contains(pointer) && n >= 2 {
+                let frac = ((pointer.x - plot.left()) / plot.width()).clamp(0.0, 1.0);
+                let idx = (frac * (n - 1) as f32).round() as usize;
+                if let Some(&watts) = snapshot
+                    .live_watts
+                    .get(idx)
+                    .filter(|w| w.is_finite() && **w >= 0.0)
+                {
+                    let cx = sample_x(idx);
+                    let cy = sample_y(watts);
+                    painter.vline(
+                        cx,
+                        plot.y_range(),
+                        Stroke::new(1.0_f32, theme::TEXT_MUTED.gamma_multiply(0.75)),
+                    );
+                    painter.circle_filled(pos2(cx, cy), 5.0, ACCENT.gamma_multiply(0.35));
+                    painter.circle_filled(pos2(cx, cy), 2.8, ACCENT);
+                    hovered_info = Some((n.saturating_sub(1 + idx), watts));
+                }
+            }
+        }
+    }
+
+    if let Some((samples_ago, watts)) = hovered_info {
+        let (_, hourly_cost) = charging::energy_cost(watts, 3600.0, snapshot.settings.rate());
+        let when = if samples_ago == 0 {
+            "Latest sample".to_owned()
+        } else {
+            format!("{samples_ago} samples ago")
+        };
+        response.on_hover_text(format!(
+            "{when}\nWall power: {watts:.1} W\nEst. cost: {} / hr",
+            rupiah(hourly_cost)
+        ));
+    } else {
+        response.on_hover_text(format!(
+            "Recent wall power ({valid_count} samples)\nAvg {avg_w:.1} W · Peak {max_w:.1} W · Scale 0–{ceiling:.0} W\nHover chart to inspect readings"
+        ));
+    }
 }
 
 fn cost_card(ui: &mut Ui, title: &str, totals: Totals) {
@@ -516,7 +712,19 @@ fn cost_card(ui: &mut Ui, title: &str, totals: Totals) {
 
 fn history(ui: &mut Ui, snapshot: &Snapshot) {
     card(ui, |ui| {
-        ui.label(RichText::new("AC power by day").strong());
+        let has_away = snapshot.history.iter().any(|(_, d)| d.away_kwh > 0.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("AC power by day").strong());
+            if has_away {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(RichText::new("Away").small().color(theme::ACCENT_LIGHT));
+                    ui.label(RichText::new("■").small().color(theme::ACCENT_LIGHT));
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("Home").small().color(ACCENT));
+                    ui.label(RichText::new("■").small().color(ACCENT));
+                });
+            }
+        });
         if snapshot.history.is_empty() {
             muted(ui, "Lumina records AC use while the charger is connected, including when the battery is idle.");
             muted(
@@ -529,7 +737,8 @@ fn history(ui: &mut Ui, snapshot: &Snapshot) {
             .history
             .iter()
             .map(|(_, d)| d.kwh())
-            .fold(0.0, f64::max);
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .fold(0.0_f64, f64::max);
         for (day, totals) in &snapshot.history {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(day).strong());
@@ -545,21 +754,46 @@ fn history(ui: &mut Ui, snapshot: &Snapshot) {
                     ui.label(RichText::new(rupiah(totals.rupiah)).strong());
                 });
             });
-            let (rect, response) =
-                ui.allocate_exact_size(egui::vec2(ui.available_width(), 4.0), egui::Sense::hover());
+            let (rect, response) = ui.allocate_exact_size(
+                egui::vec2(ui.available_width().max(40.0), 7.0),
+                egui::Sense::hover(),
+            );
+            let painter = ui.painter_at(rect);
+            let track_fill = if response.hovered() {
+                theme::CONTROL_BG_HOVER
+            } else {
+                theme::TRACK_BG
+            };
+            painter.rect_filled(rect, 3.5, track_fill);
             if max_energy > 0.0 {
-                theme::draw_usage_bar(
-                    ui.painter(),
-                    rect,
-                    (totals.kwh() / max_energy) as f32,
-                    ACCENT,
-                );
+                let total_kwh = totals.kwh();
+                if total_kwh.is_finite() && total_kwh > 0.0 {
+                    let home_ratio = (totals.home_kwh.max(0.0) / max_energy).clamp(0.0, 1.0) as f32;
+                    let away_ratio = (totals.away_kwh.max(0.0) / max_energy).clamp(0.0, 1.0) as f32;
+                    let home_w = (rect.width() * home_ratio).min(rect.width());
+                    let away_w = (rect.width() * away_ratio).min((rect.width() - home_w).max(0.0));
+                    if home_w > 0.5 {
+                        let home_rect = Rect::from_min_size(rect.min, vec2(home_w, rect.height()));
+                        painter.rect_filled(home_rect, 3.5, ACCENT);
+                    }
+                    if away_w > 0.5 {
+                        let away_rect = Rect::from_min_size(
+                            pos2(rect.left() + home_w, rect.top()),
+                            vec2(away_w, rect.height()),
+                        );
+                        painter.rect_filled(away_rect, 3.5, theme::ACCENT_LIGHT);
+                    }
+                }
             }
             response.on_hover_text(format!(
-                "Home {} · Away {} · Peak {:.1} W\n{}",
+                "{day}\nHome {} · Away {} · Peak {:.1} W\n{}",
                 energy(totals.home_kwh),
                 energy(totals.away_kwh),
-                totals.peak_watts,
+                if totals.peak_watts.is_finite() {
+                    totals.peak_watts
+                } else {
+                    0.0
+                },
                 battery_times(*totals)
             ));
         }
@@ -689,6 +923,9 @@ fn input(
 }
 
 pub(super) fn rupiah(value: f64) -> String {
+    if !value.is_finite() || value <= 0.0 {
+        return "Rp 0,00".to_owned();
+    }
     let cents = (value * 100.0).round() as u64;
     let whole = (cents / 100).to_string();
     let mut amount = String::from("Rp ");
@@ -703,7 +940,10 @@ pub(super) fn rupiah(value: f64) -> String {
 }
 
 fn energy(kwh: f64) -> String {
-    if kwh > 0.0 && kwh < 0.001 {
+    if !kwh.is_finite() || kwh <= 0.0 {
+        return "0,0000 kWh".to_owned();
+    }
+    if kwh < 0.001 {
         return format!("{:.3} Wh", kwh * 1000.0).replace('.', ",");
     }
     format!("{kwh:.4} kWh").replace('.', ",")
@@ -716,5 +956,90 @@ fn duration(seconds: u64) -> String {
         format!("{}m {}s", seconds / 60, seconds % 60)
     } else {
         format!("{seconds}s")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formatters_and_watt_ceiling_handle_nan_and_zero_safely() {
+        assert_eq!(rupiah(0.0), "Rp 0,00");
+        assert_eq!(rupiah(-12.5), "Rp 0,00");
+        assert_eq!(rupiah(f64::NAN), "Rp 0,00");
+        assert_eq!(rupiah(f64::INFINITY), "Rp 0,00");
+        assert_eq!(rupiah(1444.70), "Rp 1.444,70");
+
+        assert_eq!(energy(0.0), "0,0000 kWh");
+        assert_eq!(energy(f64::NAN), "0,0000 kWh");
+        assert_eq!(energy(0.0005), "0,500 Wh");
+
+        assert_eq!(nice_watt_ceiling(0.0), 10.0);
+        assert_eq!(nice_watt_ceiling(f64::NAN), 10.0);
+        assert_eq!(nice_watt_ceiling(42.0), 50.0);
+        assert_eq!(nice_watt_ceiling(65.0), 75.0);
+    }
+
+    #[test]
+    fn power_chart_and_daily_history_render_cleanly_at_supported_widths() {
+        let ctx = egui::Context::default();
+        theme::apply_theme(&ctx);
+        let mut snapshot = Snapshot::default();
+        snapshot.ready = true;
+        snapshot.battery.plugged_in = Some(true);
+        snapshot.battery.charging = true;
+        snapshot.battery.present = Some(true);
+        snapshot.battery.percent = Some(72);
+        snapshot.battery.charge_watts = Some(24.5);
+        snapshot.battery.full_wh = Some(52.0);
+        snapshot.battery.design_wh = Some(60.0);
+        snapshot.live_watts = vec![18.5, 22.0, f64::NAN, 38.4, 41.2, 39.0, 44.5].into();
+        snapshot.history = vec![
+            (
+                "2026-12-05".to_owned(),
+                Totals {
+                    seconds: 7200,
+                    idle_seconds: 1800,
+                    home_kwh: 0.12,
+                    away_kwh: 0.04,
+                    rupiah: 231.15,
+                    peak_watts: 44.5,
+                },
+            ),
+            (
+                "2026-12-04".to_owned(),
+                Totals {
+                    seconds: 3600,
+                    idle_seconds: 600,
+                    home_kwh: 0.08,
+                    away_kwh: 0.0,
+                    rupiah: 115.58,
+                    peak_watts: 35.0,
+                },
+            ),
+        ];
+
+        for width in [720.0, 960.0] {
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 640.0));
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let avail = ui.available_width();
+                        live_card(ui, &snapshot, None);
+                        history(ui, &snapshot);
+                        assert!(
+                            ui.min_rect().width() <= avail + 1.0,
+                            "charging panel overflowed at {width}: {:?}",
+                            ui.min_rect()
+                        );
+                    });
+                },
+            );
+        }
     }
 }

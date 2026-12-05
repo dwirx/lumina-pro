@@ -44,6 +44,7 @@ pub struct ProcessTraffic {
     rows: HashMap<(u32, u64), ProcessRow>,
     scratch_traffic: HashMap<u32, Traffic>,
     last_poll: Instant,
+    poll_count: u64,
 }
 
 #[repr(C)]
@@ -137,6 +138,7 @@ impl ProcessTraffic {
             rows: HashMap::new(),
             scratch_traffic: HashMap::new(),
             last_poll: Instant::now(),
+            poll_count: 0,
         })
     }
 
@@ -146,7 +148,7 @@ impl ProcessTraffic {
 
     pub fn sample(&mut self) -> Option<Vec<ProcessRow>> {
         let elapsed = self.last_poll.elapsed().as_secs_f64();
-        if elapsed < 1.0 {
+        if !elapsed.is_finite() || elapsed < 1.0 {
             return None;
         }
         self.last_poll = Instant::now();
@@ -155,15 +157,20 @@ impl ProcessTraffic {
             let mut data = self.data.traffic.lock().ok()?;
             std::mem::swap(&mut *data, &mut self.scratch_traffic);
         }
+        // Refresh only newly seen PIDs on regular ticks, and re-verify all active networking PIDs
+        // every 10 polls to detect PID reuse without burning UI-thread CPU every second.
+        self.poll_count = self.poll_count.wrapping_add(1);
+        let full_refresh = self.poll_count % 10 == 1;
         let pids: Vec<_> = self
             .scratch_traffic
             .keys()
             .map(|pid| Pid::from_u32(*pid))
+            .filter(|pid| full_refresh || self.processes.process(*pid).is_none())
             .collect();
         if !pids.is_empty() {
             self.processes.refresh_processes_specifics(
                 ProcessesToUpdate::Some(&pids),
-                true,
+                full_refresh,
                 ProcessRefreshKind::nothing().with_exe(UpdateKind::OnlyIfNotSet),
             );
         }

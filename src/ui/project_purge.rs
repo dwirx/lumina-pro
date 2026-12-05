@@ -1,8 +1,9 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use egui::{
     Align, Align2, Color32, ComboBox, Context, Frame, Layout, Margin, RichText, Rounding,
@@ -10,11 +11,12 @@ use egui::{
 };
 
 use crate::backend::local_storage::{Kind, LocalStorage};
-use crate::cleaner::project::{
-    self, ProjectEcosystem, ProjectPurgeProgress, ProjectPurgeResult, ProjectScan,
-    ProjectScanProgress, PurgeMode,
-};
 use crate::cleaner::open_in_explorer;
+use crate::cleaner::project::{
+    self, ProjectArtifact, ProjectEcosystem, ProjectPurgeProgress, ProjectPurgeResult,
+    ProjectScan, ProjectScanEngine, ProjectScanOutput, ProjectScanProgress, ProjectScanStats,
+    ProjectScanStreamEvent, ProjectStreamProgress, PurgeMode,
+};
 use crate::types::{format_bytes, CleanerError, SkippedItemReason};
 
 use super::theme::{self, ActionStyle};
@@ -74,7 +76,7 @@ impl SortMode {
 
 enum Completed {
     Folder(Option<PathBuf>),
-    Scan(ProjectScan),
+    Scan(ProjectScanOutput),
     Purged(ProjectPurgeResult),
 }
 
@@ -82,7 +84,9 @@ enum JobKind {
     Folder,
     Scan {
         cancel: Arc<AtomicBool>,
-        progress: Arc<Mutex<ProjectScanProgress>>,
+        progress: Arc<Mutex<ProjectStreamProgress>>,
+        artifact_rx: mpsc::Receiver<ProjectArtifact>,
+        multi_root: bool,
     },
     Purge {
         mode: PurgeMode,
@@ -113,10 +117,15 @@ struct PostPurgeBanner {
 
 pub struct ProjectPurge {
     pub(super) storage: Option<LocalStorage>,
+    is_elevated: bool,
     path: String,
     discovered_roots: Option<Vec<PathBuf>>,
-    roots_rx: Option<mpsc::Receiver<Vec<PathBuf>>>,
+    discovered_drives: Option<Vec<PathBuf>>,
+    roots_rx: Option<mpsc::Receiver<(Vec<PathBuf>, Vec<PathBuf>)>>,
     scan: Option<ProjectScan>,
+    scan_roots: Vec<PathBuf>,
+    scan_stats: Option<ProjectScanStats>,
+    streaming_seen: HashSet<PathBuf>,
     scan_generation: u64,
     selected: HashSet<PathBuf>,
     expanded_projects: HashSet<PathBuf>,
@@ -137,8 +146,8 @@ pub struct ProjectPurge {
         Option<ProjectEcosystem>,
         StaleFilter,
         SortMode,
-        String,
     ),
+    cached_search: String,
     cached_projects: Vec<FilteredProject>,
     cached_ecosystems: Vec<(ProjectEcosystem, u64, usize)>,
 }
@@ -147,10 +156,15 @@ impl Default for ProjectPurge {
     fn default() -> Self {
         Self {
             storage: None,
+            is_elevated: crate::cleaner::is_elevated(),
             path: String::new(),
             discovered_roots: None,
+            discovered_drives: None,
             roots_rx: None,
             scan: None,
+            scan_roots: Vec::new(),
+            scan_stats: None,
+            streaming_seen: HashSet::new(),
             scan_generation: 0,
             selected: HashSet::new(),
             expanded_projects: HashSet::new(),
@@ -163,14 +177,8 @@ impl Default for ProjectPurge {
             confirming: false,
             message: None,
             last_purge: None,
-            cached_view_key: (
-                0,
-                0,
-                None,
-                StaleFilter::All,
-                SortMode::LargestFirst,
-                String::new(),
-            ),
+            cached_view_key: (0, 0, None, StaleFilter::All, SortMode::LargestFirst),
+            cached_search: String::new(),
             cached_projects: Vec::new(),
             cached_ecosystems: Vec::new(),
         }
@@ -182,8 +190,40 @@ impl ProjectPurge {
         self.job.is_some() || self.confirming
     }
 
+    fn is_scanning(&self) -> bool {
+        matches!(
+            self.job.as_ref().map(|j| &j.kind),
+            Some(JobKind::Scan { .. })
+        )
+    }
+
+    pub(super) fn summary_tooltip(&self) -> String {
+        if self.is_scanning() {
+            let count = self.scan.as_ref().map_or(0, |s| s.artifacts.len());
+            if count > 0 {
+                return format!("Project Purge · Scanning… ({count} artifacts found so far)");
+            }
+            return "Project Purge · Scanning workspaces…".to_owned();
+        }
+        if let Some(scan) = &self.scan {
+            let engine = self
+                .scan_stats
+                .map(|s| format!(" · {}", s.engine.label()))
+                .unwrap_or_default();
+            return format!(
+                "Project Purge · {} projects · {} ({}{engine})",
+                scan.projects.len(),
+                format_bytes(scan.total_bytes),
+                format_duration_ms(scan.duration_ms)
+            );
+        }
+        "Scan developer workspaces for manifest-verified build & dependency caches".to_owned()
+    }
+
     fn ensure_roots_loaded(&mut self, ctx: &Context) {
-        if self.discovered_roots.is_some() || self.roots_rx.is_some() {
+        if (self.discovered_roots.is_some() && self.discovered_drives.is_some())
+            || self.roots_rx.is_some()
+        {
             return;
         }
         let (tx, rx) = mpsc::channel();
@@ -192,7 +232,8 @@ impl ProjectPurge {
             .name("project-roots-discover".into())
             .spawn(move || {
                 let roots = project::discover_default_roots();
-                let _ = tx.send(roots);
+                let drives = project::discover_fixed_drives();
+                let _ = tx.send((roots, drives));
                 repaint_ctx.request_repaint();
             })
             .is_ok()
@@ -200,6 +241,7 @@ impl ProjectPurge {
             self.roots_rx = Some(rx);
         } else {
             self.discovered_roots = Some(Vec::new());
+            self.discovered_drives = Some(Vec::new());
         }
     }
 
@@ -226,10 +268,40 @@ impl ProjectPurge {
     }
 
     pub fn start_scan(&mut self, ctx: &Context) {
-        if self.is_busy() || self.path.trim().is_empty() {
+        if self.is_busy() {
             return;
         }
+        // If currently showing a multi-workspace scan, re-scan all those workspaces.
+        if self.scan_roots.len() > 1 && self.path == all_workspaces_label(self.scan_roots.len()) {
+            let roots = self.scan_roots.clone();
+            self.start_multi_scan(ctx, roots);
+            return;
+        }
+        if self.path.trim().is_empty() {
+            return;
+        }
+        let root = PathBuf::from(self.path.trim());
+        self.launch_streaming_scan(ctx, vec![root], false);
+    }
+
+    fn start_multi_scan(&mut self, ctx: &Context, roots: Vec<PathBuf>) {
+        if self.is_busy() || roots.is_empty() {
+            return;
+        }
+        if roots.len() == 1 {
+            self.path = roots[0].display().to_string();
+            self.launch_streaming_scan(ctx, roots, false);
+        } else {
+            self.path = all_workspaces_label(roots.len());
+            self.launch_streaming_scan(ctx, roots, true);
+        }
+    }
+
+    fn launch_streaming_scan(&mut self, ctx: &Context, roots: Vec<PathBuf>, multi_root: bool) {
         self.scan = None;
+        self.scan_roots = roots.clone();
+        self.scan_stats = None;
+        self.streaming_seen.clear();
         self.scan_generation = self.scan_generation.wrapping_add(1);
         self.selected.clear();
         self.expanded_projects.clear();
@@ -237,25 +309,59 @@ impl ProjectPurge {
         self.message = None;
         self.last_purge = None;
 
-        let root = PathBuf::from(self.path.trim());
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = Arc::clone(&cancel);
-        let progress = Arc::new(Mutex::new(ProjectScanProgress {
-            phase: "Discovering projects",
-            ..Default::default()
+        let initial_engine = if self.is_elevated {
+            ProjectScanEngine::NtfsMft
+        } else {
+            ProjectScanEngine::Win32Parallel
+        };
+        let progress = Arc::new(Mutex::new(ProjectStreamProgress {
+            progress: ProjectScanProgress {
+                phase: "Discovering projects",
+                ..Default::default()
+            },
+            engine: initial_engine,
+            files_scanned: 0,
         }));
         let worker_progress = Arc::clone(&progress);
+        let (art_tx, art_rx) = mpsc::channel::<ProjectArtifact>();
         let (tx, rx) = mpsc::channel();
         let repaint_ctx = ctx.clone();
 
         if let Err(err) = thread::Builder::new()
             .name("project-purge-scan".into())
             .spawn(move || {
-                let res = project::scan_with_progress(&root, &worker_cancel, |snap| {
-                    if let Ok(mut guard) = worker_progress.lock() {
-                        *guard = snap;
+                let started = Instant::now();
+                let last_repaint_ms = AtomicU64::new(0);
+                let maybe_repaint = || {
+                    let now_ms = started.elapsed().as_millis() as u64;
+                    let prev = last_repaint_ms.load(Ordering::Relaxed);
+                    if now_ms.saturating_sub(prev) >= 60
+                        && last_repaint_ms
+                            .compare_exchange(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+                            .is_ok()
+                    {
+                        repaint_ctx.request_repaint();
                     }
-                })
+                };
+                let handler = |event: ProjectScanStreamEvent| match event {
+                    ProjectScanStreamEvent::Progress(snap) => {
+                        if let Ok(mut guard) = worker_progress.lock() {
+                            *guard = snap;
+                        }
+                        maybe_repaint();
+                    }
+                    ProjectScanStreamEvent::Artifact(artifact) => {
+                        let _ = art_tx.send(artifact);
+                        maybe_repaint();
+                    }
+                };
+                let res = if multi_root || roots.len() > 1 {
+                    project::scan_roots_streaming(&roots, &worker_cancel, handler)
+                } else {
+                    project::scan_streaming(&roots[0], &worker_cancel, handler)
+                }
                 .map(Completed::Scan);
                 let _ = tx.send(res);
                 repaint_ctx.request_repaint();
@@ -267,7 +373,12 @@ impl ProjectPurge {
 
         self.job = Some(ActiveJob {
             rx,
-            kind: JobKind::Scan { cancel, progress },
+            kind: JobKind::Scan {
+                cancel,
+                progress,
+                artifact_rx: art_rx,
+                multi_root,
+            },
         });
     }
 
@@ -276,10 +387,12 @@ impl ProjectPurge {
         if self.is_busy() {
             return;
         }
-        let root = if scan.root.as_os_str().is_empty() {
-            PathBuf::from(self.path.trim())
+        let roots: Vec<PathBuf> = if !self.scan_roots.is_empty() {
+            self.scan_roots.clone()
+        } else if !scan.root.as_os_str().is_empty() {
+            vec![scan.root.clone()]
         } else {
-            scan.root.clone()
+            vec![PathBuf::from(self.path.trim())]
         };
         let paths: Vec<PathBuf> = scan
             .artifacts
@@ -306,8 +419,8 @@ impl ProjectPurge {
         if let Err(err) = thread::Builder::new()
             .name("project-purge-exec".into())
             .spawn(move || {
-                let result = project::purge_with_progress(
-                    &root,
+                let result = project::purge_multi_root_with_progress(
+                    &roots,
                     paths,
                     mode,
                     &worker_cancel,
@@ -342,6 +455,9 @@ impl ProjectPurge {
 
     fn clear_scan_state(&mut self) {
         self.scan = None;
+        self.scan_roots.clear();
+        self.scan_stats = None;
+        self.streaming_seen.clear();
         self.scan_generation = self.scan_generation.wrapping_add(1);
         self.selected.clear();
         self.expanded_projects.clear();
@@ -358,9 +474,8 @@ impl ProjectPurge {
             self.ecosystem_filter,
             self.stale_filter,
             self.sort_mode,
-            self.search.clone(),
         );
-        if self.cached_view_key == key {
+        if self.cached_view_key == key && self.cached_search == self.search {
             return;
         }
         self.cached_projects.clear();
@@ -466,6 +581,8 @@ impl ProjectPurge {
         }
 
         self.cached_view_key = key;
+        self.cached_search.clear();
+        self.cached_search.push_str(&self.search);
     }
 
     /// Polls background scan/purge/root-discovery jobs. Returns `true` when a purge finished
@@ -473,21 +590,52 @@ impl ProjectPurge {
     pub(super) fn poll(&mut self) -> bool {
         if let Some(rx) = &self.roots_rx {
             match rx.try_recv() {
-                Ok(roots) => {
+                Ok((roots, drives)) => {
                     if self.path.trim().is_empty() {
-                        if let Some(first) = roots.first() {
+                        if let Some(first) = roots.first().or_else(|| drives.first()) {
                             self.path = first.display().to_string();
                         }
                     }
                     self.discovered_roots = Some(roots);
+                    self.discovered_drives = Some(drives);
                     self.roots_rx = None;
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.discovered_roots = Some(Vec::new());
+                    self.discovered_drives = Some(Vec::new());
                     self.roots_rx = None;
                 }
             }
+        }
+
+        // Drain newly streamed artifacts in a single batch per frame before checking job completion.
+        let mut streamed_batch: Vec<ProjectArtifact> = Vec::new();
+        if let Some(job) = &self.job {
+            if let JobKind::Scan { artifact_rx, .. } = &job.kind {
+                while let Ok(art) = artifact_rx.try_recv() {
+                    if self.streaming_seen.insert(art.path.clone()) {
+                        streamed_batch.push(art);
+                    }
+                    if streamed_batch.len() >= 128 {
+                        break;
+                    }
+                }
+            }
+        }
+        if !streamed_batch.is_empty() {
+            let root = self
+                .scan_roots
+                .first()
+                .cloned()
+                .unwrap_or_else(|| PathBuf::from(self.path.trim()));
+            let scan = self.scan.get_or_insert_with(|| ProjectScan {
+                root,
+                ..Default::default()
+            });
+            scan.artifacts.extend(streamed_batch);
+            rebuild_project_groups_after_purge(scan);
+            self.scan_generation = self.scan_generation.wrapping_add(1);
         }
 
         let Some(job) = &self.job else {
@@ -501,6 +649,7 @@ impl ProjectPurge {
             )),
         };
         self.job = None;
+        self.streaming_seen.clear();
 
         let mut purged_any = false;
         match result {
@@ -509,7 +658,9 @@ impl ProjectPurge {
                 self.clear_scan_state();
             }
             Ok(Completed::Folder(None)) => {}
-            Ok(Completed::Scan(scan)) => {
+            Ok(Completed::Scan(output)) => {
+                let scan = output.scan;
+                let stats = output.stats;
                 if let Some(store) = &self.storage {
                     let completeness = if scan.limited {
                         " · Scan limit reached"
@@ -521,11 +672,12 @@ impl ProjectPurge {
                         "Project Purge",
                         Some(&scan.root),
                         format!(
-                            "{} projects · {} artifacts · {} · {} ms{completeness}",
+                            "{} projects · {} artifacts · {} · {} ({}){completeness}",
                             scan.projects.len(),
                             scan.artifacts.len(),
                             format_bytes(scan.total_bytes),
-                            scan.duration_ms
+                            format_duration_ms(stats.duration_ms),
+                            stats.engine.label()
                         ),
                     );
                 }
@@ -537,6 +689,8 @@ impl ProjectPurge {
                     }
                 }
                 self.scan = Some(scan);
+                self.scan_roots = output.roots;
+                self.scan_stats = Some(stats);
                 self.scan_generation = self.scan_generation.wrapping_add(1);
                 self.selected.clear();
                 self.ecosystem_filter = None;
@@ -563,10 +717,15 @@ impl ProjectPurge {
                     report.duration_ms
                 );
                 if let Some(store) = &self.storage {
+                    let target_root = self
+                        .scan_roots
+                        .first()
+                        .map(PathBuf::as_path)
+                        .unwrap_or_else(|| Path::new(self.path.trim()));
                     store.record(
                         Kind::Operation,
                         "Project Purge cleanup",
-                        Some(Path::new(self.path.trim())),
+                        Some(target_root),
                         summary,
                     );
                 }
@@ -577,7 +736,15 @@ impl ProjectPurge {
                 });
             }
             Err(CleanerError::Cancelled) => {
-                self.message = Some(("Scan cancelled.".into(), false));
+                let partial = self.scan.as_ref().map_or(0, |s| s.artifacts.len());
+                if partial > 0 {
+                    self.message = Some((
+                        format!("Scan stopped — showing {partial} artifacts found so far."),
+                        false,
+                    ));
+                } else {
+                    self.message = Some(("Scan cancelled.".into(), false));
+                }
             }
             Err(error) => {
                 self.message = Some((error.to_string(), true));
@@ -591,6 +758,12 @@ impl ProjectPurge {
     pub fn show(&mut self, ui: &mut Ui, can_purge: bool) -> bool {
         let ctx = ui.ctx().clone();
         self.ensure_roots_loaded(&ctx);
+        if matches!(
+            self.job.as_ref().map(|j| &j.kind),
+            Some(JobKind::Scan { .. } | JobKind::Purge { .. })
+        ) {
+            ctx.request_repaint_after(Duration::from_millis(80));
+        }
         let mut go_back = false;
 
         Frame::none()
@@ -618,13 +791,14 @@ impl ProjectPurge {
 
                 self.render_post_purge_report(ui);
 
+                let scanning = self.is_scanning();
                 let has_artifacts = self.scan.as_ref().is_some_and(|s| !s.artifacts.is_empty());
-                if self.scan.is_some() && !has_artifacts {
+                if !scanning && self.scan.is_some() && !has_artifacts {
                     ui.add_space(16.0);
                     self.render_empty_scan_state(ui);
                     return;
                 }
-                if self.scan.is_none() {
+                if !has_artifacts {
                     if self.job.is_none() {
                         ui.add_space(18.0);
                         self.render_welcome_state(ui);
@@ -674,13 +848,60 @@ impl ProjectPurge {
                     .color(theme::TEXT_PRIMARY),
             );
             if let Some(scan) = &self.scan {
-                let summary = format!(
-                    "{} projects · {} artifacts · {} · {} ms",
-                    scan.projects.len(),
-                    scan.artifacts.len(),
-                    format_bytes(scan.total_bytes),
-                    scan.duration_ms
-                );
+                if let Some(stats) = self.scan_stats {
+                    let (bg, bdr, fg) = engine_badge_colors(stats.engine);
+                    theme::draw_pill_badge(ui, stats.engine.label(), bg, bdr, fg);
+                } else if self.is_scanning() {
+                    theme::draw_pill_badge(
+                        ui,
+                        "Live",
+                        theme::AUDIO_SOFT_BG,
+                        theme::AUDIO_BORDER,
+                        theme::AUDIO_ACCENT_LIGHT,
+                    );
+                }
+                let duration_str = self
+                    .scan_stats
+                    .map(|s| format_duration_ms(s.duration_ms))
+                    .unwrap_or_else(|| format_duration_ms(scan.duration_ms));
+                let summary = if self.is_scanning() {
+                    format!(
+                        "{} projects · {} artifacts · {} so far",
+                        scan.projects.len(),
+                        scan.artifacts.len(),
+                        format_bytes(scan.total_bytes),
+                    )
+                } else {
+                    format!(
+                        "{} projects · {} artifacts · {} · {duration_str}",
+                        scan.projects.len(),
+                        scan.artifacts.len(),
+                        format_bytes(scan.total_bytes),
+                    )
+                };
+                let tooltip = if let Some(stats) = self.scan_stats {
+                    let throughput = format_throughput(stats.files_scanned, stats.duration_ms);
+                    let roots_info = if self.scan_roots.len() > 1 {
+                        format!("{} workspaces scanned", self.scan_roots.len())
+                    } else {
+                        scan.root.display().to_string()
+                    };
+                    format!(
+                        "{summary}\nEngine: {} ({duration_str})\nScope: {roots_info}\nScanned: {} dirs · {} files{throughput}\nGit checks: {} native .git/index · {} git CLI",
+                        stats.engine.label(),
+                        format_count(stats.dirs_visited as u64),
+                        format_count(stats.files_scanned),
+                        stats.git_native_checks,
+                        stats.git_cli_calls,
+                    )
+                } else {
+                    format!(
+                        "{summary}\n{} directories scanned · {} files across {} folders",
+                        format_count(scan.dirs_visited as u64),
+                        format_count(scan.total_files),
+                        scan.artifacts.len()
+                    )
+                };
                 ui.add(
                     egui::Label::new(
                         RichText::new(&summary)
@@ -689,12 +910,7 @@ impl ProjectPurge {
                     )
                     .truncate(),
                 )
-                .on_hover_text(format!(
-                    "{summary}\n{} directories scanned · {} files across {} folders",
-                    format_count(scan.dirs_visited as u64),
-                    format_count(scan.total_files),
-                    scan.artifacts.len()
-                ));
+                .on_hover_text(tooltip);
             } else {
                 ui.add(
                     egui::Label::new(
@@ -712,6 +928,7 @@ impl ProjectPurge {
     fn render_root_bar(&mut self, ui: &mut Ui, ctx: &Context) {
         let busy = self.is_busy();
         let mut trigger_scan = false;
+        let mut trigger_multi_roots: Option<Vec<PathBuf>> = None;
 
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
@@ -723,7 +940,7 @@ impl ProjectPurge {
                 !busy,
                 TextEdit::singleline(&mut self.path)
                     .desired_width(input_w)
-                    .hint_text(r"Select a developer workspace, e.g. E:\Projects"),
+                    .hint_text(r"Select a developer workspace or drive, e.g. E:\Projects or E:\"),
             );
             if path_resp.changed() {
                 self.clear_scan_state();
@@ -790,40 +1007,150 @@ impl ProjectPurge {
             }
         });
 
-        // Quick-pick discovered developer workspace roots
-        if let Some(roots) = self.discovered_roots.clone().filter(|r| !r.is_empty()) {
+        // Quick-pick "Scan All Workspaces", discovered workspace roots & fixed drive chips
+        let roots_opt = self.discovered_roots.clone().filter(|r| !r.is_empty());
+        let drives_opt = self.discovered_drives.clone().filter(|d| !d.is_empty());
+        if roots_opt.is_some() || drives_opt.is_some() {
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                ui.label(
-                    RichText::new("Workspaces:")
-                        .size(10.5)
-                        .color(theme::TEXT_MUTED),
-                );
-                for root in roots.iter().take(6) {
-                    let root_str = root.display().to_string();
-                    let active = self.path.trim().eq_ignore_ascii_case(&root_str);
-                    let short = short_root_label(root);
-                    if ui
-                        .add_enabled(
-                            !busy,
-                            egui::SelectableLabel::new(
-                                active,
-                                RichText::new(short).size(10.5),
-                            ),
-                        )
-                        .on_hover_text(&root_str)
-                        .clicked()
+                ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
+                if let Some(roots) = roots_opt {
+                    if theme::action_button(
+                        ui,
+                        "Scan All Workspaces",
+                        Vec2::new(134.0, 22.0),
+                        ActionStyle::AmberSubtle,
+                        !busy,
+                    )
+                    .on_hover_text(format!(
+                        "Scan all {} auto-discovered developer workspaces in one fast pass",
+                        roots.len()
+                    ))
+                    .clicked()
                     {
-                        self.path = root_str;
-                        self.clear_scan_state();
-                        trigger_scan = true;
+                        trigger_multi_roots = Some(roots.clone());
+                    }
+                    for root in roots.iter().take(6) {
+                        let root_str = root.display().to_string();
+                        let active = self.path.trim().eq_ignore_ascii_case(&root_str);
+                        let short = short_root_label(root);
+                        if ui
+                            .add_enabled(
+                                !busy,
+                                egui::SelectableLabel::new(
+                                    active,
+                                    RichText::new(short).size(10.5),
+                                ),
+                            )
+                            .on_hover_text(&root_str)
+                            .clicked()
+                        {
+                            self.path = root_str;
+                            self.clear_scan_state();
+                            trigger_scan = true;
+                        }
+                    }
+                }
+                if let Some(drives) = drives_opt {
+                    ui.label(
+                        RichText::new("Drives:")
+                            .size(10.5)
+                            .color(theme::TEXT_MUTED),
+                    );
+                    for drive in drives.iter().take(8) {
+                        let drive_str = drive.display().to_string();
+                        let active = self.path.trim().eq_ignore_ascii_case(&drive_str);
+                        if ui
+                            .add_enabled(
+                                !busy,
+                                egui::SelectableLabel::new(
+                                    active,
+                                    RichText::new(&drive_str)
+                                        .size(10.5)
+                                        .color(theme::AUDIO_ACCENT_LIGHT),
+                                ),
+                            )
+                            .on_hover_text(format!(
+                                "Scan entire drive {drive_str} (OS folders safely skipped)"
+                            ))
+                            .clicked()
+                        {
+                            self.path = drive_str;
+                            self.clear_scan_state();
+                            trigger_scan = true;
+                        }
                     }
                 }
             });
         }
 
-        if trigger_scan {
+        // Subtle MFT acceleration tip when not elevated on wide / drive / multi-root scans
+        let current_is_wide = !self.path.trim().is_empty()
+            && project::is_wide_scan_root(Path::new(self.path.trim()));
+        let scanned_is_wide = self.scan_roots.len() > 1
+            || self
+                .scan_roots
+                .iter()
+                .any(|r| project::is_wide_scan_root(r));
+        let show_mft_tip = !self.is_elevated
+            && cfg!(windows)
+            && (current_is_wide
+                || scanned_is_wide
+                || self.scan_stats.is_some_and(|s| {
+                    s.engine == ProjectScanEngine::Win32Parallel && s.duration_ms >= 500
+                }));
+        if show_mft_tip {
+            ui.add_space(4.0);
+            Frame::none()
+                .fill(theme::SURFACE_ALT)
+                .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+                .rounding(Rounding::same(6.0))
+                .inner_margin(Margin::symmetric(8.0, 4.0))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        theme::draw_pill_badge(
+                            ui,
+                            "NTFS MFT",
+                            theme::ACCENT_SOFT_BG,
+                            theme::ACCENT_BORDER,
+                            theme::ACCENT_LIGHT,
+                        );
+                        let tip_w = (ui.available_width() - 96.0).max(80.0);
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(tip_w, 18.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(
+                                            "Run as Admin for instant NTFS MFT scanning on drives & wide workspaces",
+                                        )
+                                        .size(10.5)
+                                        .color(theme::TEXT_SECONDARY),
+                                    )
+                                    .truncate(),
+                                );
+                            },
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add_enabled(!busy, egui::Button::new(RichText::new("Run as Admin").size(10.5)))
+                                .on_hover_text("Relaunch Lumina Pro elevated to unlock direct NTFS $MFT scanning")
+                                .clicked()
+                            {
+                                match crate::cleaner::relaunch_as_admin_for_tab(Some("clean")) {
+                                    Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                                    Err(err) => self.message = Some((err.to_string(), true)),
+                                }
+                            }
+                        });
+                    });
+                });
+        }
+
+        if let Some(roots) = trigger_multi_roots {
+            self.start_multi_scan(ctx, roots);
+        } else if trigger_scan {
             self.start_scan(ctx);
         }
     }
@@ -849,28 +1176,44 @@ impl ProjectPurge {
                         });
                     });
             }
-            JobKind::Scan { cancel, progress } => {
+            JobKind::Scan {
+                cancel,
+                progress,
+                multi_root,
+                ..
+            } => {
                 let snap = progress
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .clone();
                 let stopping = cancel.load(Ordering::Relaxed);
+                let inner = &snap.progress;
                 let title = if stopping {
                     "Stopping scan…"
-                } else if snap.phase.is_empty() {
-                    "Scanning workspace"
+                } else if inner.phase.is_empty() {
+                    if *multi_root {
+                        "Scanning all workspaces"
+                    } else {
+                        "Scanning workspace"
+                    }
                 } else {
-                    snap.phase
+                    inner.phase
                 };
+                let throughput = format_throughput(snap.files_scanned, inner.elapsed_ms);
                 let mut stats = format!(
-                    "{} dirs · {} projects · {} artifacts",
-                    format_count(snap.dirs_visited as u64),
-                    snap.projects_found,
-                    snap.artifacts_found
+                    "{} dirs · {} files · {} projects · {} artifacts",
+                    format_count(inner.dirs_visited as u64),
+                    format_count(snap.files_scanned),
+                    inner.projects_found,
+                    inner.artifacts_found
                 );
-                if snap.bytes_found > 0 {
-                    stats.push_str(&format!(" · {}", format_bytes(snap.bytes_found)));
+                if inner.bytes_found > 0 {
+                    stats.push_str(&format!(" · {}", format_bytes(inner.bytes_found)));
                 }
+                if !throughput.is_empty() {
+                    stats.push_str(&throughput);
+                }
+                let (eng_bg, eng_bdr, eng_fg) = engine_badge_colors(snap.engine);
                 Frame::none()
                     .fill(theme::SURFACE_ALT)
                     .stroke(Stroke::new(1.0_f32, theme::AUDIO_BORDER))
@@ -879,37 +1222,44 @@ impl ProjectPurge {
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.spinner();
+                            theme::draw_pill_badge(ui, snap.engine.label(), eng_bg, eng_bdr, eng_fg);
                             ui.label(
                                 RichText::new(title)
                                     .size(11.5)
                                     .strong()
                                     .color(theme::AUDIO_ACCENT_LIGHT),
                             );
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(&stats)
-                                        .size(11.0)
-                                        .color(theme::TEXT_SECONDARY),
-                                )
-                                .truncate(),
+                            let time_w = if inner.elapsed_ms > 0 { 44.0 } else { 0.0 };
+                            let stats_w = (ui.available_width() - time_w).max(40.0);
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(stats_w, 18.0),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&stats)
+                                                .size(11.0)
+                                                .color(theme::TEXT_SECONDARY),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(&stats);
+                                },
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if snap.elapsed_ms > 0 {
+                                if inner.elapsed_ms > 0 {
                                     ui.label(
-                                        RichText::new(format!(
-                                            "{:.1}s",
-                                            snap.elapsed_ms as f64 / 1000.0
-                                        ))
-                                        .size(10.5)
-                                        .color(theme::TEXT_MUTED),
+                                        RichText::new(format_duration_ms(inner.elapsed_ms))
+                                            .size(10.5)
+                                            .color(theme::TEXT_MUTED),
                                     );
                                 }
                             });
                         });
-                        if !snap.current_path.is_empty() {
+                        if !inner.current_path.is_empty() {
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(&snap.current_path)
+                                    RichText::new(&inner.current_path)
                                         .size(10.0)
                                         .color(theme::TEXT_MUTED),
                                 )
@@ -917,7 +1267,7 @@ impl ProjectPurge {
                             );
                         }
                         ui.add_space(3.0);
-                        let frac = snap.fraction().unwrap_or(0.35);
+                        let frac = inner.fraction().unwrap_or(0.35);
                         ui.add(
                             egui::ProgressBar::new(frac)
                                 .desired_height(4.0)
@@ -1239,7 +1589,13 @@ impl ProjectPurge {
     }
 
     fn render_filter_and_sort_bar(&mut self, ui: &mut Ui) {
-        let busy = self.is_busy();
+        // Allow live filtering/sorting/searching while a scan is streaming results;
+        // only lock filters while a purge or confirmation modal is active.
+        let busy = self.confirming
+            || matches!(
+                self.job.as_ref().map(|j| &j.kind),
+                Some(JobKind::Purge { .. })
+            );
 
         // Ecosystem filter chips
         if !self.cached_ecosystems.is_empty() {
@@ -2258,6 +2614,50 @@ fn skipped_reason_colors(reason: &SkippedItemReason) -> (Color32, Color32, Color
     }
 }
 
+fn all_workspaces_label(count: usize) -> String {
+    format!("All workspaces ({count} folders)")
+}
+
+fn engine_badge_colors(engine: ProjectScanEngine) -> (Color32, Color32, Color32) {
+    match engine {
+        ProjectScanEngine::NtfsMft => (
+            theme::CLEANER_SOFT_BG,
+            theme::CLEANER_BORDER,
+            theme::CLEANER_ACCENT_LIGHT,
+        ),
+        ProjectScanEngine::Win32Parallel => (
+            theme::AUDIO_SOFT_BG,
+            theme::AUDIO_BORDER,
+            theme::AUDIO_ACCENT_LIGHT,
+        ),
+    }
+}
+
+fn format_duration_ms(ms: u64) -> String {
+    if ms < 1_000 {
+        format!("{ms} ms")
+    } else {
+        format!("{:.2}s", ms as f64 / 1000.0)
+    }
+}
+
+fn format_throughput(files_scanned: u64, duration_ms: u64) -> String {
+    if files_scanned == 0 || duration_ms < 50 {
+        return String::new();
+    }
+    let per_sec = (files_scanned as f64) / (duration_ms as f64 / 1000.0);
+    if !per_sec.is_finite() || per_sec < 1.0 {
+        return String::new();
+    }
+    if per_sec >= 1_000_000.0 {
+        format!(" · {:.1}M files/s", per_sec / 1_000_000.0)
+    } else if per_sec >= 1_000.0 {
+        format!(" · {:.1}k files/s", per_sec / 1_000.0)
+    } else {
+        format!(" · {:.0} files/s", per_sec)
+    }
+}
+
 fn format_count(n: u64) -> String {
     let s = n.to_string();
     let bytes = s.as_bytes();
@@ -2383,9 +2783,18 @@ mod tests {
         let mut purge = ProjectPurge::default();
         purge.path = r"E:\Projects".into();
         purge.discovered_roots = Some(vec![PathBuf::from(r"E:\Projects")]);
+        purge.discovered_drives = Some(vec![PathBuf::from(r"C:\"), PathBuf::from(r"E:\")]);
         let scan = fixture_scan();
         purge.selected.insert(scan.artifacts[1].path.clone());
         purge.scan = Some(scan);
+        purge.scan_stats = Some(ProjectScanStats {
+            engine: ProjectScanEngine::NtfsMft,
+            duration_ms: 145,
+            dirs_visited: 320,
+            files_scanned: 71_560,
+            git_native_checks: 4,
+            git_cli_calls: 0,
+        });
         purge.scan_generation = 1;
 
         let ctx = Context::default();
@@ -2452,6 +2861,7 @@ mod tests {
     fn filters_stale_age_and_sorting_work_accurately() {
         let mut purge = ProjectPurge::default();
         purge.discovered_roots = Some(Vec::new());
+        purge.discovered_drives = Some(Vec::new());
         purge.scan = Some(fixture_scan());
         purge.scan_generation = 1;
 
@@ -2500,6 +2910,7 @@ mod tests {
         let mut purge = ProjectPurge::default();
         purge.path = r"E:\Projects".into();
         purge.discovered_roots = Some(Vec::new());
+        purge.discovered_drives = Some(Vec::new());
         let scan = fixture_scan();
         purge.expanded_projects.insert(scan.projects[1].root.clone());
         purge.scan = Some(scan);
@@ -2567,6 +2978,189 @@ mod tests {
             assert!(
                 texts.iter().any(|t| t.contains("JS dependencies")),
                 "missing artifact kind badge at {width}"
+            );
+        }
+    }
+
+    #[test]
+    fn streaming_scan_updates_projects_live_and_completes_with_telemetry() {
+        let scan = fixture_scan();
+        let (done_tx, done_rx) = mpsc::channel();
+        let (art_tx, art_rx) = mpsc::channel();
+        let progress = Arc::new(Mutex::new(ProjectStreamProgress {
+            progress: ProjectScanProgress {
+                phase: "Measuring artifacts",
+                dirs_visited: 180,
+                projects_found: 2,
+                artifacts_found: 4,
+                artifacts_measured: 2,
+                bytes_found: 3_340_000_000,
+                current_path: r"E:\Projects\web-dashboard\node_modules".into(),
+                elapsed_ms: 210,
+            },
+            engine: ProjectScanEngine::NtfsMft,
+            files_scanned: 60_520,
+        }));
+
+        let mut purge = ProjectPurge::default();
+        purge.path = r"E:\Projects".into();
+        purge.discovered_roots = Some(vec![PathBuf::from(r"E:\Projects")]);
+        purge.discovered_drives = Some(vec![PathBuf::from(r"C:\"), PathBuf::from(r"E:\")]);
+        purge.scan_roots = vec![PathBuf::from(r"E:\Projects")];
+        purge.job = Some(ActiveJob {
+            rx: done_rx,
+            kind: JobKind::Scan {
+                cancel: Arc::new(AtomicBool::new(false)),
+                progress,
+                artifact_rx: art_rx,
+                multi_root: false,
+            },
+        });
+
+        // Stream 2 artifacts while scan is still running (including a duplicate to verify dedup)
+        art_tx.send(scan.artifacts[0].clone()).unwrap();
+        art_tx.send(scan.artifacts[0].clone()).unwrap();
+        art_tx.send(scan.artifacts[1].clone()).unwrap();
+        assert!(!purge.poll());
+        assert!(purge.is_scanning());
+        assert_eq!(purge.scan.as_ref().unwrap().artifacts.len(), 2);
+        assert_eq!(purge.scan.as_ref().unwrap().projects.len(), 2);
+
+        let ctx = Context::default();
+        theme::apply_theme(&ctx);
+        for (width, height) in [(720.0, 620.0), (960.0, 680.0)] {
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        Vec2::new(width, height),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let available = ui.available_width();
+                        purge.show(ui, true);
+                        assert!(
+                            ui.min_rect().width() <= available + 1.0,
+                            "streaming Project Purge overflowed at {width}"
+                        );
+                    });
+                },
+            );
+            let texts: Vec<&str> = output
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text()),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                texts.contains(&"NTFS MFT"),
+                "missing live engine pill at {width}"
+            );
+            assert!(
+                texts.contains(&"lumina-pro"),
+                "missing streamed project card while scanning at {width}"
+            );
+            assert!(
+                texts.contains(&"Cancel"),
+                "missing cancel button while scanning at {width}"
+            );
+        }
+
+        // Complete the scan with full telemetry
+        let final_stats = ProjectScanStats {
+            engine: ProjectScanEngine::NtfsMft,
+            duration_ms: 340,
+            dirs_visited: 320,
+            files_scanned: 71_560,
+            git_native_checks: 4,
+            git_cli_calls: 0,
+        };
+        done_tx
+            .send(Ok(Completed::Scan(ProjectScanOutput {
+                scan: scan.clone(),
+                roots: vec![PathBuf::from(r"E:\Projects")],
+                stats: final_stats,
+            })))
+            .unwrap();
+        assert!(!purge.poll());
+        assert!(!purge.is_scanning());
+        assert_eq!(purge.scan_stats, Some(final_stats));
+        assert_eq!(purge.scan.as_ref().unwrap().artifacts.len(), 4);
+    }
+
+    #[test]
+    fn multi_workspace_drive_chips_and_admin_mft_tip_fit_without_overflow() {
+        let mut purge = ProjectPurge::default();
+        purge.is_elevated = false;
+        purge.path = r"E:\".into();
+        purge.discovered_roots = Some(vec![
+            PathBuf::from(r"C:\Users\dev\Projects"),
+            PathBuf::from(r"D:\Workspaces\frontend"),
+            PathBuf::from(r"E:\projectAgy2026"),
+        ]);
+        purge.discovered_drives = Some(vec![
+            PathBuf::from(r"C:\"),
+            PathBuf::from(r"D:\"),
+            PathBuf::from(r"E:\"),
+        ]);
+        purge.scan = Some(fixture_scan());
+        purge.scan_roots = vec![PathBuf::from(r"E:\")];
+        purge.scan_stats = Some(ProjectScanStats {
+            engine: ProjectScanEngine::Win32Parallel,
+            duration_ms: 820,
+            dirs_visited: 4_200,
+            files_scanned: 145_000,
+            git_native_checks: 12,
+            git_cli_calls: 1,
+        });
+        purge.scan_generation = 1;
+
+        let ctx = Context::default();
+        theme::apply_theme(&ctx);
+        for (width, height) in [(720.0, 640.0), (960.0, 700.0), (1200.0, 760.0)] {
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        Vec2::new(width, height),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let available = ui.available_width();
+                        purge.show(ui, true);
+                        assert!(
+                            ui.min_rect().width() <= available + 1.0,
+                            "multi-workspace/drive chips overflowed at {width}: min={:?}, avail={available}",
+                            ui.min_rect()
+                        );
+                    });
+                },
+            );
+            let texts: Vec<&str> = output
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text()),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                texts.contains(&"Scan All Workspaces"),
+                "missing Scan All Workspaces button at {width}"
+            );
+            assert!(
+                texts.contains(&"Win32 Parallel"),
+                "missing Win32 Parallel telemetry pill at {width}"
+            );
+            assert!(
+                texts.contains(&"Run as Admin"),
+                "missing Run as Admin MFT tip button at {width}"
             );
         }
     }

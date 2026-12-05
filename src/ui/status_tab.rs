@@ -32,7 +32,7 @@ use process_inspector::{ProcessAction, ProcessInspector};
 
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 pub const CHARGING_TAB_ARG: &str = "charging";
-const HISTORY_LENGTH: usize = 30;
+const HISTORY_LENGTH: usize = 60;
 const COMPACT_SIZE: [f32; 2] = [365.0, 714.0];
 const FLOATING_SIZE: [f32; 2] = [384.0, 38.0];
 const STATUS_ACCENT: Color32 = theme::AUDIO_ACCENT_LIGHT;
@@ -114,7 +114,11 @@ impl StatusWorker {
                             if let Ok(mut latest) = output.lock() {
                                 *latest = Some(StatusReading { snapshot, mode });
                             }
-                            ctx.request_repaint_of(ViewportId::ROOT);
+                            if mode == SamplingMode::Compact {
+                                ctx.request_repaint();
+                            } else {
+                                ctx.request_repaint_of(ViewportId::ROOT);
+                            }
                         }
                         next_sample = Instant::now() + SAMPLE_INTERVAL;
                     }
@@ -174,7 +178,8 @@ pub struct StatusTab {
     process_inspector: ProcessInspector,
     pinned_processes: HashSet<ProcessKey>,
     pinned_generation: u64,
-    cached_process_key: (u64, usize, usize, String, ProcessColumn, bool, u64),
+    cached_process_key: (u64, usize, usize, ProcessColumn, bool, u64),
+    cached_process_query: String,
     cached_process_indices: Vec<usize>,
     compact: Option<ViewportBuilder>,
     compact_move: PanelMove,
@@ -214,7 +219,8 @@ impl StatusTab {
             process_inspector: ProcessInspector::default(),
             pinned_processes: HashSet::new(),
             pinned_generation: 0,
-            cached_process_key: (0, 0, 0, String::new(), ProcessColumn::Cpu, true, 0),
+            cached_process_key: (0, 0, 0, ProcessColumn::Cpu, true, 0),
+            cached_process_query: String::new(),
             cached_process_indices: Vec::new(),
             compact: None,
             compact_move: PanelMove::default(),
@@ -321,14 +327,29 @@ impl StatusTab {
         };
         if self.worker.mode != mode {
             self.processes_ready = false;
+            let stale_history = self
+                .last_reading
+                .is_none_or(|t| t.elapsed() > Duration::from_secs(60));
             if !matches!(
                 self.worker.mode,
                 SamplingMode::Compact | SamplingMode::Dashboard
-            ) {
+            ) && stale_history
+            {
                 self.history.clear();
                 self.snapshot = None;
                 self.last_reading = None;
                 self.worker.take_sample();
+            } else if matches!(mode, SamplingMode::Compact | SamplingMode::Dashboard)
+                && self
+                    .last_reading
+                    .is_some_and(|t| t.elapsed() > Duration::from_secs(3))
+                && !self.history.is_empty()
+            {
+                // Insert a clean break marker instead of erasing recent history on quick tab switches.
+                if self.history.len() == HISTORY_LENGTH {
+                    self.history.pop_front();
+                }
+                self.history.push_back([None; 9]);
             }
         }
         self.worker.set_mode(mode);
@@ -365,18 +386,18 @@ impl StatusTab {
                 self.history.pop_front();
             }
             self.history.push_back([
-                snapshot.cpu_percent,
-                snapshot.gpu_percent,
-                memory_percent(&snapshot),
+                sanitize_percent(snapshot.cpu_percent),
+                sanitize_percent(snapshot.gpu_percent),
+                sanitize_percent(memory_percent(&snapshot)),
                 snapshot.disk_read_per_sec.map(|value| value as f32),
                 snapshot.network_down_per_sec.map(|value| value as f32),
                 snapshot
                     .battery
                     .as_ref()
-                    .map(|battery| f32::from(battery.percent)),
+                    .map(|battery| f32::from(battery.percent.min(100))),
                 snapshot.disk_write_per_sec.map(|value| value as f32),
                 snapshot.network_up_per_sec.map(|value| value as f32),
-                snapshot.disk_busy,
+                sanitize_percent(snapshot.disk_busy),
             ]);
             self.snapshot = Some(snapshot);
             self.snapshot_generation = self.snapshot_generation.wrapping_add(1);
@@ -435,7 +456,7 @@ impl StatusTab {
         }
         ui.add_space(5.0);
         for row in [[6, 0, 1, 2], [5, 7, 4, 8]] {
-            let width = (ui.available_width() - 3.0 * ui.spacing().item_spacing.x) / 4.0;
+            let width = ((ui.available_width() - 3.0 * ui.spacing().item_spacing.x) / 4.0).max(80.0);
             ui.horizontal(|ui| {
                 for index in row {
                     if index < 6 {
@@ -459,8 +480,8 @@ impl StatusTab {
             .rounding(theme::CARD_ROUNDING)
             .inner_margin(Margin::same(10.0));
         frame.show(ui, |ui| ui.vertical(|ui| {
-            ui.set_width(width - 22.0);
-            ui.set_min_height(88.0);
+            ui.set_width((width - 22.0).max(40.0));
+            ui.set_min_height(98.0);
             ui.spacing_mut().item_spacing.y = 3.0;
             let title = match index {6 => "Health", 7 => "Free space", _ => "Thermal"};
             ui.label(RichText::new(title).size(12.0).strong().color(theme::ACCENT_LIGHT));
@@ -562,7 +583,8 @@ impl StatusTab {
             .inner_margin(Margin::same(margin))
             .show(ui, |ui| {
                 ui.vertical(|ui| {
-                    ui.set_width(width - 2.0 * (margin + 1.0));
+                    ui.set_width((width - 2.0 * (margin + 1.0)).max(40.0));
+                    ui.set_min_height(98.0);
                     ui.spacing_mut().item_spacing.y = 3.0;
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(label).size(12.0).strong().color(color));
@@ -636,8 +658,10 @@ impl StatusTab {
     fn show_freshness(&self, ui: &mut Ui) {
         let (label, color) = match self.last_reading {
             Some(time) if time.elapsed() < Duration::from_secs(4) => {
-                ui.ctx()
-                    .request_repaint_after(Duration::from_secs(4).saturating_sub(time.elapsed()));
+                let wait = Duration::from_secs(4)
+                    .saturating_sub(time.elapsed())
+                    .max(Duration::from_millis(250));
+                ui.ctx().request_repaint_after(wait);
                 ("Live", theme::STATUS_OK)
             }
             Some(_) => ("Updates delayed", theme::ACCENT_LIGHT),
@@ -649,64 +673,203 @@ impl StatusTab {
     }
 
     fn draw_history(&self, ui: &mut Ui, index: usize, color: Color32) {
-        let (rect, response) =
-            ui.allocate_exact_size(Vec2::new(ui.available_width(), 25.0), Sense::hover());
+        let avail_w = ui.available_width().max(40.0);
+        let chart_h = if avail_w >= 150.0 { 36.0 } else { 28.0 };
+        let (rect, response) = ui.allocate_exact_size(Vec2::new(avail_w, chart_h), Sense::hover());
         let painter = ui.painter_at(rect);
+
+        // Styled dark plot surface
+        painter.rect_filled(rect, Rounding::same(5.0), theme::SURFACE_ALT);
+        painter.rect_stroke(
+            rect,
+            Rounding::same(5.0),
+            Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
+        );
+
         let secondary = match index {
             3 => Some(6),
             4 => Some(7),
             _ => None,
         };
         let ceiling = if let Some(second) = secondary {
-            self.history
+            let raw_max = self
+                .history
                 .iter()
                 .flat_map(|sample| [sample[index], sample[second]])
                 .flatten()
-                .fold(1.0, f32::max)
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .fold(0.0_f32, f32::max);
+            nice_rate_ceiling(raw_max)
         } else {
             100.0
         };
-        let baseline = rect.bottom() - 2.0;
-        let height = rect.height() - 4.0;
-        let step = rect.width() / HISTORY_LENGTH as f32;
-        for fraction in [0.0, 0.5, 1.0] {
-            painter.hline(
-                rect.x_range(),
-                baseline - height * fraction,
-                Stroke::new(1.0_f32, theme::TRACK_BG),
-            );
+
+        let plot = rect.shrink2(Vec2::new(3.0, 3.0));
+        if plot.width() <= 2.0 || plot.height() <= 2.0 {
+            return;
         }
-        for (series, tint) in
-            std::iter::once((index, color)).chain(secondary.map(|second| (second, SECONDARY_RATE)))
-        {
-            let mut previous = None;
-            for (slot, sample) in (HISTORY_LENGTH - self.history.len()..).zip(&self.history) {
-                let position = sample[series].map(|value| {
-                    Pos2::new(
-                        rect.left() + (slot as f32 + 0.5) * step,
-                        baseline - (value / ceiling).clamp(0.0, 1.0) * height,
-                    )
-                });
-                if let (Some(left), Some(right)) = (previous, position) {
-                    painter.line_segment([left, right], Stroke::new(1.5_f32, tint));
+        let baseline = plot.bottom();
+        let height = plot.height();
+        let count = self.history.len();
+        let offset = HISTORY_LENGTH.saturating_sub(count);
+        let slot_x = |slot: usize| -> f32 {
+            if HISTORY_LENGTH <= 1 {
+                plot.center().x
+            } else {
+                plot.left() + (slot as f32 / (HISTORY_LENGTH - 1) as f32) * plot.width()
+            }
+        };
+        let val_y = |value: f32| -> f32 {
+            let ratio = if ceiling > 0.0 && value.is_finite() {
+                (value / ceiling).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            baseline - ratio * height
+        };
+
+        // Subtle horizontal gridlines (0%, 50%, 100%)
+        let grid_color = theme::BORDER_SUBTLE.gamma_multiply(0.6);
+        for fraction in [0.0_f32, 0.5, 1.0] {
+            let y = baseline - height * fraction;
+            painter.hline(plot.x_range(), y, Stroke::new(1.0_f32, grid_color));
+        }
+
+        // Draw secondary series first (behind primary), then primary with translucent area fill
+        let series_list: [(usize, Color32, f32, f32); 2] = if let Some(second) = secondary {
+            [(second, SECONDARY_RATE, 1.25, 0.08), (index, color, 1.6, 0.22)]
+        } else {
+            [(index, color, 1.6, 0.24), (index, color, 0.0, 0.0)]
+        };
+        let iter_len = if secondary.is_some() { 2 } else { 1 };
+
+        for &(series, tint, stroke_w, fill_alpha) in &series_list[..iter_len] {
+            let mut run: Vec<Pos2> = Vec::with_capacity(count);
+            let mut last_pt: Option<Pos2> = None;
+
+            let flush_run = |pts: &mut Vec<Pos2>| {
+                if pts.len() >= 2 {
+                    paint_area_fill(&painter, pts, baseline, tint, fill_alpha);
+                    painter.add(egui::Shape::line(
+                        std::mem::take(pts),
+                        Stroke::new(stroke_w, tint),
+                    ));
+                } else {
+                    pts.clear();
                 }
-                previous = position;
+            };
+
+            for (i, sample) in self.history.iter().enumerate() {
+                let slot = offset + i;
+                match sample[series].filter(|v| v.is_finite() && *v >= 0.0) {
+                    Some(v) => {
+                        let pt = Pos2::new(slot_x(slot), val_y(v));
+                        run.push(pt);
+                        last_pt = Some(pt);
+                    }
+                    None => flush_run(&mut run),
+                }
             }
-            if let Some(point) = previous {
-                painter.circle_filled(point, 1.9, tint);
+            flush_run(&mut run);
+
+            if let Some(tip) = last_pt {
+                painter.circle_filled(tip, 3.4, tint.gamma_multiply(0.28));
+                painter.circle_filled(tip, 1.9, tint);
             }
         }
-        response.on_hover_text(match index {
-            3 => format!(
-                "Last 30 samples · Read and write · Scale 0–{}",
-                rate(Some(ceiling as u64))
-            ),
-            4 => format!(
-                "Last 30 samples · Download and upload · Scale 0–{}",
-                rate(Some(ceiling as u64))
-            ),
-            _ => "Last 30 samples · Scale 0–100%".into(),
-        });
+
+        // Subtle top-right scale label
+        let scale_label = if secondary.is_some() {
+            rate(Some(ceiling.round() as u64))
+        } else {
+            "100%".to_owned()
+        };
+        painter.text(
+            Pos2::new(plot.right() - 1.0, plot.top()),
+            egui::Align2::RIGHT_TOP,
+            &scale_label,
+            egui::FontId::proportional(8.5),
+            theme::TEXT_MUTED.gamma_multiply(0.85),
+        );
+
+        // Interactive hover crosshair + exact sample inspection
+        let mut hovered_sample: Option<(usize, [Option<f32>; 9])> = None;
+        if response.hovered() {
+            if let Some(pointer) = ui.ctx().pointer_hover_pos() {
+                if rect.contains(pointer) && count > 0 {
+                    let frac = ((pointer.x - plot.left()) / plot.width()).clamp(0.0, 1.0);
+                    let target_slot = (frac * (HISTORY_LENGTH - 1) as f32).round() as usize;
+                    let clamped_slot = target_slot.clamp(offset, HISTORY_LENGTH - 1);
+                    let hist_idx = clamped_slot - offset;
+                    if let Some(&sample) = self.history.get(hist_idx) {
+                        let cx = slot_x(clamped_slot);
+                        painter.vline(
+                            cx,
+                            plot.y_range(),
+                            Stroke::new(1.0_f32, theme::TEXT_MUTED.gamma_multiply(0.7)),
+                        );
+                        if let Some(v) = sample[index].filter(|v| v.is_finite() && *v >= 0.0) {
+                            let pt = Pos2::new(cx, val_y(v));
+                            painter.circle_filled(pt, 4.5, color.gamma_multiply(0.32));
+                            painter.circle_filled(pt, 2.4, color);
+                        }
+                        if let Some(second) = secondary {
+                            if let Some(v) = sample[second].filter(|v| v.is_finite() && *v >= 0.0) {
+                                let pt = Pos2::new(cx, val_y(v));
+                                painter.circle_filled(pt, 4.0, SECONDARY_RATE.gamma_multiply(0.32));
+                                painter.circle_filled(pt, 2.2, SECONDARY_RATE);
+                            }
+                        }
+                        let samples_ago = count.saturating_sub(1 + hist_idx);
+                        hovered_sample = Some((samples_ago, sample));
+                    }
+                }
+            }
+        }
+
+        if let Some((ago, sample)) = hovered_sample {
+            let age_label = if ago == 0 {
+                "Latest sample".to_owned()
+            } else {
+                format!("{ago}s ago")
+            };
+            let tip = match index {
+                3 => format!(
+                    "Disk I/O ({age_label})\nRead: {} · Write: {}\nScale: 0–{scale_label}",
+                    rate(sample[3].map(|v| v.max(0.0) as u64)),
+                    rate(sample[6].map(|v| v.max(0.0) as u64)),
+                ),
+                4 => format!(
+                    "Network ({age_label})\nDown: {} · Up: {}\nScale: 0–{scale_label}",
+                    rate(sample[4].map(|v| v.max(0.0) as u64)),
+                    rate(sample[7].map(|v| v.max(0.0) as u64)),
+                ),
+                8 => format!(
+                    "Disk activity ({age_label}): {}\nScale: 0–100%",
+                    percent(sample[8]),
+                ),
+                _ => {
+                    let name = METRICS.get(index).map_or("Metric", |(n, _)| *n);
+                    format!(
+                        "{name} ({age_label}): {}\nScale: 0–100%",
+                        percent(sample[index]),
+                    )
+                }
+            };
+            response.on_hover_text(tip);
+        } else {
+            response.on_hover_text(match index {
+                3 => format!(
+                    "Last {HISTORY_LENGTH}s · Read & write · Scale 0–{scale_label}\nHover chart to inspect values"
+                ),
+                4 => format!(
+                    "Last {HISTORY_LENGTH}s · Download & upload · Scale 0–{scale_label}\nHover chart to inspect values"
+                ),
+                _ => format!(
+                    "Last {HISTORY_LENGTH}s · Scale 0–100%\nHover chart to inspect values"
+                ),
+            });
+        }
     }
 
     fn show_processes(&mut self, ui: &mut Ui) {
@@ -779,12 +942,11 @@ impl StatusTab {
             self.snapshot_generation,
             sample.processes.as_ptr() as usize,
             sample.processes.len(),
-            self.process_query.clone(),
             self.sort_column,
             self.descending,
             self.pinned_generation,
         );
-        if self.cached_process_key != cache_key {
+        if self.cached_process_key != cache_key || self.cached_process_query != self.process_query {
             let query = self.process_query.trim().to_lowercase();
             let mut indices: Vec<usize> = sample
                 .processes
@@ -829,6 +991,8 @@ impl StatusTab {
             });
             self.cached_process_indices = indices;
             self.cached_process_key = cache_key;
+            self.cached_process_query.clear();
+            self.cached_process_query.push_str(&self.process_query);
         }
         if self.cached_process_indices.is_empty() {
             ui.label("No matching processes");
@@ -1339,16 +1503,19 @@ fn process_row(
     );
     super::app_icons::paint(ui, icon_rect, &process.name, icon.as_ref());
 
+    let cpu_text = percent(process.cpu_percent);
+    let mem_text = format_bytes(process.memory_bytes);
+    let pid_text = process.pid.to_string();
     let values = [
-        process.name.clone(),
-        percent(process.cpu_percent),
-        format_bytes(process.memory_bytes),
-        process.pid.to_string(),
+        process.name.as_str(),
+        cpu_text.as_str(),
+        mem_text.as_str(),
+        pid_text.as_str(),
     ];
     let mut left = rect.left();
     for (index, (value, width)) in values.into_iter().zip(widths).enumerate() {
         if index == 1 {
-            if let Some(load) = process.cpu_percent {
+            if let Some(load) = process.cpu_percent.filter(|v| v.is_finite()) {
                 let track = egui::Rect::from_min_size(
                     Pos2::new(left + 8.0, rect.bottom() - 3.0),
                     Vec2::new((width - 16.0).max(1.0), 2.0),
@@ -1379,11 +1546,15 @@ fn process_row(
         left += width + gap;
     }
 
-    response.on_hover_text(if pinned {
-        format!("{} · Pinned", process.name)
+    if response.hovered() {
+        if pinned {
+            response.on_hover_text(format!("{} · Pinned", process.name))
+        } else {
+            response.on_hover_text(&process.name)
+        }
     } else {
-        process.name.clone()
-    })
+        response
+    }
 }
 
 #[cfg(windows)]
@@ -1474,9 +1645,92 @@ fn focus_main_window(ctx: &Context) {
     ctx.send_viewport_cmd(ViewportCommand::Focus);
 }
 
+fn sanitize_percent(value: Option<f32>) -> Option<f32> {
+    value.filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 100.0))
+}
+
+fn nice_rate_ceiling(raw_max: f32) -> f32 {
+    if !raw_max.is_finite() || raw_max <= 0.0 {
+        return 1024.0;
+    }
+    let target = (raw_max * 1.15).max(1024.0);
+    // Clean binary/decimal steps from 1 KB/s up to 100 GB/s
+    const STEPS: [f32; 22] = [
+        1_024.0,
+        4_096.0,
+        16_384.0,
+        65_536.0,
+        262_144.0,
+        524_288.0,
+        1_048_576.0,
+        2_097_152.0,
+        5_242_880.0,
+        10_485_760.0,
+        26_214_400.0,
+        52_428_800.0,
+        104_857_600.0,
+        262_144_000.0,
+        524_288_000.0,
+        1_073_741_824.0,
+        2_147_483_648.0,
+        5_368_709_120.0,
+        10_737_418_240.0,
+        26_843_545_600.0,
+        53_687_091_200.0,
+        107_374_182_400.0,
+    ];
+    for step in STEPS {
+        if target <= step {
+            return step;
+        }
+    }
+    target
+}
+
+fn paint_area_fill(
+    painter: &egui::Painter,
+    points: &[Pos2],
+    baseline: f32,
+    tint: Color32,
+    top_alpha: f32,
+) {
+    if points.len() < 2 || top_alpha <= 0.0 {
+        return;
+    }
+    let top_col = tint.gamma_multiply(top_alpha);
+    let bot_col = tint.gamma_multiply(0.02);
+    let mut mesh = egui::Mesh::default();
+    mesh.vertices.reserve(points.len() * 2);
+    mesh.indices.reserve((points.len() - 1) * 6);
+    for (i, &pt) in points.iter().enumerate() {
+        let base_idx = (i * 2) as u32;
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: pt,
+            uv: egui::epaint::WHITE_UV,
+            color: top_col,
+        });
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: Pos2::new(pt.x, baseline),
+            uv: egui::epaint::WHITE_UV,
+            color: bot_col,
+        });
+        if i + 1 < points.len() {
+            mesh.indices.extend_from_slice(&[
+                base_idx,
+                base_idx + 1,
+                base_idx + 2,
+                base_idx + 1,
+                base_idx + 3,
+                base_idx + 2,
+            ]);
+        }
+    }
+    painter.add(egui::Shape::mesh(mesh));
+}
+
 fn memory_percent(sample: &StatusSnapshot) -> Option<f32> {
     let total = sample.memory_total.filter(|total| *total > 0)?;
-    Some(100.0 * sample.memory_used? as f32 / total as f32)
+    Some((100.0 * sample.memory_used? as f32 / total as f32).clamp(0.0, 100.0))
 }
 
 type RateValue = (&'static str, Option<u64>);
@@ -1509,7 +1763,9 @@ fn rate_value(ui: &mut Ui, (label, bytes): RateValue, color: Color32) {
 }
 
 fn percent(value: Option<f32>) -> String {
-    value.map_or_else(|| "—".into(), |value| format!("{value:.1}%"))
+    value
+        .filter(|v| v.is_finite())
+        .map_or_else(|| "—".into(), |value| format!("{value:.1}%"))
 }
 
 fn rate(value: Option<u64>) -> String {
@@ -1727,5 +1983,78 @@ mod layout_tests {
             .collect();
         assert!(labels.contains(&"Parent chain"), "{labels:?}");
         assert!(labels.contains(&"Copy summary"), "{labels:?}");
+    }
+
+    #[test]
+    fn history_chart_scales_cleanly_and_handles_nan_gaps_and_hover() {
+        assert_eq!(sanitize_percent(Some(f32::NAN)), None);
+        assert_eq!(sanitize_percent(Some(f32::INFINITY)), None);
+        assert_eq!(sanitize_percent(Some(-12.0)), Some(0.0));
+        assert_eq!(sanitize_percent(Some(135.0)), Some(100.0));
+        assert_eq!(sanitize_percent(Some(42.5)), Some(42.5));
+
+        assert_eq!(nice_rate_ceiling(0.0), 1024.0);
+        assert_eq!(nice_rate_ceiling(f32::NAN), 1024.0);
+        assert_eq!(nice_rate_ceiling(f32::INFINITY), 1024.0);
+        assert!(nice_rate_ceiling(10_000_000.0) >= 10_000_000.0 * 1.15);
+
+        let ctx = Context::default();
+        theme::apply_theme(&ctx);
+        let mut tab = StatusTab::with_tray(ctx.clone(), None);
+        tab.snapshot = Some(StatusSnapshot {
+            cpu_percent: Some(54.2),
+            gpu_percent: Some(31.0),
+            memory_used: Some(10_000_000_000),
+            memory_total: Some(16_000_000_000),
+            disk_read_per_sec: Some(22_000_000),
+            disk_write_per_sec: Some(4_500_000),
+            network_down_per_sec: Some(12_500_000),
+            network_up_per_sec: Some(1_800_000),
+            ..Default::default()
+        });
+        for i in 0..40 {
+            if i == 15 {
+                tab.history.push_back([None; 9]);
+                continue;
+            }
+            let cpu = if i == 10 {
+                Some(f32::NAN)
+            } else {
+                Some((20.0 + (i as f32) * 1.5).min(100.0))
+            };
+            tab.history.push_back([
+                cpu,
+                Some(25.0),
+                Some(62.5),
+                Some((i as f32) * 600_000.0),
+                Some((i as f32) * 350_000.0),
+                Some(88.0),
+                Some((i as f32) * 120_000.0),
+                Some((i as f32) * 50_000.0),
+                Some(18.0),
+            ]);
+        }
+
+        for width in [720.0, 960.0, 1200.0] {
+            let screen = egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 650.0));
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events: vec![egui::Event::PointerMoved(Pos2::new(width * 0.4, 105.0))],
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        let available = ui.available_width();
+                        tab.show(ui);
+                        assert!(
+                            ui.min_rect().width() <= available + 1.0,
+                            "status dashboard with history overflowed {width}: {:?}",
+                            ui.min_rect()
+                        );
+                    });
+                },
+            );
+        }
     }
 }

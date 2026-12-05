@@ -194,16 +194,33 @@ mod windows_status {
             }
 
             let network = NetworkSample::read();
-            if let (Some(current), Some(previous)) = (&network, &self.last_network) {
-                let (down, up) = current.rates_since(previous);
-                snapshot.network_down_per_sec = Some(down);
-                snapshot.network_up_per_sec = Some(up);
-            }
             snapshot.network_label = network
                 .as_ref()
                 .map(|network| network.label.clone())
                 .unwrap_or_default();
-            self.last_network = network;
+            let keep_previous = match (&network, &self.last_network) {
+                (Some(current), Some(previous)) => {
+                    let elapsed = current
+                        .time
+                        .saturating_duration_since(previous.time)
+                        .as_secs_f64();
+                    if elapsed < NetworkSample::MIN_RATE_WINDOW_SECS {
+                        // Preserve the previous baseline across rapid tab/mode switches so the
+                        // next normal tick produces a clean rate without a fake 100x spike.
+                        true
+                    } else {
+                        if let Some((down, up)) = current.rates_since(previous) {
+                            snapshot.network_down_per_sec = Some(down);
+                            snapshot.network_up_per_sec = Some(up);
+                        }
+                        false
+                    }
+                }
+                _ => false,
+            };
+            if !keep_previous {
+                self.last_network = network;
+            }
             snapshot.battery = battery_status();
 
             if include_processes {
@@ -345,37 +362,40 @@ mod windows_status {
         }
 
         fn gpu_usage(&mut self, counter: isize) -> Option<f32> {
-            let mut buffer_bytes = 0;
-            let mut item_count = 0;
-            let status = unsafe {
-                PdhGetFormattedCounterArrayW(
-                    counter,
-                    PDH_FMT_DOUBLE,
-                    &mut buffer_bytes,
-                    &mut item_count,
-                    None,
-                )
-            };
-            if status != PDH_MORE_DATA || buffer_bytes == 0 {
-                return None;
-            }
-
             let item_size = size_of::<PDH_FMT_COUNTERVALUE_ITEM_W>();
-            // PDH returns item structs and their names in the same aligned buffer.
-            self.gpu_buffer.resize_with(
-                (buffer_bytes as usize).div_ceil(item_size),
-                PDH_FMT_COUNTERVALUE_ITEM_W::default,
-            );
-            let status = unsafe {
-                PdhGetFormattedCounterArrayW(
-                    counter,
-                    PDH_FMT_DOUBLE,
-                    &mut buffer_bytes,
-                    &mut item_count,
-                    Some(self.gpu_buffer.as_mut_ptr()),
-                )
-            };
-            if status != 0 {
+            let mut buffer_bytes = (self.gpu_buffer.len() * item_size) as u32;
+            let mut item_count = 0;
+            let mut succeeded = false;
+            for _ in 0..3 {
+                let buf_ptr = if self.gpu_buffer.is_empty() {
+                    None
+                } else {
+                    Some(self.gpu_buffer.as_mut_ptr())
+                };
+                let status = unsafe {
+                    PdhGetFormattedCounterArrayW(
+                        counter,
+                        PDH_FMT_DOUBLE,
+                        &mut buffer_bytes,
+                        &mut item_count,
+                        buf_ptr,
+                    )
+                };
+                if status == 0 {
+                    succeeded = true;
+                    break;
+                }
+                if status != PDH_MORE_DATA || buffer_bytes == 0 {
+                    return None;
+                }
+                // PDH returns item structs and their names in the same aligned buffer.
+                // Reserve small extra headroom so newly spawned GPU engines rarely require retries.
+                let needed_items = (buffer_bytes as usize).div_ceil(item_size) + 8;
+                self.gpu_buffer
+                    .resize_with(needed_items, PDH_FMT_COUNTERVALUE_ITEM_W::default);
+                buffer_bytes = (self.gpu_buffer.len() * item_size) as u32;
+            }
+            if !succeeded {
                 return None;
             }
 
@@ -553,6 +573,9 @@ mod windows_status {
             })
         }
 
+        const MIN_RATE_WINDOW_SECS: f64 = 0.05;
+        const MAX_RATE_WINDOW_SECS: f64 = 15.0;
+
         pub(crate) fn bytes_since(&self, previous: &Self) -> Option<(u64, u64, f64)> {
             let mut received = 0u64;
             let mut sent = 0u64;
@@ -564,18 +587,19 @@ mod windows_status {
                     sent = sent.saturating_add(current_out.saturating_sub(previous_out));
                 }
             }
-            let seconds = self.time.duration_since(previous.time).as_secs_f64();
-            (matched && seconds > 0.0).then_some((received, sent, seconds))
+            let seconds = self.time.saturating_duration_since(previous.time).as_secs_f64();
+            (matched && seconds.is_finite() && seconds > 0.0).then_some((received, sent, seconds))
         }
 
-        fn rates_since(&self, previous: &Self) -> (u64, u64) {
-            let Some((received, sent, seconds)) = self.bytes_since(previous) else {
-                return (0, 0);
-            };
-            (
+        fn rates_since(&self, previous: &Self) -> Option<(u64, u64)> {
+            let (received, sent, seconds) = self.bytes_since(previous)?;
+            if !(Self::MIN_RATE_WINDOW_SECS..=Self::MAX_RATE_WINDOW_SECS).contains(&seconds) {
+                return None;
+            }
+            Some((
                 bytes(received as f64 / seconds),
                 bytes(sent as f64 / seconds),
-            )
+            ))
         }
     }
 
@@ -596,5 +620,39 @@ mod windows_status {
             remaining_seconds: (plugged_in == Some(false) && power.BatteryLifeTime != u32::MAX)
                 .then_some(power.BatteryLifeTime),
         })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::time::Duration;
+
+        fn sample_at(time: Instant, in_octets: u64, out_octets: u64) -> NetworkSample {
+            let mut octets = HashMap::new();
+            octets.insert(GUID::from_u128(1), (in_octets, out_octets));
+            NetworkSample {
+                label: "Ethernet".into(),
+                time,
+                octets,
+            }
+        }
+
+        #[test]
+        fn rates_since_rejects_tiny_and_stale_windows_to_prevent_chart_spikes() {
+            let t0 = Instant::now();
+            let prev = sample_at(t0, 1_000, 500);
+
+            // Normal 1-second window computes exact byte/sec rates.
+            let normal = sample_at(t0 + Duration::from_secs(1), 11_000, 2_500);
+            assert_eq!(normal.rates_since(&prev), Some((10_000, 2_000)));
+
+            // Tiny 10ms window (e.g. rapid mode switch) is rejected instead of 100x spiking.
+            let tiny = sample_at(t0 + Duration::from_millis(10), 11_000, 2_500);
+            assert_eq!(tiny.rates_since(&prev), None);
+
+            // Stale 30s post-sleep window is rejected.
+            let stale = sample_at(t0 + Duration::from_secs(30), 301_000, 60_500);
+            assert_eq!(stale.rates_since(&prev), None);
+        }
     }
 }

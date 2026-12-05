@@ -22,12 +22,16 @@ struct Inventory {
 #[derive(Default)]
 pub struct Startup {
     data: Inventory,
+    inventory_generation: u64,
     job: Option<Receiver<Result<Inventory, String>>>,
     loaded: bool,
     filter: usize,
     enabled_filter: Option<bool>,
     pending: Option<Entry>,
     error: Option<String>,
+    cached_key: (u64, usize, usize, usize, Option<bool>),
+    cached_query: String,
+    cached_rows: Vec<usize>,
 }
 
 #[cfg(windows)]
@@ -75,6 +79,7 @@ impl Startup {
                         .entries
                         .sort_by_cached_key(|row| row.name.to_lowercase());
                     self.data = inventory;
+                    self.inventory_generation = self.inventory_generation.wrapping_add(1);
                     self.job = None;
                 }
                 Ok(Err(error)) => {
@@ -92,6 +97,21 @@ impl Startup {
             ui.heading("Startup");
             if self.job.is_some() {
                 ui.spinner();
+            } else if ui.small_button("Refresh").clicked() {
+                self.refresh(ui.ctx());
+            }
+            if !self.data.entries.is_empty() {
+                let enabled_cnt = self.data.entries.iter().filter(|e| e.enabled).count();
+                let disabled_cnt = self.data.entries.len().saturating_sub(enabled_cnt);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{enabled_cnt} enabled · {disabled_cnt} disabled"
+                        ))
+                        .small()
+                        .color(super::theme::TEXT_SECONDARY),
+                    );
+                });
             }
         });
         ui.horizontal_wrapped(|ui| {
@@ -159,33 +179,56 @@ impl Startup {
                 });
             });
         }
-        let query = query.trim().to_lowercase();
-        let rows: Vec<_> = self
-            .data
-            .entries
-            .iter()
-            .filter(|e| {
-                (self.filter == 0 || (e.kind == "Service") == (self.filter == 2))
-                    && self
-                        .enabled_filter
-                        .is_none_or(|enabled| enabled == e.enabled)
-                    && (query.is_empty()
-                        || e.name.to_lowercase().contains(&query)
-                        || e.details.to_lowercase().contains(&query))
-            })
-            .collect();
+        let cache_key = (
+            self.inventory_generation,
+            self.data.entries.as_ptr() as usize,
+            self.data.entries.len(),
+            self.filter,
+            self.enabled_filter,
+        );
+        if self.cached_key != cache_key || self.cached_query != query {
+            let trimmed = query.trim().to_lowercase();
+            self.cached_rows = self
+                .data
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| {
+                    (self.filter == 0 || (e.kind == "Service") == (self.filter == 2))
+                        && self
+                            .enabled_filter
+                            .is_none_or(|enabled| enabled == e.enabled)
+                        && (trimmed.is_empty()
+                            || e.name.to_lowercase().contains(&trimmed)
+                            || e.details.to_lowercase().contains(&trimmed))
+                })
+                .map(|(idx, _)| idx)
+                .collect();
+            self.cached_key = cache_key;
+            self.cached_query.clear();
+            self.cached_query.push_str(query);
+        }
+        let visible_len = self.cached_rows.len();
         if !self.data.entries.is_empty() {
             ui.weak(format!(
                 "Showing {} of {} entries",
-                rows.len(),
+                visible_len,
                 self.data.entries.len()
             ));
         }
-        if rows.is_empty() && self.job.is_none() {
+        if visible_len == 0 && self.job.is_none() {
             ui.label("No matching startup entries.");
         }
-        egui::ScrollArea::vertical().show_rows(ui, 50.0, rows.len(), |ui, range| {
-            for row in &rows[range] {
+        let mut next_pending: Option<Entry> = None;
+        let cached_rows = &self.cached_rows;
+        let entries = &self.data.entries;
+        let job_busy = self.job.is_some();
+        let has_pending = self.pending.is_some();
+        egui::ScrollArea::vertical().show_rows(ui, 50.0, visible_len, |ui, range| {
+            for &row_idx in &cached_rows[range] {
+                let Some(row) = entries.get(row_idx) else {
+                    continue;
+                };
                 ui.push_id((&row.kind, &row.id), |ui| {
                     let (rect, _) = ui.allocate_exact_size(
                         egui::vec2(ui.available_width(), 50.0),
@@ -244,7 +287,7 @@ impl Startup {
                     );
                     let resp = switch_ui
                         .add_enabled_ui(
-                            row.editable && self.job.is_none() && self.pending.is_none(),
+                            row.editable && !job_busy && !has_pending,
                             |ui| {
                                 let (rect, resp) = ui.allocate_exact_size(
                                     egui::vec2(41.0, 22.0),
@@ -290,7 +333,7 @@ impl Startup {
                         )
                         .inner;
                     if resp.clicked() {
-                        self.pending = Some((*row).clone());
+                        next_pending = Some(row.clone());
                     }
                     if !row.reason.is_empty() {
                         resp.on_disabled_hover_text(&row.reason);
@@ -298,6 +341,9 @@ impl Startup {
                 });
             }
         });
+        if let Some(entry) = next_pending {
+            self.pending = Some(entry);
+        }
     }
 }
 

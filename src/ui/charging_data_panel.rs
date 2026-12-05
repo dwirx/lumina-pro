@@ -30,7 +30,7 @@ impl DataPanel {
         let replaced = self.poll(monitor);
         let busy = self.picker.is_some() || self.pending.is_some();
         if busy {
-            ui.ctx().request_repaint_after(Duration::from_millis(150));
+            ui.ctx().request_repaint_after(Duration::from_millis(350));
         }
         card(ui, |ui| {
             ui.label(RichText::new("Charging data").strong());
@@ -41,10 +41,10 @@ impl DataPanel {
             ui.add_enabled_ui(available && !busy && self.confirmation.is_none(), |ui| {
                 ui.horizontal_wrapped(|ui| {
                     if ui.button("Export backup…").clicked() {
-                        self.choose(true);
+                        self.choose(ui.ctx(), true);
                     }
                     if ui.button("Import backup…").clicked() {
-                        self.choose(false);
+                        self.choose(ui.ctx(), false);
                     }
                     if ui
                         .button(RichText::new("Clear data…").color(theme::STATUS_ERR))
@@ -125,15 +125,17 @@ impl DataPanel {
         replaced
     }
 
-    fn choose(&mut self, save: bool) {
+    fn choose(&mut self, ctx: &egui::Context, save: bool) {
         let (tx, rx) = mpsc::channel();
         let owner =
             unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() }.0 as isize;
+        let ctx = ctx.clone();
         self.message = None;
         if let Err(error) = std::thread::Builder::new()
             .name("lumina-backup-dialog".into())
             .spawn(move || {
                 let _ = tx.send(pick_backup(save, owner).map_err(|error| error.to_string()));
+                ctx.request_repaint();
             })
         {
             self.message = Some((false, error.to_string()));

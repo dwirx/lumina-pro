@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -112,28 +113,41 @@ impl Settings {
         if battery.plugged_in != Some(true) {
             return None;
         }
-        if let Some(watts) = self.manual_wall_watts(battery.charging) {
+        if let Some(watts) = self
+            .manual_wall_watts(battery.charging)
+            .filter(|w| w.is_finite() && *w >= 0.0)
+        {
             return Some(WallPower {
                 watts,
                 system_watts: None,
                 source: WallSource::Manual,
             });
         }
-        let efficiency = self.efficiency.clamp(10.0, 100.0) / 100.0;
-        let (system_watts, source) = if self.idle_meter_watts > 0.0 {
-            (self.idle_meter_watts, WallSource::Calibrated)
+        let efficiency_pct = if self.efficiency.is_finite() {
+            self.efficiency.clamp(10.0, 100.0)
         } else {
-            (
-                self.estimated_system_watts() / efficiency,
-                WallSource::Estimated,
-            )
+            90.0
         };
+        let efficiency = efficiency_pct / 100.0;
+        let (system_watts, source) =
+            if self.idle_meter_watts.is_finite() && self.idle_meter_watts > 0.0 {
+                (self.idle_meter_watts, WallSource::Calibrated)
+            } else {
+                let est = self.estimated_system_watts();
+                let est = if est.is_finite() && est >= 0.0 {
+                    est
+                } else {
+                    EXAMPLE_SYSTEM_WATTS
+                };
+                (est / efficiency, WallSource::Estimated)
+            };
         let battery_watts = battery
             .charge_watts
-            .filter(|_| battery.charging)
+            .filter(|w| battery.charging && w.is_finite() && *w >= 0.0)
             .unwrap_or(0.0);
-        Some(WallPower {
-            watts: system_watts + battery_watts / efficiency,
+        let watts = system_watts + battery_watts / efficiency;
+        (watts.is_finite() && watts >= 0.0).then_some(WallPower {
+            watts,
             system_watts: Some(system_watts),
             source,
         })
@@ -150,7 +164,7 @@ impl Settings {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WallSource {
     LiveMeter,
     Manual,
@@ -200,6 +214,15 @@ impl Reading {
 }
 
 pub fn energy_cost(watts: f64, seconds: f64, rate: f64) -> (f64, f64) {
+    if !watts.is_finite()
+        || !seconds.is_finite()
+        || !rate.is_finite()
+        || watts < 0.0
+        || seconds < 0.0
+        || rate < 0.0
+    {
+        return (0.0, 0.0);
+    }
     let kwh = watts * seconds / 3_600_000.0;
     (kwh, kwh * rate)
 }
@@ -269,10 +292,11 @@ impl PanelWindow {
 impl Snapshot {
     pub fn wall_power(&self) -> Option<WallPower> {
         if self.battery.plugged_in == Some(true) {
-            if let Some(reading) = self
-                .meter
-                .filter(|reading| Some(reading.address) == self.settings.meter_address)
-            {
+            if let Some(reading) = self.meter.filter(|reading| {
+                Some(reading.address) == self.settings.meter_address
+                    && reading.watts.is_finite()
+                    && reading.watts >= 0.0
+            }) {
                 return Some(WallPower {
                     watts: reading.watts,
                     system_watts: None,
@@ -296,6 +320,7 @@ enum Command {
 pub struct Monitor {
     settings_tx: mpsc::Sender<Command>,
     snapshot: Arc<Mutex<Snapshot>>,
+    revision: Arc<AtomicU64>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -303,10 +328,12 @@ impl Monitor {
     pub fn new(path: Option<PathBuf>, sink: Option<SnapshotSink>) -> Self {
         let (settings_tx, settings_rx) = mpsc::channel();
         let snapshot = Arc::new(Mutex::new(Snapshot::default()));
+        let revision = Arc::new(AtomicU64::new(0));
         let shared = Arc::clone(&snapshot);
+        let shared_rev = Arc::clone(&revision);
         let worker = match std::thread::Builder::new()
             .name("lumina-charging".into())
-            .spawn(move || monitor(path, &shared, &settings_rx, sink.as_deref()))
+            .spawn(move || monitor(path, &shared, &shared_rev, &settings_rx, sink.as_deref()))
         {
             Ok(worker) => Some(worker),
             Err(error) => {
@@ -315,14 +342,23 @@ impl Monitor {
                     error: Some(error.to_string()),
                     ..Snapshot::default()
                 };
+                revision.fetch_add(1, Ordering::Release);
                 None
             }
         };
         Self {
             settings_tx,
             snapshot,
+            revision,
             worker,
         }
+    }
+
+    /// Monotonically increasing revision bumped whenever the charging snapshot changes.
+    /// UI panels can compare this before calling `snapshot()` to avoid redundant mutex locks
+    /// and `Snapshot` clones on unchanged frames.
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -480,6 +516,7 @@ impl Sample {
 fn monitor(
     path: Option<PathBuf>,
     target: &Mutex<Snapshot>,
+    revision: &AtomicU64,
     rx: &mpsc::Receiver<Command>,
     sink: Option<&(dyn Fn(&Snapshot) + Send)>,
 ) {
@@ -549,16 +586,19 @@ fn monitor(
                 if snapshot.settings != previous_settings || previous_source != Some(power.source) {
                     snapshot.live_watts.clear();
                 }
-                if snapshot.live_watts.len() == LIVE_SAMPLE_LIMIT {
-                    snapshot.live_watts.pop_front();
+                if power.watts.is_finite() && power.watts >= 0.0 {
+                    if snapshot.live_watts.len() == LIVE_SAMPLE_LIMIT {
+                        snapshot.live_watts.pop_front();
+                    }
+                    snapshot.live_watts.push_back(power.watts);
                 }
-                snapshot.live_watts.push_back(power.watts);
             }
             snapshot.ready = true;
             if let Some(sink) = sink {
                 sink(&snapshot);
             }
             *target.lock().unwrap_or_else(|e| e.into_inner()) = snapshot.clone();
+            revision.fetch_add(1, Ordering::Release);
         }
         if shutdown {
             break;
@@ -573,6 +613,7 @@ fn monitor(
                         snapshot.positions = store.positions().unwrap_or(snapshot.positions);
                         target.lock().unwrap_or_else(|e| e.into_inner()).positions =
                             snapshot.positions;
+                        revision.fetch_add(1, Ordering::Release);
                     }
                 }
             }
@@ -1278,5 +1319,53 @@ mod tests {
             .since(a),
             None
         );
+    }
+
+    #[test]
+    fn wall_power_and_energy_cost_guard_against_non_finite_and_negative_values() {
+        assert_eq!(energy_cost(f64::NAN, 10.0, 1_444.70), (0.0, 0.0));
+        assert_eq!(energy_cost(f64::INFINITY, 10.0, 1_444.70), (0.0, 0.0));
+        assert_eq!(energy_cost(-5.0, 10.0, 1_444.70), (0.0, 0.0));
+
+        let battery = Reading {
+            plugged_in: Some(true),
+            charging: true,
+            charge_watts: Some(f64::NAN),
+            ..Reading::default()
+        };
+        let power = Settings::default().wall_power(battery).unwrap();
+        assert!(power.watts.is_finite() && power.watts >= 0.0);
+
+        let negative_manual = Settings {
+            use_meter: true,
+            meter_watts: -10.0,
+            ..Settings::default()
+        };
+        // Negative manual reading falls back to safe finite estimate rather than poisoning charts.
+        let power = negative_manual.wall_power(battery).unwrap();
+        assert!(power.watts.is_finite() && power.watts >= 0.0);
+        assert_eq!(power.source, WallSource::Estimated);
+
+        let mut snap = Snapshot {
+            battery,
+            settings: Settings {
+                meter_address: Some(Ipv4Addr::new(192, 168, 1, 10)),
+                ..Settings::default()
+            },
+            meter: Some(MeterReading::for_test(
+                Ipv4Addr::new(192, 168, 1, 10),
+                f64::NAN,
+            )),
+            ..Snapshot::default()
+        };
+        // Non-finite live meter reading is ignored instead of poisoning `live_watts`.
+        assert_eq!(snap.wall_power().unwrap().source, WallSource::Estimated);
+        snap.meter = Some(MeterReading::for_test(
+            Ipv4Addr::new(192, 168, 1, 10),
+            42.5,
+        ));
+        let live = snap.wall_power().unwrap();
+        assert_eq!(live.source, WallSource::LiveMeter);
+        close(live.watts, 42.5);
     }
 }

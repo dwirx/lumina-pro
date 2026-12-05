@@ -1800,6 +1800,7 @@ impl CleanerTab {
                             && self.confirm_single_clean_id.is_none(),
                         egui::Button::new("Project Purge"),
                     )
+                    .on_hover_text(self.project_purge.summary_tooltip())
                     .clicked()
                 {
                     self.project_purge_open = true;

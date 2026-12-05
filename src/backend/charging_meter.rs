@@ -14,6 +14,17 @@ pub(super) struct MeterReading {
     at: Instant,
 }
 
+#[cfg(test)]
+impl MeterReading {
+    pub(super) fn for_test(address: Ipv4Addr, watts: f64) -> Self {
+        Self {
+            address,
+            watts,
+            at: Instant::now(),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct LocalMeter {
     worker: Option<MeterWorker>,

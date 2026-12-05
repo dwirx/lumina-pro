@@ -1912,13 +1912,11 @@ impl eframe::App for BrightnessApp {
         if self.status_tab.poll_tray(ctx) {
             self.active_tab = ActiveTab::Status;
         }
-        let status_visible = self.active_tab == ActiveTab::Status
-            && ctx.input(|input| input.viewport().minimized != Some(true));
-        self.status_tab.update(status_visible);
-        self.network_tab.set_visible(
-            self.active_tab == ActiveTab::Network
-                && ctx.input(|input| input.viewport().minimized != Some(true)),
-        );
+        let window_visible = ctx.input(|input| input.viewport().minimized != Some(true));
+        self.status_tab
+            .update(self.active_tab == ActiveTab::Status && window_visible);
+        self.network_tab
+            .set_visible(self.active_tab == ActiveTab::Network && window_visible);
         self.any_slider_dragging = false;
 
         self.render_header(ctx);
@@ -2155,7 +2153,7 @@ impl eframe::App for BrightnessApp {
         } else {
             if let Some(toast) = &self.toast {
                 let remaining = toast.expires_at.saturating_duration_since(Instant::now());
-                ctx.request_repaint_after(remaining.min(Duration::from_millis(500)));
+                ctx.request_repaint_after(remaining.max(Duration::from_millis(50)));
             }
             self.maybe_schedule_external_sync(ctx);
         }

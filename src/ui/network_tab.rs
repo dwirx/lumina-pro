@@ -4,7 +4,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use egui::{
-    Align, Color32, Context, FontFamily, Frame, Layout, Margin, RichText, ScrollArea, Stroke, Ui,
+    vec2, Align, Color32, Context, FontFamily, Frame, Layout, Margin, RichText, ScrollArea, Stroke,
+    Ui,
 };
 
 use crate::backend::network::{HistoryView, NetworkMonitor, MAX_HISTORY_MINUTES};
@@ -20,13 +21,18 @@ use super::theme;
 #[path = "network_process_table.rs"]
 mod process_table;
 #[cfg(windows)]
-use process_table::show_process_table;
+use process_table::{show_process_table_sortable, ProcessSort};
+#[cfg(all(test, windows))]
+use process_table::{show_process_table, ProcessSortColumn};
 
 #[path = "network_visuals.rs"]
 mod visuals;
 use visuals::{
-    action, card, chart, duration, rate, section, status_dot, ChartRange, Icon, DOWN, LATENCY, UP,
+    action, card, chart_with_model, duration, nice_rate_scale, rate, section, sparkline, speed_bar,
+    status_dot, ChartModel, ChartRange, Icon, DOWN, LATENCY, UP,
 };
+#[cfg(test)]
+use visuals::chart;
 
 const WINDOWS: [(&str, ChartRange); 6] = [
     ("Live", ChartRange::Live),
@@ -38,7 +44,8 @@ const WINDOWS: [(&str, ChartRange); 6] = [
 ];
 const GAP: f32 = 10.0;
 const TOOL_COLUMNS_WIDTH: f32 = 660.0;
-const TOOL_CARD_HEIGHT: f32 = 270.0;
+const TOOL_CARD_HEIGHT: f32 = 282.0;
+const SPARKLINE_POINTS: usize = 30;
 pub(super) const APPLICATIONS_TAB_ARG: &str = "network:applications";
 
 #[derive(Clone, Copy, Default, Hash, PartialEq, Eq)]
@@ -59,6 +66,57 @@ impl Drop for SpeedJob {
     }
 }
 
+struct CachedChart {
+    range: usize,
+    generation: u64,
+    fetched_at: Instant,
+    history: HistoryView,
+    model: ChartModel,
+}
+
+struct LiveSparkCache {
+    generation: u64,
+    fetched_at: Instant,
+    down: Vec<Option<u64>>,
+    up: Vec<Option<u64>>,
+    down_scale: f64,
+    up_scale: f64,
+    peak_down: u64,
+    peak_up: u64,
+}
+
+impl LiveSparkCache {
+    fn from_model(model: &ChartModel, generation: u64, fetched_at: Instant) -> Self {
+        let start = model.rates.len().saturating_sub(SPARKLINE_POINTS);
+        let slice = &model.rates[start..];
+        let mut down = Vec::with_capacity(slice.len());
+        let mut up = Vec::with_capacity(slice.len());
+        for entry in slice {
+            down.push(entry.map(|t| t.down));
+            up.push(entry.map(|t| t.up));
+        }
+        Self {
+            generation,
+            fetched_at,
+            down,
+            up,
+            down_scale: nice_rate_scale(model.peak_down),
+            up_scale: nice_rate_scale(model.peak_up),
+            peak_down: model.peak_down,
+            peak_up: model.peak_up,
+        }
+    }
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+struct CachedAppView {
+    generation: u64,
+    filter: String,
+    sort: ProcessSort,
+    indices: Vec<usize>,
+}
+
 pub struct NetworkTab {
     monitor: NetworkMonitor,
     page: Page,
@@ -74,10 +132,17 @@ pub struct NetworkTab {
     capture: Option<ProcessTraffic>,
     #[cfg(windows)]
     applications: Vec<ProcessRow>,
+    #[cfg(windows)]
+    app_generation: u64,
+    #[cfg(windows)]
+    app_sort: ProcessSort,
+    #[cfg(windows)]
+    cached_app_view: CachedAppView,
     capture_error: Option<String>,
     application_filter: String,
     is_elevated: bool,
-    cached_history: Option<(usize, Instant, HistoryView)>,
+    cached_history: Option<CachedChart>,
+    cached_live_spark: Option<LiveSparkCache>,
 }
 
 impl NetworkTab {
@@ -105,10 +170,17 @@ impl NetworkTab {
             capture: None,
             #[cfg(windows)]
             applications: Vec::new(),
+            #[cfg(windows)]
+            app_generation: 0,
+            #[cfg(windows)]
+            app_sort: ProcessSort::default(),
+            #[cfg(windows)]
+            cached_app_view: CachedAppView::default(),
             capture_error: None,
             application_filter: String::new(),
             is_elevated: crate::cleaner::is_elevated(),
             cached_history: None,
+            cached_live_spark: None,
         }
     }
 
@@ -138,6 +210,55 @@ impl NetworkTab {
             speed_test::run(choice, &worker_cancel, sender);
             ctx.request_repaint();
         });
+    }
+
+    fn ensure_history(&mut self) {
+        let range_idx = self.range.min(WINDOWS.len() - 1);
+        let range = WINDOWS[range_idx].1;
+        let generation = self.monitor.generation();
+        let ttl = match range {
+            ChartRange::Live => Duration::from_millis(900),
+            ChartRange::History(_) => Duration::from_secs(5),
+        };
+        let now = Instant::now();
+        let needs_refresh = self.cached_history.as_ref().is_none_or(|cached| {
+            cached.range != range_idx
+                || cached.generation != generation
+                || now.saturating_duration_since(cached.fetched_at) >= ttl
+        });
+        if needs_refresh {
+            let fresh = match range {
+                ChartRange::Live => self.monitor.live_history(),
+                ChartRange::History(minutes) => {
+                    self.monitor.history(minutes, minutes.min(100) as usize)
+                }
+            };
+            let model = ChartModel::from_history(&fresh);
+            if matches!(range, ChartRange::Live) {
+                self.cached_live_spark = Some(LiveSparkCache::from_model(&model, generation, now));
+            }
+            self.cached_history = Some(CachedChart {
+                range: range_idx,
+                generation,
+                fetched_at: now,
+                history: fresh,
+                model,
+            });
+        }
+
+        // Keep live tile sparklines fresh even while browsing historical ranges.
+        if !matches!(range, ChartRange::Live) {
+            let spark_stale = self.cached_live_spark.as_ref().is_none_or(|spark| {
+                spark.generation != generation
+                    || now.saturating_duration_since(spark.fetched_at) >= Duration::from_secs(2)
+            });
+            if spark_stale {
+                let live_hist = self.monitor.live_history();
+                let live_model = ChartModel::from_history(&live_hist);
+                self.cached_live_spark =
+                    Some(LiveSparkCache::from_model(&live_model, generation, now));
+            }
+        }
     }
 
     fn poll(&mut self, ctx: &Context) {
@@ -206,6 +327,7 @@ impl NetworkTab {
             self.capture_error = Some("Windows stopped per-app capture.".into());
         } else if let Some(rows) = self.capture.as_mut().and_then(ProcessTraffic::sample) {
             self.applications = rows;
+            self.app_generation = self.app_generation.wrapping_add(1);
         }
     }
 
@@ -220,15 +342,23 @@ impl NetworkTab {
 
         match self.page {
             Page::Overview => {
+                self.ensure_history();
                 ScrollArea::vertical()
                     .id_salt("network-overview")
                     .show(ui, |ui| {
+                        let down_spark = self.cached_live_spark.as_ref().map(|s| {
+                            (s.down.as_slice(), s.down_scale, s.peak_down)
+                        });
+                        let up_spark = self.cached_live_spark.as_ref().map(|s| {
+                            (s.up.as_slice(), s.up_scale, s.peak_up)
+                        });
                         ui.columns(2, |columns| {
                             live_tile(
                                 &mut columns[0],
                                 Icon::Download,
                                 "Download",
                                 live.map(|value| value.down),
+                                down_spark,
                                 DOWN,
                             );
                             live_tile(
@@ -236,6 +366,7 @@ impl NetworkTab {
                                 Icon::Upload,
                                 "Upload",
                                 live.map(|value| value.up),
+                                up_spark,
                                 UP,
                             );
                         });
@@ -263,7 +394,7 @@ impl NetworkTab {
             Icon::Network.badge(ui, 44.0, DOWN, theme::AUDIO_SOFT_BG);
             let width = (ui.available_width() - 210.0).max(100.0);
             ui.allocate_ui_with_layout(
-                egui::vec2(width, 45.0),
+                vec2(width, 45.0),
                 Layout::top_down(Align::Min),
                 |ui| {
                     ui.set_width(width);
@@ -285,7 +416,9 @@ impl NetworkTab {
                                 )
                                 .truncate(),
                             )
-                            .on_hover_text(interfaces);
+                            .on_hover_ui(|ui| {
+                                ui.label(interfaces);
+                            });
                         }
                     });
                 },
@@ -315,6 +448,7 @@ impl NetworkTab {
 
     fn show_history(&mut self, ui: &mut Ui, storage_error: Option<&str>) {
         card(ui, |ui| {
+            let mut range_changed = false;
             ui.horizontal(|ui| {
                 section(ui, Icon::History, "Usage history", DOWN);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -323,66 +457,62 @@ impl NetworkTab {
                         for (index, (label, range)) in WINDOWS.iter().enumerate().rev() {
                             let range_button = segment(ui, label, self.range == index, 24.0);
                             let range_button = if matches!(range, ChartRange::Live) {
-                                range_button.on_hover_text("Last 60 seconds · one-second samples")
+                                range_button
+                                    .on_hover_text("Last 60 seconds · one-second samples")
                             } else {
                                 range_button
                             };
-                            if range_button.clicked() {
+                            if range_button.clicked() && self.range != index {
                                 self.range = index;
+                                range_changed = true;
                             }
                         }
                     });
                 });
             });
-            ui.add_space(6.0);
-            let range = WINDOWS[self.range].1;
-            let ttl = match range {
-                ChartRange::Live => Duration::from_millis(400),
-                ChartRange::History(_) => Duration::from_millis(900),
-            };
-            let now = Instant::now();
-            let needs_refresh = self.cached_history.as_ref().is_none_or(|(idx, at, _)| {
-                *idx != self.range || now.saturating_duration_since(*at) >= ttl
-            });
-            if needs_refresh {
-                let fresh = match range {
-                    ChartRange::Live => self.monitor.live_history(),
-                    ChartRange::History(minutes) => {
-                        self.monitor.history(minutes, minutes.min(100) as usize)
-                    }
-                };
-                self.cached_history = Some((self.range, now, fresh));
+            if range_changed {
+                self.ensure_history();
             }
-            let history = &self.cached_history.as_ref().unwrap().2;
-            chart(ui, history, range);
-            ui.add_space(5.0);
-            ui.horizontal_wrapped(|ui| {
-                let totals = history.totals;
-                history_total(ui, "Downloaded", totals.traffic.down, DOWN);
-                ui.add_space(10.0);
-                history_total(ui, "Uploaded", totals.traffic.up, UP);
-                if totals.monitored_seconds > 0.0
-                    && history.bins.iter().any(|bin| bin.monitored_seconds == 0.0)
-                {
+            ui.add_space(6.0);
+            let range_idx = self.range.min(WINDOWS.len() - 1);
+            let range = WINDOWS[range_idx].1;
+            if let Some(cached) = &self.cached_history {
+                chart_with_model(ui, &cached.history, &cached.model, range);
+                ui.add_space(5.0);
+                ui.horizontal_wrapped(|ui| {
+                    let totals = cached.history.totals;
+                    history_total(ui, "Downloaded", totals.traffic.down, DOWN);
                     ui.add_space(10.0);
-                    status_dot(ui, "No recording", theme::TEXT_SECONDARY);
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if totals.monitored_seconds > 0.0 {
-                        let seconds = totals.monitored_seconds.round().max(1.0) as u64;
-                        let coverage = if matches!(range, ChartRange::Live) || seconds < 60 {
-                            format!("{seconds}s recorded")
-                        } else {
-                            format!("{} recorded", duration(seconds / 60))
-                        };
+                    history_total(ui, "Uploaded", totals.traffic.up, UP);
+                    if let Some(peak) = cached.model.peak.filter(|&p| p > 0) {
+                        ui.add_space(10.0);
                         ui.label(
-                            RichText::new(coverage)
+                            RichText::new(format!("Peak {}", rate(Some(peak))))
                                 .size(11.0)
-                                .color(theme::TEXT_SECONDARY),
+                                .color(theme::TEXT_MUTED),
                         );
                     }
+                    if totals.monitored_seconds > 0.0 && cached.model.has_gaps {
+                        ui.add_space(10.0);
+                        status_dot(ui, "No recording", theme::TEXT_SECONDARY);
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if totals.monitored_seconds.is_finite() && totals.monitored_seconds > 0.0 {
+                            let seconds = totals.monitored_seconds.round().max(1.0) as u64;
+                            let coverage = if matches!(range, ChartRange::Live) || seconds < 60 {
+                                format!("{seconds}s recorded")
+                            } else {
+                                format!("{} recorded", duration(seconds / 60))
+                            };
+                            ui.label(
+                                RichText::new(coverage)
+                                    .size(11.0)
+                                    .color(theme::TEXT_SECONDARY),
+                            );
+                        }
+                    });
                 });
-            });
+            }
             if let Some(error) = storage_error {
                 ui.colored_label(LATENCY, error);
             }
@@ -415,12 +545,18 @@ impl NetworkTab {
                         .selected_text(self.speed_choice.label())
                         .show_ui(ui, |ui| {
                             for choice in ServerChoice::OPTIONS {
-                                let response = ui.selectable_value(&mut self.speed_choice, choice, choice.label());
+                                let response = ui.selectable_value(
+                                    &mut self.speed_choice,
+                                    choice,
+                                    choice.label(),
+                                );
                                 match choice {
                                     ServerChoice::Auto => response.on_hover_text(
                                         "Tries Cloudflare, LibreSpeed Prague and LibreSpeed London for each missing metric.",
                                     ),
-                                    ServerChoice::Manual(server) => response.on_hover_text(server.host()),
+                                    ServerChoice::Manual(server) => {
+                                        response.on_hover_text(server.host())
+                                    }
                                 };
                             }
                         });
@@ -435,6 +571,7 @@ impl NetworkTab {
                     self.speed.download,
                     "Mbps",
                     DOWN,
+                    SpeedBarKind::Throughput,
                 );
                 speed_metric(
                     &mut columns[1],
@@ -443,6 +580,7 @@ impl NetworkTab {
                     self.speed.upload,
                     "Mbps",
                     UP,
+                    SpeedBarKind::Throughput,
                 );
             });
             ui.add_space(3.0);
@@ -454,6 +592,7 @@ impl NetworkTab {
                     self.speed.latency,
                     "ms",
                     LATENCY,
+                    SpeedBarKind::Latency,
                 );
                 speed_metric(
                     &mut columns[1],
@@ -462,6 +601,7 @@ impl NetworkTab {
                     self.speed.jitter,
                     "ms",
                     theme::TEXT_SECONDARY,
+                    SpeedBarKind::Jitter,
                 );
             });
             ui.add_space(4.0);
@@ -510,8 +650,9 @@ impl NetworkTab {
                     )
                     .on_hover_text(server.host());
                 });
+                let progress = (stage.number() as f32 / 3.2).clamp(0.1, 0.95);
                 ui.add(
-                    egui::ProgressBar::new(stage.number() as f32 / 4.0)
+                    egui::ProgressBar::new(progress)
                         .fill(DOWN)
                         .desired_height(4.0)
                         .animate(true),
@@ -583,7 +724,9 @@ impl NetworkTab {
                         )
                         .truncate(),
                     )
-                    .on_hover_text(location);
+                    .on_hover_ui(|ui| {
+                        ui.label(location);
+                    });
                 }
             });
             if let Some(Err(error)) = &self.public {
@@ -652,6 +795,7 @@ impl NetworkTab {
                     match ProcessTraffic::start() {
                         Ok(capture) => {
                             self.applications.clear();
+                            self.app_generation = self.app_generation.wrapping_add(1);
                             self.capture = Some(capture);
                         }
                         Err(error) => self.capture_error = Some(error),
@@ -659,6 +803,42 @@ impl NetworkTab {
                 }
             }
         });
+    }
+
+    #[cfg(windows)]
+    fn refresh_app_view(&mut self) {
+        let needs_rebuild = self.cached_app_view.generation != self.app_generation
+            || self.cached_app_view.filter != self.application_filter
+            || self.cached_app_view.sort != self.app_sort
+            || (self.cached_app_view.indices.is_empty()
+                && !self.applications.is_empty()
+                && self.application_filter.trim().is_empty());
+
+        if !needs_rebuild {
+            return;
+        }
+
+        let filter = self.application_filter.trim().to_lowercase();
+        let mut indices: Vec<usize> = self
+            .applications
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, row)| {
+                let matches = filter.is_empty()
+                    || row.name.to_lowercase().contains(&filter)
+                    || row.pid.to_string().contains(&filter);
+                matches.then_some(idx)
+            })
+            .collect();
+        let sort = self.app_sort;
+        indices.sort_by(|&a, &b| sort.compare(&self.applications[a], &self.applications[b]));
+
+        self.cached_app_view = CachedAppView {
+            generation: self.app_generation,
+            filter: self.application_filter.clone(),
+            sort,
+            indices,
+        };
     }
 
     #[cfg(windows)]
@@ -692,64 +872,58 @@ impl NetworkTab {
             empty_apps(ui, caption, detail);
             return;
         }
-        let rows = ui
-            .horizontal(|ui| {
-                Frame::none()
-                    .fill(theme::SURFACE_ALT)
-                    .stroke(Stroke::new(1.0_f32, theme::BORDER))
-                    .rounding(8.0)
-                    .inner_margin(Margin::symmetric(8.0, 5.0))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            let (icon, _) = ui
-                                .allocate_exact_size(egui::Vec2::splat(16.0), egui::Sense::hover());
-                            Icon::Search.draw(
-                                ui.painter(),
-                                icon.center(),
-                                16.0,
-                                theme::TEXT_SECONDARY,
-                            );
-                            let width = (ui.available_width() / 2.8).clamp(160.0, 260.0);
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.application_filter)
-                                    .desired_width(width)
-                                    .frame(false)
-                                    .hint_text("Search app name or PID"),
-                            );
-                            if !self.application_filter.is_empty()
-                                && ui.small_button("×").on_hover_text("Clear search").clicked()
-                            {
-                                self.application_filter.clear();
-                            }
-                        });
-                    });
-                let filter = self.application_filter.trim().to_lowercase();
-                let rows: Vec<_> = self
-                    .applications
-                    .iter()
-                    .filter(|row| {
-                        filter.is_empty()
-                            || row.name.to_lowercase().contains(&filter)
-                            || row.pid.to_string().contains(&filter)
-                    })
-                    .collect();
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let total = self.applications.len();
-                    let count = if filter.is_empty() || rows.len() == total {
-                        if total == 1 {
-                            "1 process".to_owned()
-                        } else {
-                            format!("{total} processes")
+
+        ui.horizontal(|ui| {
+            Frame::none()
+                .fill(theme::SURFACE_ALT)
+                .stroke(Stroke::new(1.0_f32, theme::BORDER))
+                .rounding(8.0)
+                .inner_margin(Margin::symmetric(8.0, 5.0))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let (icon, _) = ui
+                            .allocate_exact_size(egui::Vec2::splat(16.0), egui::Sense::hover());
+                        Icon::Search.draw(
+                            ui.painter(),
+                            icon.center(),
+                            16.0,
+                            theme::TEXT_SECONDARY,
+                        );
+                        let width = (ui.available_width() / 2.8).clamp(160.0, 260.0);
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.application_filter)
+                                .desired_width(width)
+                                .frame(false)
+                                .hint_text("Search app name or PID"),
+                        );
+                        if !self.application_filter.is_empty()
+                            && ui.small_button("×").on_hover_text("Clear search").clicked()
+                        {
+                            self.application_filter.clear();
                         }
-                    } else {
-                        format!("{} of {total} processes", rows.len())
-                    };
-                    ui.label(RichText::new(count).size(11.5).color(theme::TEXT_SECONDARY));
+                    });
                 });
-                rows
-            })
-            .inner;
-        if rows.is_empty() {
+
+            self.refresh_app_view();
+            let matched = self.cached_app_view.indices.len();
+            let total = self.applications.len();
+            let filter_empty = self.application_filter.trim().is_empty();
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let count = if filter_empty || matched == total {
+                    if total == 1 {
+                        "1 process".to_owned()
+                    } else {
+                        format!("{total} processes")
+                    }
+                } else {
+                    format!("{matched} of {total} processes")
+                };
+                ui.label(RichText::new(count).size(11.5).color(theme::TEXT_SECONDARY));
+            });
+        });
+
+        if self.cached_app_view.indices.is_empty() {
             empty_apps(
                 ui,
                 "No matching processes",
@@ -757,12 +931,18 @@ impl NetworkTab {
             );
             return;
         }
+
         ui.add_space(4.0);
-        let shown = rows.len().min(200);
-        let footer = if rows.len() > shown { 22.0 } else { 0.0 };
-        show_process_table(ui, &rows[..shown], running, footer);
-        if rows.len() > shown {
-            ui.small(format!("Showing {shown} of {} matches", rows.len()));
+        let rows: Vec<&ProcessRow> = self
+            .cached_app_view
+            .indices
+            .iter()
+            .filter_map(|&idx| self.applications.get(idx))
+            .collect();
+        let prev_sort = self.app_sort;
+        show_process_table_sortable(ui, &rows, running, 0.0, Some(&mut self.app_sort));
+        if self.app_sort != prev_sort {
+            ui.ctx().request_repaint();
         }
     }
 }
@@ -780,7 +960,14 @@ fn run<T: Send + 'static>(
     receiver
 }
 
-fn live_tile(ui: &mut Ui, icon: Icon, label: &str, value: Option<u64>, color: Color32) {
+fn live_tile(
+    ui: &mut Ui,
+    icon: Icon,
+    label: &str,
+    value: Option<u64>,
+    spark: Option<(&[Option<u64>], f64, u64)>,
+    color: Color32,
+) {
     card(ui, |ui| {
         ui.horizontal(|ui| {
             icon.badge(ui, 43.0, color, color.gamma_multiply(0.12));
@@ -792,13 +979,32 @@ fn live_tile(ui: &mut Ui, icon: Icon, label: &str, value: Option<u64>, color: Co
                         .size(12.0)
                         .color(theme::TEXT_SECONDARY),
                 );
-                let rate = rate(value);
-                let (number, unit) = rate.split_once(' ').unwrap_or((&rate, ""));
+                let formatted = rate(value);
+                let (number, unit) = formatted.split_once(' ').unwrap_or((&formatted, ""));
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(number).size(24.0).strong().color(color));
                     ui.label(RichText::new(unit).size(12.0).color(theme::TEXT_SECONDARY));
                 });
             });
+
+            if let Some((samples, scale, peak)) = spark {
+                if ui.available_width() >= 78.0 {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            let spark_w = ui.available_width().clamp(64.0, 92.0);
+                            sparkline(ui, samples, scale, color, vec2(spark_w, 24.0));
+                            if peak > 0 {
+                                ui.label(
+                                    RichText::new(format!("Peak {}", rate(Some(peak))))
+                                        .size(10.0)
+                                        .color(theme::TEXT_MUTED),
+                                );
+                            }
+                        });
+                    });
+                }
+            }
         });
     });
 }
@@ -808,6 +1014,51 @@ fn history_total(ui: &mut Ui, label: &str, bytes: u64, color: Color32) {
     ui.label(RichText::new(format_bytes(bytes)).size(11.5).strong());
 }
 
+#[derive(Clone, Copy)]
+enum SpeedBarKind {
+    Throughput,
+    Latency,
+    Jitter,
+}
+
+fn speed_bar_metrics(value: Option<Measurement>, default_color: Color32, kind: SpeedBarKind) -> (f32, Color32) {
+    let Some(reading) = value else {
+        return (0.0, default_color);
+    };
+    if !reading.value.is_finite() || reading.value < 0.0 {
+        return (0.0, default_color);
+    }
+    let v = reading.value;
+    match kind {
+        SpeedBarKind::Throughput => {
+            let frac = ((1.0 + v).ln() / (1.0 + 1000.0_f64).ln()).clamp(0.0, 1.0) as f32;
+            (frac, default_color)
+        }
+        SpeedBarKind::Latency => {
+            let color = if v <= 25.0 {
+                theme::STATUS_OK
+            } else if v <= 75.0 {
+                LATENCY
+            } else {
+                theme::STATUS_ERR
+            };
+            let frac = (1.0 - (v / 150.0).min(1.0)).max(0.12) as f32;
+            (frac, color)
+        }
+        SpeedBarKind::Jitter => {
+            let color = if v <= 10.0 {
+                theme::STATUS_OK
+            } else if v <= 30.0 {
+                LATENCY
+            } else {
+                theme::STATUS_ERR
+            };
+            let frac = (1.0 - (v / 60.0).min(1.0)).max(0.12) as f32;
+            (frac, color)
+        }
+    }
+}
+
 fn speed_metric(
     ui: &mut Ui,
     icon: Icon,
@@ -815,7 +1066,9 @@ fn speed_metric(
     value: Option<Measurement>,
     unit: &str,
     color: Color32,
+    bar_kind: SpeedBarKind,
 ) {
+    let (bar_fraction, bar_color) = speed_bar_metrics(value, color, bar_kind);
     Frame::none()
         .fill(theme::SURFACE_ALT)
         .rounding(8.0)
@@ -826,20 +1079,25 @@ fn speed_metric(
                 icon.badge(ui, 25.0, color, color.gamma_multiply(0.10));
                 ui.label(RichText::new(label).size(11.5).color(theme::TEXT_SECONDARY));
             });
+            let valid = value.filter(|r| r.value.is_finite() && r.value >= 0.0);
             ui.horizontal(|ui| {
                 let number =
-                    value.map_or_else(|| "—".to_owned(), |reading| format!("{:.1}", reading.value));
+                    valid.map_or_else(|| "—".to_owned(), |reading| format!("{:.1}", reading.value));
                 ui.label(RichText::new(number).size(20.0).strong());
-                if value.is_some() {
+                if valid.is_some() {
                     ui.label(RichText::new(unit).size(10.5).color(theme::TEXT_SECONDARY));
                 }
             });
-            if let Some(reading) = value {
+            ui.add_space(2.0);
+            speed_bar(ui, bar_fraction, bar_color);
+            ui.add_space(2.0);
+            if let Some(reading) = valid {
                 let source = if reading.partial {
                     format!("{} · partial sample", reading.server.label())
                 } else {
                     reading.server.label().to_owned()
                 };
+                let host = reading.server.host();
                 ui.add(
                     egui::Label::new(
                         RichText::new(&source)
@@ -848,7 +1106,9 @@ fn speed_metric(
                     )
                     .truncate(),
                 )
-                .on_hover_text(format!("{source}\n{}", reading.server.host()));
+                .on_hover_ui(|ui| {
+                    ui.label(format!("{source}\n{host}"));
+                });
             } else {
                 ui.add_space(13.0);
             }
@@ -863,7 +1123,7 @@ fn info_row(ui: &mut Ui, label: &str, value: Option<&str>, copy: bool) {
     let value = value_or_dash(value);
     ui.horizontal(|ui| {
         ui.allocate_ui_with_layout(
-            egui::vec2(69.0, 23.0),
+            vec2(69.0, 23.0),
             Layout::left_to_right(Align::Center),
             |ui| ui.label(RichText::new(label).size(11.5).color(theme::TEXT_SECONDARY)),
         );
@@ -876,7 +1136,7 @@ fn info_row(ui: &mut Ui, label: &str, value: Option<&str>, copy: bool) {
         };
         let width = (ui.available_width() - reserved - ui.spacing().item_spacing.x).max(0.0);
         ui.allocate_ui_with_layout(
-            egui::vec2(width, 23.0),
+            vec2(width, 23.0),
             Layout::left_to_right(Align::Center),
             |ui| {
                 ui.add(
@@ -887,13 +1147,17 @@ fn info_row(ui: &mut Ui, label: &str, value: Option<&str>, copy: bool) {
                     }))
                     .truncate(),
                 )
-                .on_hover_text(value)
+                .on_hover_ui(|ui| {
+                    ui.label(value);
+                })
             },
         );
         if copy
             && ui
                 .add_sized([copy_width, 23.0], egui::Button::new("Copy").small())
-                .on_hover_text(format!("Copy {label}"))
+                .on_hover_ui(|ui| {
+                    ui.label(format!("Copy {label}"));
+                })
                 .clicked()
         {
             ui.ctx().copy_text(value.to_owned());
@@ -908,7 +1172,7 @@ fn segment(ui: &mut Ui, label: &str, selected: bool, height: f32) -> egui::Respo
         } else {
             theme::TEXT_SECONDARY
         }))
-        .min_size(egui::vec2(0.0, height));
+        .min_size(vec2(0.0, height));
     if selected {
         button = button
             .fill(theme::AUDIO_SOFT_BG)
@@ -992,7 +1256,7 @@ mod tests {
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
-                        egui::vec2(width, 920.0),
+                        vec2(width, 920.0),
                     )),
                     ..Default::default()
                 },
@@ -1116,7 +1380,7 @@ mod tests {
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
-                        egui::vec2(width, 560.0),
+                        vec2(width, 560.0),
                     )),
                     ..Default::default()
                 },
@@ -1184,6 +1448,199 @@ mod tests {
             }
             assert!(bounds("Uploaded").right() > width - 68.0);
             assert!((bounds("PID 1234").left() - bounds("PID 6789").left()).abs() <= 1.0);
+        }
+    }
+
+    #[test]
+    fn nice_rate_scale_is_monotonic_finite_and_gives_headroom() {
+        let samples = [
+            0_u64,
+            512,
+            1024,
+            1025,
+            50_000,
+            1_048_576,
+            6_700_000,
+            55_000_000,
+            125_000_000,
+            2_500_000_000,
+            50_000_000_000,
+            u64::MAX,
+        ];
+        let mut prev = 0.0_f64;
+        for peak in samples {
+            let scale = nice_rate_scale(peak);
+            assert!(scale.is_finite(), "non-finite scale for peak={peak}");
+            assert!(scale >= 1024.0, "scale below 1024 for peak={peak}: {scale}");
+            assert!(
+                scale >= prev,
+                "scale not monotonic: {scale} < {prev} at peak={peak}"
+            );
+            if peak > 0 && peak < u64::MAX / 2 {
+                assert!(
+                    scale > peak as f64,
+                    "scale {scale} leaves no headroom for peak={peak}"
+                );
+            }
+            prev = scale;
+        }
+    }
+
+    #[test]
+    fn chart_handles_empty_nonfinite_zero_huge_and_hover_without_panic() {
+        let ctx = Context::default();
+        theme::apply_theme(&ctx);
+
+        let empty = HistoryView {
+            bins: Vec::new(),
+            totals: HistoryBand::default(),
+        };
+        let pathological = HistoryView {
+            bins: vec![
+                HistoryBand {
+                    traffic: Traffic { down: 1000, up: 500 },
+                    monitored_seconds: f64::NAN,
+                },
+                HistoryBand {
+                    traffic: Traffic { down: 1000, up: 500 },
+                    monitored_seconds: f64::INFINITY,
+                },
+                HistoryBand {
+                    traffic: Traffic { down: 1000, up: 500 },
+                    monitored_seconds: -5.0,
+                },
+                HistoryBand {
+                    traffic: Traffic { down: 0, up: 0 },
+                    monitored_seconds: 1.0,
+                },
+                HistoryBand {
+                    traffic: Traffic {
+                        down: 50_000_000_000,
+                        up: 12_000_000_000,
+                    },
+                    monitored_seconds: 1.0,
+                },
+                HistoryBand::default(),
+            ],
+            totals: HistoryBand {
+                traffic: Traffic {
+                    down: 50_000_000_000,
+                    up: 12_000_000_000,
+                },
+                monitored_seconds: 2.0,
+            },
+        };
+
+        for width in [360.0, 720.0, 1200.0] {
+            for range in [ChartRange::Live, ChartRange::History(60)] {
+                let mut input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        vec2(width, 480.0),
+                    )),
+                    ..Default::default()
+                };
+                // Simulate pointer hover directly inside the plot area to exercise crosshair + tooltip.
+                input
+                    .events
+                    .push(egui::Event::PointerMoved(egui::pos2(width * 0.55, 88.0)));
+                let _ = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let available = ui.available_width();
+                        chart(ui, &empty, range);
+                        chart(ui, &pathological, range);
+                        assert!(
+                            ui.min_rect().width() <= available + 1.0,
+                            "chart overflow at width={width}"
+                        );
+                    });
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn process_sort_orders_columns_and_preserves_alignment() {
+        let ctx = Context::default();
+        theme::apply_theme(&ctx);
+
+        let alpha = ProcessRow {
+            name: "alpha.exe".into(),
+            pid: 10,
+            executable: None,
+            rate: Traffic { down: 500, up: 9_000 },
+            captured: Traffic {
+                down: 20_000,
+                up: 100_000,
+            },
+        };
+        let zeta = ProcessRow {
+            name: "zeta.exe".into(),
+            pid: 20,
+            executable: None,
+            rate: Traffic {
+                down: 50_000,
+                up: 1_000,
+            },
+            captured: Traffic {
+                down: 500_000,
+                up: 10_000,
+            },
+        };
+
+        let mut sort = ProcessSort::default();
+        assert_eq!(sort.column, ProcessSortColumn::DownloadRate);
+        assert!(sort.descending);
+        assert_eq!(sort.compare(&zeta, &alpha), std::cmp::Ordering::Less);
+
+        // Toggle same column flips to ascending.
+        sort.toggle(ProcessSortColumn::DownloadRate);
+        assert!(!sort.descending);
+        assert_eq!(sort.compare(&alpha, &zeta), std::cmp::Ordering::Less);
+
+        // Switch to UploadRate defaults descending.
+        sort.toggle(ProcessSortColumn::UploadRate);
+        assert_eq!(sort.column, ProcessSortColumn::UploadRate);
+        assert!(sort.descending);
+        assert_eq!(sort.compare(&alpha, &zeta), std::cmp::Ordering::Less);
+
+        // Switch to Application defaults ascending.
+        sort.toggle(ProcessSortColumn::Application);
+        assert!(!sort.descending);
+        assert_eq!(sort.compare(&alpha, &zeta), std::cmp::Ordering::Less);
+
+        // Render sortable table with active sort triangle and verify exact right-edge alignment.
+        sort.toggle(ProcessSortColumn::DownloadRate);
+        let rows = [&zeta, &alpha];
+        for width in [720.0, 1200.0] {
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        vec2(width, 400.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        show_process_table_sortable(ui, &rows, true, 0.0, Some(&mut sort));
+                    });
+                },
+            );
+            let bounds = |label: &str| {
+                output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) if text.galley.text() == label => {
+                            Some(text.galley.rect.translate(text.pos.to_vec2()))
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("missing {label} at {width}"))
+            };
+            let dl_edge = bounds("Download/s").right();
+            assert!((bounds(&rate(Some(zeta.rate.down))).right() - dl_edge).abs() <= 1.0);
         }
     }
 }

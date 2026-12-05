@@ -738,6 +738,17 @@ pub fn scan_ntfs_volume(
     progress: &Arc<Mutex<ScanProgress>>,
     cancel: &Arc<AtomicBool>,
 ) -> Result<MftScanOutput, MftError> {
+    scan_ntfs_volume_with_cancel(drive_letter, progress, cancel.as_ref())
+}
+
+/// Variant of [`scan_ntfs_volume`] accepting a borrowed `&AtomicBool` cancel flag so callers
+/// (like Project Purge) do not need to wrap their cancel signal in an `Arc`.
+#[cfg(windows)]
+pub(crate) fn scan_ntfs_volume_with_cancel(
+    drive_letter: char,
+    progress: &Arc<Mutex<ScanProgress>>,
+    cancel: &AtomicBool,
+) -> Result<MftScanOutput, MftError> {
     use std::ffi::c_void;
     use std::time::Instant;
 
@@ -1147,6 +1158,15 @@ pub fn scan_ntfs_volume(
     _drive_letter: char,
     _progress: &Arc<Mutex<ScanProgress>>,
     _cancel: &Arc<AtomicBool>,
+) -> Result<MftScanOutput, MftError> {
+    Err(MftError::NotNtfs)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn scan_ntfs_volume_with_cancel(
+    _drive_letter: char,
+    _progress: &Arc<Mutex<ScanProgress>>,
+    _cancel: &AtomicBool,
 ) -> Result<MftScanOutput, MftError> {
     Err(MftError::NotNtfs)
 }
