@@ -76,8 +76,8 @@ mod native {
     };
 
     use super::TrayAction;
-    use crate::backend::charging::SnapshotSink;
-    use crate::ui::charging_panel::rupiah;
+    use crate::backend::charging::{PowerSourceKind, SnapshotSink};
+    use crate::ui::charging_panel::{compact_rupiah, rupiah};
 
     const CLASS_NAME: PCWSTR = w!("LuminaProStatusTray");
     const ICON_ID: u32 = 1;
@@ -174,16 +174,29 @@ mod native {
         pub fn power_sink(&self) -> SnapshotSink {
             let commands = Arc::clone(&self.commands);
             Box::new(move |snapshot| {
-                let power = snapshot.wall_power().map_or_else(
-                    || {
-                        if snapshot.battery.plugged_in == Some(false) {
-                            String::from("On battery")
+                let power = match snapshot.power_breakdown() {
+                    Some(b) if b.source == PowerSourceKind::OnBattery => {
+                        if b.battery_discharge_watts > 0.05 {
+                            format!("On battery ({:.1} W)", b.battery_discharge_watts)
                         } else {
-                            String::from("Wall power unavailable")
+                            String::from("On battery")
                         }
-                    },
-                    |wall| format!("{:.1} W ({})", wall.watts, wall.source.label()),
-                );
+                    }
+                    Some(b) => {
+                        let hr = if snapshot.live_cost_per_hour > 0.0 {
+                            snapshot.live_cost_per_hour
+                        } else {
+                            b.hourly_cost(snapshot.settings.rate())
+                        };
+                        format!(
+                            "{:.1} W ({}) · {}/hr",
+                            b.wall_watts,
+                            b.source.label(),
+                            compact_rupiah(hr)
+                        )
+                    }
+                    None => String::from("Wall power unavailable"),
+                };
                 let text = format!("{power} · Today {}", rupiah(snapshot.today.rupiah));
                 let mut tip = commands.power_tip.lock().unwrap_or_else(|e| e.into_inner());
                 if *tip != text {

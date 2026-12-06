@@ -33,8 +33,28 @@ pub const PLN_PRESETS: [(&str, f64); 5] = [
 pub const PLN_TARIFF_SOURCE: &str =
     "https://jdih.esdm.go.id/storage/document/Permen%20ESDM%20Nomor%207%20Tahun%202024.pdf#page=12";
 pub const PLN_TARIFF_ANNOUNCEMENT: &str = "https://gatrik.esdm.go.id/berita/jaga-daya-beli-dan-daya-saing-industri-menteri-esdm-tarif-listrik-tw-iv-tetap";
+pub const EFFICIENCY_PRESETS: [(&str, f64); 3] = [
+    ("Standard AC brick (85%)", 85.0),
+    ("High-power / gaming adapter (87%)", 87.0),
+    ("USB-C GaN adapter (88%)", 88.0),
+];
+/// Average Indonesian grid emission factor (kg CO2e per kWh, ESDM / PLN baseline).
+pub const ID_GRID_CO2_KG_PER_KWH: f64 = 0.78;
 const MAX_SAMPLE_GAP: u64 = 15;
 const LIVE_SAMPLE_LIMIT: usize = 24;
+const AUTO_CALIBRATION_MIN_WATTS: f64 = 3.0;
+const AUTO_CALIBRATION_MAX_WATTS: f64 = 120.0;
+
+fn default_true() -> bool {
+    true
+}
+
+pub fn co2_kg(kwh: f64) -> f64 {
+    if !kwh.is_finite() || kwh <= 0.0 {
+        return 0.0;
+    }
+    kwh * ID_GRID_CO2_KG_PER_KWH
+}
 
 #[link(name = "kernel32")]
 extern "system" {
@@ -60,6 +80,8 @@ pub struct Settings {
     pub efficiency: f64,
     pub system_watts: f64,
     pub meter_address: Option<Ipv4Addr>,
+    #[serde(default = "default_true")]
+    pub auto_calibrate: bool,
 }
 
 impl Default for Settings {
@@ -75,6 +97,7 @@ impl Default for Settings {
             efficiency: 90.0,
             system_watts: EXAMPLE_SYSTEM_WATTS,
             meter_address: None,
+            auto_calibrate: true,
         }
     }
 }
@@ -109,6 +132,7 @@ impl Settings {
         }
     }
 
+    #[allow(dead_code)]
     pub fn wall_power(self, battery: Reading) -> Option<WallPower> {
         if battery.plugged_in != Some(true) {
             return None;
@@ -173,6 +197,7 @@ pub enum WallSource {
 }
 
 impl WallSource {
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             Self::LiveMeter => "Live wall meter",
@@ -186,8 +211,142 @@ impl WallSource {
 #[derive(Clone, Copy)]
 pub struct WallPower {
     pub watts: f64,
+    #[allow(dead_code)]
     pub system_watts: Option<f64>,
     pub source: WallSource,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PowerSourceKind {
+    SmartMeter,
+    Manual,
+    MeterCalibrated,
+    AutoCalibrated,
+    Estimated,
+    OnBattery,
+}
+
+impl PowerSourceKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SmartMeter => "Smart Meter",
+            Self::Manual => "Manual Meter",
+            Self::MeterCalibrated => "Meter Calibrated",
+            Self::AutoCalibrated => "Auto-Calibrated",
+            Self::Estimated => "Estimated",
+            Self::OnBattery => "On Battery",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PowerBreakdown {
+    pub battery_charge_watts: f64,
+    pub system_load_watts: f64,
+    pub adapter_loss_watts: f64,
+    pub wall_watts: f64,
+    pub battery_discharge_watts: f64,
+    pub source: PowerSourceKind,
+}
+
+impl PowerBreakdown {
+    pub fn hourly_cost(&self, rate: f64) -> f64 {
+        energy_cost(self.wall_watts, 3600.0, rate).1
+    }
+}
+
+/// Live system load snapshot fed from Status/UI telemetry without spawning extra pollers.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SystemLoad {
+    pub cpu_percent: Option<f32>,
+    pub gpu_percent: Option<f32>,
+    pub gpu_power_watts: Option<f64>,
+    pub brightness_percent: Option<u8>,
+}
+
+/// Passively learned laptop idle baseline from real DC battery discharge readings.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct AutoCalibration {
+    pub idle_watts: Option<f64>,
+    pub samples: u32,
+}
+
+impl AutoCalibration {
+    /// Updates the idle DC wattage EMA from a real battery discharge reading, normalizing out
+    /// live CPU/GPU/screen load so browsing or coding on battery stays well-calibrated.
+    pub(crate) fn observe_dc(&mut self, discharge_watts: f64, load: SystemLoad) -> bool {
+        if !discharge_watts.is_finite() || !(2.0..=180.0).contains(&discharge_watts) {
+            return false;
+        }
+        let cpu_frac = load
+            .cpu_percent
+            .filter(|v| v.is_finite())
+            .map(|v| f64::from(v.clamp(0.0, 100.0)) / 100.0)
+            .unwrap_or(0.0);
+        let gpu_frac = load
+            .gpu_percent
+            .filter(|v| v.is_finite())
+            .map(|v| f64::from(v.clamp(0.0, 100.0)) / 100.0)
+            .unwrap_or(0.0);
+        let (net_watts, load_factor) = match load
+            .gpu_power_watts
+            .filter(|w| w.is_finite() && (0.5..=200.0).contains(w))
+        {
+            Some(gpu_w) if gpu_w < discharge_watts - 2.0 => {
+                (discharge_watts - gpu_w, 1.0 + cpu_frac * 1.15)
+            }
+            _ => (discharge_watts, 1.0 + cpu_frac * 1.15 + gpu_frac * 0.75),
+        };
+        let screen_delta = load
+            .brightness_percent
+            .map(|b| (f64::from(b.min(100)) / 100.0 - 0.5) * 3.0)
+            .unwrap_or(0.0);
+        let inferred_idle = (net_watts / load_factor - screen_delta)
+            .clamp(AUTO_CALIBRATION_MIN_WATTS, AUTO_CALIBRATION_MAX_WATTS);
+        let next_samples = self.samples.saturating_add(1);
+        let alpha = if next_samples <= 3 {
+            1.0 / f64::from(next_samples)
+        } else {
+            0.15
+        };
+        let updated = match self.idle_watts {
+            Some(prev) if prev.is_finite() => prev + alpha * (inferred_idle - prev),
+            _ => inferred_idle,
+        }
+        .clamp(AUTO_CALIBRATION_MIN_WATTS, AUTO_CALIBRATION_MAX_WATTS);
+        self.idle_watts = Some(updated);
+        self.samples = next_samples;
+        true
+    }
+}
+
+fn dynamic_load_delta(base_dc_watts: f64, load: SystemLoad) -> f64 {
+    let cpu_frac = load
+        .cpu_percent
+        .filter(|v| v.is_finite())
+        .map(|v| f64::from(v.clamp(0.0, 100.0)) / 100.0)
+        .unwrap_or(0.0);
+    let cpu_headroom = (base_dc_watts * 1.35).clamp(12.0, 45.0);
+    let cpu_extra = cpu_frac * cpu_headroom;
+    let gpu_extra = match load
+        .gpu_power_watts
+        .filter(|w| w.is_finite() && (0.5..=400.0).contains(w))
+    {
+        Some(gpu_w) => gpu_w,
+        None => {
+            let gpu_frac = load
+                .gpu_percent
+                .filter(|v| v.is_finite())
+                .map(|v| f64::from(v.clamp(0.0, 100.0)) / 100.0)
+                .unwrap_or(0.0);
+            gpu_frac * (base_dc_watts * 0.90).clamp(8.0, 35.0)
+        }
+    };
+    let screen_delta = load
+        .brightness_percent
+        .map(|b| (f64::from(b.min(100)) / 100.0 - 0.5) * 3.0)
+        .unwrap_or(0.0);
+    cpu_extra + gpu_extra + screen_delta
 }
 
 #[derive(Clone, Copy, Default)]
@@ -197,6 +356,7 @@ pub struct Reading {
     pub charging: bool,
     pub percent: Option<u8>,
     pub charge_watts: Option<f64>,
+    pub discharge_watts: Option<f64>,
     pub full_wh: Option<f64>,
     pub design_wh: Option<f64>,
     remaining_wh: Option<f64>,
@@ -210,6 +370,18 @@ impl Reading {
         let remaining = self.full_wh? - self.remaining_wh?;
         let minutes = remaining * 60.0 / self.charge_watts?;
         (0.0..=24.0 * 60.0).contains(&minutes).then_some(minutes)
+    }
+
+    pub fn minutes_to_empty(self) -> Option<f64> {
+        if self.plugged_in == Some(true) || self.charging {
+            return None;
+        }
+        let remaining = self.remaining_wh?;
+        let discharge = self
+            .discharge_watts
+            .filter(|w| w.is_finite() && *w > 0.1)?;
+        let minutes = remaining * 60.0 / discharge;
+        (0.0..=72.0 * 60.0).contains(&minutes).then_some(minutes)
     }
 }
 
@@ -260,11 +432,22 @@ pub struct Snapshot {
     pub settings: Settings,
     pub battery: Reading,
     pub today: Totals,
+    pub week: Totals,
     pub month: Totals,
+    pub all_time: Totals,
     pub history: Vec<(String, Totals)>,
     pub session: Totals,
     pub live_watts: VecDeque<f64>,
     pub positions: PanelPositions,
+    pub system_load: SystemLoad,
+    pub auto_calibration: AutoCalibration,
+    pub live_cost_per_hour: f64,
+    pub daily_average_kwh: f64,
+    pub daily_average_cost: f64,
+    pub projected_monthly_kwh: f64,
+    pub projected_monthly_cost: f64,
+    pub today_co2_kg: f64,
+    pub month_co2_kg: f64,
     meter: Option<MeterReading>,
 }
 
@@ -290,21 +473,146 @@ impl PanelWindow {
 }
 
 impl Snapshot {
-    pub fn wall_power(&self) -> Option<WallPower> {
-        if self.battery.plugged_in == Some(true) {
-            if let Some(reading) = self.meter.filter(|reading| {
-                Some(reading.address) == self.settings.meter_address
-                    && reading.watts.is_finite()
-                    && reading.watts >= 0.0
+    fn adapter_efficiency(&self) -> f64 {
+        let pct = if self.settings.efficiency.is_finite() {
+            self.settings.efficiency.clamp(10.0, 100.0)
+        } else {
+            90.0
+        };
+        pct / 100.0
+    }
+
+    fn effective_base_dc_watts(&self) -> (f64, PowerSourceKind) {
+        let efficiency = self.adapter_efficiency();
+        if self.settings.idle_meter_watts.is_finite() && self.settings.idle_meter_watts > 0.0 {
+            return (
+                (self.settings.idle_meter_watts * efficiency).max(2.0),
+                PowerSourceKind::MeterCalibrated,
+            );
+        }
+        if self.settings.auto_calibrate && self.auto_calibration.samples > 0 {
+            if let Some(idle_w) = self.auto_calibration.idle_watts.filter(|w| {
+                w.is_finite() && (AUTO_CALIBRATION_MIN_WATTS..=AUTO_CALIBRATION_MAX_WATTS).contains(w)
             }) {
-                return Some(WallPower {
-                    watts: reading.watts,
-                    system_watts: None,
-                    source: WallSource::LiveMeter,
-                });
+                return (idle_w, PowerSourceKind::AutoCalibrated);
             }
         }
-        self.settings.wall_power(self.battery)
+        let est = self.settings.estimated_system_watts();
+        let est = if est.is_finite() && est >= 0.0 {
+            est
+        } else {
+            EXAMPLE_SYSTEM_WATTS
+        };
+        (est.max(2.0), PowerSourceKind::Estimated)
+    }
+
+    /// Full power breakdown for UI cards, stacked breakdown bars, and AC billing.
+    /// On battery (DC), `wall_watts` is strictly `0.0` so electricity already counted while
+    /// charging is never double-counted, while `battery_discharge_watts` reports live draw.
+    pub fn power_breakdown(&self) -> Option<PowerBreakdown> {
+        let efficiency = self.adapter_efficiency();
+        if self.battery.plugged_in == Some(false) {
+            let discharge = self
+                .battery
+                .discharge_watts
+                .filter(|w| w.is_finite() && *w >= 0.0)
+                .unwrap_or(0.0);
+            let system_load_watts = if discharge > 0.0 {
+                discharge
+            } else {
+                let (base, _) = self.effective_base_dc_watts();
+                (base + dynamic_load_delta(base, self.system_load)).clamp(2.0, 350.0)
+            };
+            return Some(PowerBreakdown {
+                battery_charge_watts: 0.0,
+                system_load_watts,
+                adapter_loss_watts: 0.0,
+                wall_watts: 0.0,
+                battery_discharge_watts: discharge,
+                source: PowerSourceKind::OnBattery,
+            });
+        }
+        if self.battery.plugged_in != Some(true) {
+            return None;
+        }
+        let charge_watts = self
+            .battery
+            .charge_watts
+            .filter(|w| self.battery.charging && w.is_finite() && *w >= 0.0)
+            .unwrap_or(0.0);
+        if let Some(reading) = self.meter.filter(|reading| {
+            Some(reading.address) == self.settings.meter_address
+                && reading.watts.is_finite()
+                && reading.watts >= 0.0
+        }) {
+            let wall_watts = reading.watts;
+            let adapter_loss_watts = (wall_watts * (1.0 - efficiency)).max(0.0);
+            let system_load_watts = (wall_watts - adapter_loss_watts - charge_watts).max(0.0);
+            return Some(PowerBreakdown {
+                battery_charge_watts: charge_watts,
+                system_load_watts,
+                adapter_loss_watts,
+                wall_watts,
+                battery_discharge_watts: 0.0,
+                source: PowerSourceKind::SmartMeter,
+            });
+        }
+        if let Some(wall_watts) = self
+            .settings
+            .manual_wall_watts(self.battery.charging)
+            .filter(|w| w.is_finite() && *w >= 0.0)
+        {
+            let adapter_loss_watts = (wall_watts * (1.0 - efficiency)).max(0.0);
+            let system_load_watts = (wall_watts - adapter_loss_watts - charge_watts).max(0.0);
+            return Some(PowerBreakdown {
+                battery_charge_watts: charge_watts,
+                system_load_watts,
+                adapter_loss_watts,
+                wall_watts,
+                battery_discharge_watts: 0.0,
+                source: PowerSourceKind::Manual,
+            });
+        }
+        let (base_dc, source) = self.effective_base_dc_watts();
+        let system_load_watts = (base_dc + dynamic_load_delta(base_dc, self.system_load))
+            .clamp(2.0, 350.0);
+        let dc_total = system_load_watts + charge_watts;
+        let wall_watts = dc_total / efficiency;
+        let adapter_loss_watts = (wall_watts - dc_total).max(0.0);
+        (wall_watts.is_finite() && wall_watts >= 0.0).then_some(PowerBreakdown {
+            battery_charge_watts: charge_watts,
+            system_load_watts,
+            adapter_loss_watts,
+            wall_watts,
+            battery_discharge_watts: 0.0,
+            source,
+        })
+    }
+
+    pub fn wall_power(&self) -> Option<WallPower> {
+        let breakdown = self.power_breakdown()?;
+        if breakdown.source == PowerSourceKind::OnBattery {
+            return None;
+        }
+        let efficiency = self.adapter_efficiency();
+        let (system_watts, source) = match breakdown.source {
+            PowerSourceKind::SmartMeter => (None, WallSource::LiveMeter),
+            PowerSourceKind::Manual => (None, WallSource::Manual),
+            PowerSourceKind::MeterCalibrated | PowerSourceKind::AutoCalibrated => (
+                Some(breakdown.system_load_watts / efficiency),
+                WallSource::Calibrated,
+            ),
+            PowerSourceKind::Estimated => (
+                Some(breakdown.system_load_watts / efficiency),
+                WallSource::Estimated,
+            ),
+            PowerSourceKind::OnBattery => return None,
+        };
+        Some(WallPower {
+            watts: breakdown.wall_watts,
+            system_watts,
+            source,
+        })
     }
 }
 
@@ -314,12 +622,14 @@ enum Command {
     Save(Settings),
     Position(PanelWindow, [f32; 2]),
     Data(DataAction, mpsc::Sender<Result<String, String>>),
+    ResetAutoCalibration,
     Shutdown,
 }
 
 pub struct Monitor {
     settings_tx: mpsc::Sender<Command>,
     snapshot: Arc<Mutex<Snapshot>>,
+    system_load: Arc<Mutex<SystemLoad>>,
     revision: Arc<AtomicU64>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
@@ -328,13 +638,23 @@ impl Monitor {
     pub fn new(path: Option<PathBuf>, sink: Option<SnapshotSink>) -> Self {
         let (settings_tx, settings_rx) = mpsc::channel();
         let snapshot = Arc::new(Mutex::new(Snapshot::default()));
+        let system_load = Arc::new(Mutex::new(SystemLoad::default()));
         let revision = Arc::new(AtomicU64::new(0));
         let shared = Arc::clone(&snapshot);
+        let shared_load = Arc::clone(&system_load);
         let shared_rev = Arc::clone(&revision);
         let worker = match std::thread::Builder::new()
             .name("lumina-charging".into())
-            .spawn(move || monitor(path, &shared, &shared_rev, &settings_rx, sink.as_deref()))
-        {
+            .spawn(move || {
+                monitor(
+                    path,
+                    &shared,
+                    &shared_load,
+                    &shared_rev,
+                    &settings_rx,
+                    sink.as_deref(),
+                )
+            }) {
             Ok(worker) => Some(worker),
             Err(error) => {
                 *snapshot.lock().unwrap_or_else(|e| e.into_inner()) = Snapshot {
@@ -349,6 +669,7 @@ impl Monitor {
         Self {
             settings_tx,
             snapshot,
+            system_load,
             revision,
             worker,
         }
@@ -359,6 +680,16 @@ impl Monitor {
     /// and `Snapshot` clones on unchanged frames.
     pub fn revision(&self) -> u64 {
         self.revision.load(Ordering::Acquire)
+    }
+
+    /// Feeds latest live CPU/GPU/brightness telemetry into the power model without blocking.
+    pub fn update_system_load(&self, load: SystemLoad) {
+        *self.system_load.lock().unwrap_or_else(|e| e.into_inner()) = load;
+    }
+
+    /// Resets the passively learned DC auto-calibration baseline.
+    pub fn reset_auto_calibration(&self) -> bool {
+        self.settings_tx.send(Command::ResetAutoCalibration).is_ok()
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -453,12 +784,16 @@ fn battery_reading(source: Option<&Battery>, power: Option<SYSTEM_POWER_STATUS>)
                 reading.charging = false;
             }
         }
-        reading.charge_watts = report
+        let raw_rate = report
             .ChargeRateInMilliwatts()
             .and_then(|v| v.Value())
-            .ok()
+            .ok();
+        reading.charge_watts = raw_rate
             .filter(|v| (1..=1_000_000).contains(v))
             .map(|v| f64::from(v) / 1000.0);
+        reading.discharge_watts = raw_rate
+            .filter(|v| (-1_000_000..=-1).contains(v))
+            .map(|v| f64::from(-v) / 1000.0);
         let capacity_wh = |value: windows::core::Result<i32>| {
             value
                 .ok()
@@ -506,6 +841,10 @@ impl Sample {
         let elapsed = self.time.checked_sub(previous.time)?;
         let seconds = self.utc.checked_sub(previous.utc)?;
         (self.settings == previous.settings
+            && self.watts.is_finite()
+            && previous.watts.is_finite()
+            && self.watts >= 0.0
+            && previous.watts >= 0.0
             && (1..=MAX_SAMPLE_GAP as i64).contains(&seconds)
             && elapsed <= Duration::from_secs(MAX_SAMPLE_GAP)
             && elapsed.abs_diff(Duration::from_secs(seconds as u64)) <= Duration::from_secs(1))
@@ -516,6 +855,7 @@ impl Sample {
 fn monitor(
     path: Option<PathBuf>,
     target: &Mutex<Snapshot>,
+    system_load: &Mutex<SystemLoad>,
     revision: &AtomicU64,
     rx: &mpsc::Receiver<Command>,
     sink: Option<&(dyn Fn(&Snapshot) + Send)>,
@@ -559,6 +899,7 @@ fn monitor(
             }
             let was_connected = snapshot.battery.plugged_in == Some(true);
             snapshot.battery = battery_reading(battery.as_ref(), power);
+            snapshot.system_load = *system_load.lock().unwrap_or_else(|e| e.into_inner());
             if !was_connected && snapshot.battery.plugged_in == Some(true) {
                 snapshot.live_watts.clear();
             }
@@ -567,7 +908,7 @@ fn monitor(
                 .ok()
                 .map(|t| t.as_secs() as i64);
             let previous_settings = snapshot.settings;
-            let previous_source = snapshot.wall_power().map(|power| power.source);
+            let previous_source = snapshot.power_breakdown().map(|power| power.source);
             snapshot.meter = reading;
             snapshot.error = match &mut store {
                 Ok(store) => refresh(
@@ -582,15 +923,21 @@ fn monitor(
                 .map(|error| format!("AC power history: {error}")),
                 Err(error) => Some(error.clone()),
             };
-            if let Some(power) = snapshot.wall_power() {
+            snapshot.live_cost_per_hour = snapshot
+                .power_breakdown()
+                .map_or(0.0, |power| power.hourly_cost(snapshot.settings.rate()));
+            if let Some(power) = snapshot
+                .power_breakdown()
+                .filter(|power| power.source != PowerSourceKind::OnBattery)
+            {
                 if snapshot.settings != previous_settings || previous_source != Some(power.source) {
                     snapshot.live_watts.clear();
                 }
-                if power.watts.is_finite() && power.watts >= 0.0 {
+                if power.wall_watts.is_finite() && power.wall_watts >= 0.0 {
                     if snapshot.live_watts.len() == LIVE_SAMPLE_LIMIT {
                         snapshot.live_watts.pop_front();
                     }
-                    snapshot.live_watts.push_back(power.watts);
+                    snapshot.live_watts.push_back(power.wall_watts);
                 }
             }
             snapshot.ready = true;
@@ -633,6 +980,14 @@ fn monitor(
                 }
                 let _ = reply.send(result);
             }
+            Ok(Command::ResetAutoCalibration) => {
+                if let Ok(store) = &store {
+                    let _ = store.save_auto_calibration(AutoCalibration::default());
+                }
+                snapshot.auto_calibration = AutoCalibration::default();
+                snapshot.live_watts.clear();
+                next_sample = Instant::now();
+            }
             Ok(Command::Shutdown) => shutdown = true,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -653,7 +1008,18 @@ fn refresh(
         store.save(settings)?;
     }
     snapshot.settings = store.settings()?;
+    snapshot.auto_calibration = store.auto_calibration()?;
     snapshot.positions = store.positions()?;
+    if snapshot.battery.plugged_in == Some(false) && snapshot.settings.auto_calibrate {
+        if let Some(discharge) = snapshot.battery.discharge_watts {
+            if snapshot
+                .auto_calibration
+                .observe_dc(discharge, snapshot.system_load)
+            {
+                let _ = store.save_auto_calibration(snapshot.auto_calibration);
+            }
+        }
+    }
     if snapshot.battery.plugged_in == Some(true) {
         store.mark_connected()?;
     }
@@ -716,7 +1082,10 @@ impl Store {
                 efficiency REAL NOT NULL, system_watts REAL NOT NULL,
                 recorded_until INTEGER NOT NULL DEFAULT 0,
                 idle_meter_watts REAL NOT NULL DEFAULT 0,
-                meter_ipv4 TEXT
+                meter_ipv4 TEXT,
+                auto_calibrate INTEGER NOT NULL DEFAULT 1,
+                auto_idle_watts REAL,
+                auto_samples INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS charging_day (
                 day TEXT NOT NULL, away INTEGER NOT NULL,
@@ -754,6 +1123,31 @@ impl Store {
         if !has_meter_address {
             tx.execute_batch("ALTER TABLE charging_settings ADD COLUMN meter_ipv4 TEXT;")?;
         }
+        let has_auto_calibrate: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info('charging_settings') WHERE name = 'auto_calibrate')",
+            [], |row| row.get(0),
+        )?;
+        if !has_auto_calibrate {
+            tx.execute_batch(
+                "ALTER TABLE charging_settings ADD COLUMN auto_calibrate INTEGER NOT NULL DEFAULT 1;",
+            )?;
+        }
+        let has_auto_idle: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info('charging_settings') WHERE name = 'auto_idle_watts')",
+            [], |row| row.get(0),
+        )?;
+        if !has_auto_idle {
+            tx.execute_batch("ALTER TABLE charging_settings ADD COLUMN auto_idle_watts REAL;")?;
+        }
+        let has_auto_samples: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info('charging_settings') WHERE name = 'auto_samples')",
+            [], |row| row.get(0),
+        )?;
+        if !has_auto_samples {
+            tx.execute_batch(
+                "ALTER TABLE charging_settings ADD COLUMN auto_samples INTEGER NOT NULL DEFAULT 0;",
+            )?;
+        }
         tx.commit()?;
         let store = Self(db);
         Self::write_settings(&store.0, Settings::default(), true)?;
@@ -763,7 +1157,7 @@ impl Store {
     fn settings(&self) -> rusqlite::Result<Settings> {
         self.0.query_row(
             "SELECT enabled, away, home_rate, away_rate, use_meter, meter_watts, efficiency,
-                system_watts, idle_meter_watts, meter_ipv4
+                system_watts, idle_meter_watts, meter_ipv4, auto_calibrate
              FROM charging_settings WHERE id = 1",
             [],
             |row| {
@@ -781,9 +1175,45 @@ impl Store {
                         .get::<_, Option<String>>(9)?
                         .and_then(|value| value.parse::<Ipv4Addr>().ok())
                         .filter(Ipv4Addr::is_private),
+                    auto_calibrate: row.get(10)?,
                 })
             },
         )
+    }
+
+    fn auto_calibration(&self) -> rusqlite::Result<AutoCalibration> {
+        self.0.query_row(
+            "SELECT auto_idle_watts, auto_samples FROM charging_settings WHERE id = 1",
+            [],
+            |row| {
+                let idle_watts = row.get::<_, Option<f64>>(0)?.filter(|w| {
+                    w.is_finite()
+                        && (AUTO_CALIBRATION_MIN_WATTS..=AUTO_CALIBRATION_MAX_WATTS).contains(w)
+                });
+                let samples = row.get::<_, i64>(1)?.clamp(0, i64::from(u32::MAX)) as u32;
+                Ok(AutoCalibration {
+                    idle_watts: (samples > 0).then_some(idle_watts).flatten(),
+                    samples: if idle_watts.is_some() { samples } else { 0 },
+                })
+            },
+        )
+    }
+
+    fn save_auto_calibration(&self, cal: AutoCalibration) -> rusqlite::Result<()> {
+        let idle = cal.idle_watts.filter(|w| {
+            w.is_finite()
+                && (AUTO_CALIBRATION_MIN_WATTS..=AUTO_CALIBRATION_MAX_WATTS).contains(w)
+        });
+        let samples = if idle.is_some() {
+            i64::from(cal.samples)
+        } else {
+            0
+        };
+        self.0.execute(
+            "UPDATE charging_settings SET auto_idle_watts = ?1, auto_samples = ?2 WHERE id = 1",
+            params![idle, samples],
+        )?;
+        Ok(())
     }
 
     fn save(&self, settings: Settings) -> rusqlite::Result<()> {
@@ -903,22 +1333,33 @@ impl Store {
         db.execute(
             "INSERT INTO charging_settings
                 (id, enabled, away, home_rate, away_rate, use_meter, meter_watts, efficiency,
-                 system_watts, idle_meter_watts, meter_ipv4)
-             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 system_watts, idle_meter_watts, meter_ipv4, auto_calibrate)
+             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT(id) DO UPDATE SET enabled = excluded.enabled, away = excluded.away,
                 home_rate = excluded.home_rate, away_rate = excluded.away_rate, use_meter = excluded.use_meter,
                 meter_watts = excluded.meter_watts, efficiency = excluded.efficiency,
                 system_watts = excluded.system_watts, idle_meter_watts = excluded.idle_meter_watts,
-                meter_ipv4 = excluded.meter_ipv4
-                WHERE NOT ?11",
+                meter_ipv4 = excluded.meter_ipv4, auto_calibrate = excluded.auto_calibrate
+                WHERE NOT ?12",
             params![settings.enabled, settings.away, settings.home_rate, settings.away_rate,
                 settings.use_meter, settings.meter_watts, settings.efficiency, settings.system_watts,
-                settings.idle_meter_watts, settings.meter_address.map(|address| address.to_string()), insert_only],
+                settings.idle_meter_watts, settings.meter_address.map(|address| address.to_string()),
+                settings.auto_calibrate, insert_only],
         )?;
         Ok(())
     }
 
     fn record(&mut self, previous: Sample, current: Sample) -> rusqlite::Result<Totals> {
+        let end = current.utc;
+        if end <= previous.utc
+            || end - previous.utc > MAX_SAMPLE_GAP as i64
+            || !previous.watts.is_finite()
+            || !current.watts.is_finite()
+            || previous.watts < 0.0
+            || current.watts < 0.0
+        {
+            return Ok(Totals::default());
+        }
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -929,7 +1370,6 @@ impl Store {
             [],
             |row| row.get(0),
         )?;
-        let end = current.utc;
         let recorded_until = if recorded_until > end + MAX_SAMPLE_GAP as i64 {
             // A substantial backward clock correction starts a new timeline.
             0
@@ -1020,6 +1460,12 @@ impl Store {
 
     fn read_totals(&self, utc: i64, snapshot: &mut Snapshot) -> rusqlite::Result<()> {
         let today = local_day(&self.0, utc)?;
+        let week_start: String = self
+            .0
+            .query_row("SELECT date(?1, '-6 days')", [&today], |row| row.get(0))?;
+        let month_window_start: String = self
+            .0
+            .query_row("SELECT date(?1, '-29 days')", [&today], |row| row.get(0))?;
         let mut query = self.0.prepare_cached(
             "SELECT day, SUM(CASE WHEN away = 0 THEN kwh ELSE 0 END),
              SUM(CASE WHEN away = 1 THEN kwh ELSE 0 END), SUM(rupiah), SUM(usage.seconds),
@@ -1043,15 +1489,64 @@ impl Store {
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         snapshot.today = Totals::default();
+        snapshot.week = Totals::default();
         snapshot.month = Totals::default();
+        let mut recent_kwh = 0.0f64;
+        let mut recent_rupiah = 0.0f64;
+        let mut active_days = 0usize;
         for (day, totals) in &history {
             if day == &today {
                 snapshot.today = *totals;
             }
+            if day.as_str() >= week_start.as_str() && day.as_str() <= today.as_str() {
+                snapshot.week.add(*totals);
+            }
             if day.get(..7) == today.get(..7) {
                 snapshot.month.add(*totals);
             }
+            if day.as_str() >= month_window_start.as_str()
+                && day.as_str() <= today.as_str()
+                && totals.seconds > 0
+            {
+                recent_kwh += totals.kwh();
+                recent_rupiah += totals.rupiah;
+                active_days += 1;
+            }
         }
+        snapshot.all_time = self.0.prepare_cached(
+            "SELECT COALESCE(SUM(CASE WHEN away = 0 THEN kwh ELSE 0 END), 0),
+             COALESCE(SUM(CASE WHEN away = 1 THEN kwh ELSE 0 END), 0),
+             COALESCE(SUM(rupiah), 0),
+             COALESCE(SUM(usage.seconds), 0),
+             COALESCE(MAX(peak_watts), 0),
+             COALESCE(SUM(idle.seconds), 0)
+             FROM charging_day AS usage LEFT JOIN charging_day_idle AS idle USING(day, away)",
+        )?
+        .query_row([], |row| {
+            Ok(Totals {
+                home_kwh: row.get(0)?,
+                away_kwh: row.get(1)?,
+                rupiah: row.get(2)?,
+                seconds: row.get::<_, i64>(3)?.max(0) as u64,
+                peak_watts: row.get(4)?,
+                idle_seconds: row.get::<_, i64>(5)?.max(0) as u64,
+            })
+        })?;
+        if active_days > 0 {
+            snapshot.daily_average_kwh = recent_kwh / active_days as f64;
+            snapshot.daily_average_cost = recent_rupiah / active_days as f64;
+            snapshot.projected_monthly_kwh =
+                (snapshot.daily_average_kwh * 30.0).max(snapshot.month.kwh());
+            snapshot.projected_monthly_cost =
+                (snapshot.daily_average_cost * 30.0).max(snapshot.month.rupiah);
+        } else {
+            snapshot.daily_average_kwh = 0.0;
+            snapshot.daily_average_cost = 0.0;
+            snapshot.projected_monthly_kwh = 0.0;
+            snapshot.projected_monthly_cost = 0.0;
+        }
+        snapshot.today_co2_kg = co2_kg(snapshot.today.kwh());
+        snapshot.month_co2_kg = co2_kg(snapshot.month.kwh());
         snapshot.history = history;
         Ok(())
     }
@@ -1367,5 +1862,210 @@ mod tests {
         let live = snap.wall_power().unwrap();
         assert_eq!(live.source, WallSource::LiveMeter);
         close(live.watts, 42.5);
+    }
+
+    #[test]
+    fn power_breakdown_covers_charging_full_ac_dc_smart_meter_and_dynamic_load() {
+        let mut snap = Snapshot {
+            settings: Settings {
+                efficiency: 85.0,
+                system_watts: 12.0,
+                home_rate: 1_444.70,
+                ..Settings::default()
+            },
+            battery: Reading {
+                plugged_in: Some(true),
+                charging: true,
+                charge_watts: Some(25.0),
+                ..Reading::default()
+            },
+            system_load: SystemLoad {
+                cpu_percent: Some(50.0),
+                gpu_percent: Some(0.0),
+                gpu_power_watts: Some(15.0),
+                brightness_percent: Some(100),
+            },
+            ..Snapshot::default()
+        };
+
+        // 1. Charging on AC with live CPU/GPU/brightness telemetry.
+        let charging = snap.power_breakdown().unwrap();
+        assert_eq!(charging.source, PowerSourceKind::Estimated);
+        close(charging.battery_charge_watts, 25.0);
+        assert!(charging.system_load_watts > 12.0 + 15.0);
+        close(
+            charging.battery_charge_watts + charging.system_load_watts + charging.adapter_loss_watts,
+            charging.wall_watts,
+        );
+        close(
+            charging.wall_watts,
+            (charging.battery_charge_watts + charging.system_load_watts) / 0.85,
+        );
+        assert!(charging.hourly_cost(1_444.70) > 0.0);
+
+        // 2. Full / 80%-limit AC (plugged_in = true, charging = false): still counts real AC system draw.
+        snap.battery.charging = false;
+        let full_ac = snap.power_breakdown().unwrap();
+        close(full_ac.battery_charge_watts, 0.0);
+        assert!(full_ac.system_load_watts > 25.0);
+        assert!(full_ac.adapter_loss_watts > 0.0);
+        close(full_ac.wall_watts, full_ac.system_load_watts / 0.85);
+        assert!(snap.wall_power().is_some());
+
+        // 3. On Battery (DC): NEVER double-count wall electricity (`wall_watts == 0.0`).
+        snap.battery.plugged_in = Some(false);
+        snap.battery.discharge_watts = Some(18.5);
+        snap.battery.remaining_wh = Some(37.0);
+        let on_dc = snap.power_breakdown().unwrap();
+        assert_eq!(on_dc.source, PowerSourceKind::OnBattery);
+        close(on_dc.wall_watts, 0.0);
+        close(on_dc.battery_charge_watts, 0.0);
+        close(on_dc.adapter_loss_watts, 0.0);
+        close(on_dc.battery_discharge_watts, 18.5);
+        close(on_dc.hourly_cost(1_444.70), 0.0);
+        assert!(snap.wall_power().is_none());
+        close(snap.battery.minutes_to_empty().unwrap(), 120.0);
+
+        // 4. Smart Meter overrides model directly on AC.
+        snap.battery.plugged_in = Some(true);
+        snap.battery.charging = true;
+        snap.settings.meter_address = Some(Ipv4Addr::new(192, 168, 1, 20));
+        snap.meter = Some(MeterReading::for_test(
+            Ipv4Addr::new(192, 168, 1, 20),
+            64.0,
+        ));
+        let smart = snap.power_breakdown().unwrap();
+        assert_eq!(smart.source, PowerSourceKind::SmartMeter);
+        close(smart.wall_watts, 64.0);
+        close(
+            smart.battery_charge_watts + smart.system_load_watts + smart.adapter_loss_watts,
+            smart.wall_watts,
+        );
+    }
+
+    #[test]
+    fn dc_auto_calibration_ema_learns_bounded_idle_baseline_and_persists() {
+        let mut cal = AutoCalibration::default();
+        // Reject non-finite or out-of-range readings.
+        assert!(!cal.observe_dc(f64::NAN, SystemLoad::default()));
+        assert!(!cal.observe_dc(0.5, SystemLoad::default()));
+        assert!(!cal.observe_dc(500.0, SystemLoad::default()));
+        assert_eq!(cal.samples, 0);
+
+        // Observe steady ~11.5 W idle DC draw (at 50% brightness, 0% CPU/GPU).
+        let idle_load = SystemLoad {
+            cpu_percent: Some(0.0),
+            gpu_percent: Some(0.0),
+            gpu_power_watts: None,
+            brightness_percent: Some(50),
+        };
+        for _ in 0..5 {
+            assert!(cal.observe_dc(11.5, idle_load));
+        }
+        assert_eq!(cal.samples, 5);
+        close(cal.idle_watts.unwrap(), 11.5);
+
+        // Persists across SQLite reopen and drives `PowerSourceKind::AutoCalibrated` on AC.
+        let store = Store::initialize(Connection::open_in_memory().unwrap()).unwrap();
+        store.save_auto_calibration(cal).unwrap();
+        let reopened = Store::initialize(store.0).unwrap();
+        let loaded = reopened.auto_calibration().unwrap();
+        assert_eq!(loaded.samples, 5);
+        close(loaded.idle_watts.unwrap(), 11.5);
+
+        let snap = Snapshot {
+            settings: Settings {
+                efficiency: 88.0,
+                auto_calibrate: true,
+                ..Settings::default()
+            },
+            battery: Reading {
+                plugged_in: Some(true),
+                charging: false,
+                ..Reading::default()
+            },
+            auto_calibration: loaded,
+            ..Snapshot::default()
+        };
+        let breakdown = snap.power_breakdown().unwrap();
+        assert_eq!(breakdown.source, PowerSourceKind::AutoCalibrated);
+        close(breakdown.system_load_watts, 11.5);
+        close(breakdown.wall_watts, 11.5 / 0.88);
+    }
+
+    #[test]
+    fn aggregates_compute_week_month_all_time_projection_and_co2() {
+        let store = Store::initialize(Connection::open_in_memory().unwrap()).unwrap();
+        // Seed 4 days: today (2026-12-06), 3 days ago (same week & month),
+        // 10 days ago (prior month, outside 7d), and 45 days ago (beyond 31d history window).
+        store
+            .0
+            .execute_batch(
+                "INSERT INTO charging_day VALUES
+                    ('2026-12-06', 0, 0.50, 722.35, 3600, 45.0),
+                    ('2026-12-03', 0, 0.30, 433.41, 2400, 38.0),
+                    ('2026-11-26', 1, 0.20, 0.0, 1800, 30.0),
+                    ('2026-10-20', 0, 2.00, 2889.40, 14400, 60.0);",
+            )
+            .unwrap();
+        let utc: i64 = store
+            .0
+            .query_row(
+                "SELECT unixepoch('2026-12-06 12:00:00', 'utc')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let mut snapshot = Snapshot::default();
+        store.read_totals(utc, &mut snapshot).unwrap();
+
+        close(snapshot.today.kwh(), 0.50);
+        close(snapshot.week.kwh(), 0.80); // Dec 06 + Dec 03
+        close(snapshot.month.kwh(), 0.80); // Dec 06 + Dec 03
+        close(snapshot.all_time.kwh(), 3.00); // Includes Oct 20 beyond 31-day cap
+        assert_eq!(snapshot.all_time.seconds, 22_200);
+        // Active days within the last 30 calendar days: Dec 06 (0.50) + Dec 03 (0.30) + Nov 26 (0.20)
+        // = 1.00 kWh across 3 active days (Oct 20 is >30d ago so it counts only in all_time).
+        close(snapshot.daily_average_kwh, 1.0 / 3.0);
+        close(snapshot.projected_monthly_kwh, 10.0);
+        close(snapshot.today_co2_kg, co2_kg(0.50));
+        close(snapshot.month_co2_kg, co2_kg(0.80));
+        assert_eq!(co2_kg(f64::NAN), 0.0);
+        assert_eq!(co2_kg(-1.0), 0.0);
+        assert_eq!(EFFICIENCY_PRESETS.len(), 3);
+    }
+
+    #[test]
+    fn record_rejects_sleep_jump_and_non_finite_samples() {
+        let mut store = Store::initialize(Connection::open_in_memory().unwrap()).unwrap();
+        let base = Sample {
+            time: Duration::from_secs(100),
+            utc: 1_796_143_200,
+            watts: 35.0,
+            charging: true,
+            meter_live: false,
+            settings: Settings::default(),
+        };
+        // Waking from an 8-hour sleep must never inject fake electricity usage.
+        let after_sleep = Sample {
+            time: base.time + Duration::from_secs(28_800),
+            utc: base.utc + 28_800,
+            ..base
+        };
+        assert!(after_sleep.since(base).is_none());
+        let recorded = store.record(base, after_sleep).unwrap();
+        assert_eq!(recorded.seconds, 0);
+        close(recorded.kwh(), 0.0);
+
+        // Non-finite watt sample is also rejected cleanly.
+        let nan_sample = Sample {
+            time: base.time + Duration::from_secs(5),
+            utc: base.utc + 5,
+            watts: f64::NAN,
+            ..base
+        };
+        assert!(nan_sample.since(base).is_none());
+        let recorded_nan = store.record(base, nan_sample).unwrap();
+        assert_eq!(recorded_nan.seconds, 0);
     }
 }

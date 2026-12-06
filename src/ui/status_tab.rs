@@ -11,7 +11,7 @@ use egui::{
 };
 
 use crate::backend::process_inspection::{self as process_backend, ProcessKey};
-use crate::backend::charging::PanelWindow;
+use crate::backend::charging::{PanelWindow, PowerSourceKind, SystemLoad};
 use crate::backend::status::{ProcessStats, StatusSampler, StatusSnapshot};
 use crate::types::format_bytes;
 
@@ -34,7 +34,7 @@ const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 pub const CHARGING_TAB_ARG: &str = "charging";
 const HISTORY_LENGTH: usize = 60;
 const COMPACT_SIZE: [f32; 2] = [365.0, 714.0];
-const FLOATING_SIZE: [f32; 2] = [384.0, 38.0];
+const FLOATING_SIZE: [f32; 2] = [454.0, 38.0];
 const STATUS_ACCENT: Color32 = theme::AUDIO_ACCENT_LIGHT;
 const SECONDARY_RATE: Color32 = Color32::from_rgb(0xeb, 0xb0, 0x78);
 const METRICS: [(&str, Color32); 6] = [
@@ -165,6 +165,7 @@ impl ProcessColumn {
 pub struct StatusTab {
     worker: StatusWorker,
     charging: ChargingPanel,
+    last_forwarded_load: Option<SystemLoad>,
     show_charging: bool,
     tray: Option<StatusTray>,
     snapshot: Option<StatusSnapshot>,
@@ -206,6 +207,7 @@ impl StatusTab {
         Self {
             worker: StatusWorker::new(ctx, tray.as_ref()),
             charging: ChargingPanel::default(),
+            last_forwarded_load: None,
             show_charging: false,
             tray,
             snapshot: None,
@@ -315,7 +317,7 @@ impl StatusTab {
         ctx.send_viewport_cmd_to(compact_id(), ViewportCommand::Focus);
     }
 
-    pub fn update(&mut self, dashboard: bool) {
+    pub fn update(&mut self, dashboard: bool, brightness_percent: Option<u8>) {
         let mode = if dashboard && !self.show_charging {
             SamplingMode::Dashboard
         } else if self.compact.is_some() || self.floating_bar {
@@ -402,14 +404,26 @@ impl StatusTab {
             self.snapshot = Some(snapshot);
             self.snapshot_generation = self.snapshot_generation.wrapping_add(1);
         }
+
+        // Forward live CPU/GPU/screen load to the charging monitor without any extra polling loop.
+        let load = SystemLoad {
+            cpu_percent: self.snapshot.as_ref().and_then(|s| s.cpu_percent),
+            gpu_percent: self.snapshot.as_ref().and_then(|s| s.gpu_percent),
+            gpu_power_watts: self.snapshot.as_ref().and_then(|s| s.sensors.gpu_watts),
+            brightness_percent,
+        };
+        if self.last_forwarded_load != Some(load) {
+            self.last_forwarded_load = Some(load);
+            self.charging.update_system_load(load);
+        }
     }
 
     pub fn show(&mut self, ui: &mut Ui) {
         if self.show_charging {
             ui.horizontal(|ui| {
-                ui.heading("Charging cost");
+                ui.heading("Power Cost & Electricity");
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button("System status").clicked() {
+                    if ui.button("‹ System status").clicked() {
                         self.show_charging = false;
                     }
                 });
@@ -434,7 +448,7 @@ impl StatusTab {
             ui.heading("System status");
             self.show_freshness(ui);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button(RichText::new("Charging cost").color(theme::CLEANER_ACCENT_LIGHT)).clicked() {
+                if ui.button(RichText::new("Power cost").color(theme::CLEANER_ACCENT_LIGHT)).clicked() {
                     self.show_charging = true;
                 }
                 if ui.button("Tray panel").clicked() {
@@ -455,6 +469,8 @@ impl StatusTab {
             );
         }
         ui.add_space(5.0);
+        self.render_power_cost_strip(ui);
+        ui.add_space(5.0);
         for row in [[6, 0, 1, 2], [5, 7, 4, 8]] {
             let width = ((ui.available_width() - 3.0 * ui.spacing().item_spacing.x) / 4.0).max(80.0);
             ui.horizontal(|ui| {
@@ -470,6 +486,121 @@ impl StatusTab {
 
         ui.add_space(6.0);
         self.show_processes(ui);
+    }
+
+    fn render_power_cost_strip(&mut self, ui: &mut Ui) {
+        let charging = self.charging.cached_snapshot().clone();
+        let breakdown = charging.power_breakdown();
+        let on_ac = charging.battery.plugged_in == Some(true);
+        let border = if on_ac {
+            theme::CLEANER_BORDER
+        } else {
+            theme::BORDER
+        };
+        let mut open_details = false;
+
+        Frame::none()
+            .fill(theme::CARD_BG)
+            .stroke(Stroke::new(1.0_f32, border))
+            .rounding(Rounding::same(8.0))
+            .inner_margin(Margin::symmetric(10.0, 6.0))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 7.0;
+                    let (dot, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
+                    ui.painter().circle_filled(
+                        dot.center(),
+                        3.2,
+                        if on_ac {
+                            theme::CLEANER_ACCENT_LIGHT
+                        } else {
+                            theme::AUDIO_ACCENT_LIGHT
+                        },
+                    );
+                    ui.label(
+                        RichText::new("Power Cost")
+                            .size(12.0)
+                            .strong()
+                            .color(theme::TEXT_PRIMARY),
+                    );
+                    if let Some(b) = breakdown {
+                        let (bg, bdr, fg) = super::charging_panel::power_source_colors(b.source);
+                        theme::draw_pill_badge(ui, b.source.label(), bg, bdr, fg);
+                    }
+
+                    let summary = if let Some(b) = breakdown {
+                        let live_part = if b.source == PowerSourceKind::OnBattery {
+                            if b.battery_discharge_watts > 0.05 {
+                                format!("DC {:.1} W", b.battery_discharge_watts)
+                            } else {
+                                "On battery".to_owned()
+                            }
+                        } else {
+                            let hr = if charging.live_cost_per_hour > 0.0 {
+                                charging.live_cost_per_hour
+                            } else {
+                                b.hourly_cost(charging.settings.rate())
+                            };
+                            format!(
+                                "{:.1} W · {}/hr",
+                                b.wall_watts,
+                                super::charging_panel::compact_rupiah(hr)
+                            )
+                        };
+                        let today_part = format!(
+                            "Today {} ({})",
+                            super::charging_panel::compact_rupiah(charging.today.rupiah),
+                            super::charging_panel::energy(charging.today.kwh()),
+                        );
+                        if charging.projected_monthly_cost > 0.0 {
+                            format!(
+                                "{live_part}  ·  {today_part}  ·  Est. {}/mo",
+                                super::charging_panel::compact_rupiah(
+                                    charging.projected_monthly_cost
+                                )
+                            )
+                        } else {
+                            format!("{live_part}  ·  {today_part}")
+                        }
+                    } else if charging.ready {
+                        format!(
+                            "Today {} ({})",
+                            super::charging_panel::compact_rupiah(charging.today.rupiah),
+                            super::charging_panel::energy(charging.today.kwh()),
+                        )
+                    } else {
+                        "Reading laptop power telemetry…".to_owned()
+                    };
+
+                    let btn_reserve = 78.0;
+                    let text_w = (ui.available_width() - btn_reserve).max(60.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(text_w, 18.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&summary)
+                                        .size(11.5)
+                                        .color(theme::TEXT_SECONDARY),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(&summary);
+                        },
+                    );
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.small_button("Details ›").clicked() {
+                            open_details = true;
+                        }
+                    });
+                });
+            });
+
+        if open_details {
+            self.show_charging = true;
+        }
     }
 
     fn overview_card(&self, ui: &mut Ui, index: usize, width: f32) {
@@ -1176,6 +1307,13 @@ impl StatusTab {
             .as_ref()
             .and_then(|s| s.network_up_per_sec)
             .map_or_else(|| "—".into(), |v| format!("{}/s", format_bytes(v)));
+        let power_chip = self.charging.cached_snapshot().power_breakdown().map(|b| {
+            if b.source == PowerSourceKind::OnBattery {
+                ("BAT", format!("{:.0}W", b.battery_discharge_watts), STATUS_ACCENT)
+            } else {
+                ("PWR", format!("{:.0}W", b.wall_watts), theme::CLEANER_ACCENT_LIGHT)
+            }
+        });
 
         let mut builder = ViewportBuilder::default()
             .with_title("Lumina Floating Bar")
@@ -1229,6 +1367,16 @@ impl StatusTab {
                                 .size(11.0)
                                 .color(theme::CLEANER_ACCENT_LIGHT),
                         );
+                        if let Some((tag, val, col)) = &power_chip {
+                            ui.label(RichText::new("·").color(theme::TEXT_MUTED));
+                            ui.label(RichText::new(*tag).size(10.0).strong().color(*col));
+                            ui.label(
+                                RichText::new(val)
+                                    .size(11.5)
+                                    .strong()
+                                    .color(theme::TEXT_PRIMARY),
+                            );
+                        }
 
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui
@@ -2055,6 +2203,28 @@ mod layout_tests {
                     });
                 },
             );
+            let _ = &tab;
         }
+
+        // Verify Power Cost strip renders cleanly inside Status dashboard
+        let screen = egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(720.0, 650.0));
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().show(ctx, |ui| tab.show(ui));
+            },
+        );
+        let labels: Vec<&str> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text()),
+                _ => None,
+            })
+            .collect();
+        assert!(labels.contains(&"Power Cost"), "missing Power Cost strip on Status");
     }
 }

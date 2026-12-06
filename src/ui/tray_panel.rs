@@ -1,6 +1,7 @@
 use super::*;
 use crate::backend::activity;
-use crate::ui::charging_panel::{recording_phase, rupiah};
+use crate::backend::charging::PowerSourceKind;
+use crate::ui::charging_panel::{compact_rupiah, power_source_colors, recording_phase, rupiah};
 use std::sync::atomic::Ordering;
 
 fn tile() -> Frame {
@@ -74,14 +75,15 @@ impl StatusTab {
             );
         }
         ui.add_space(2.0);
-        let charging = self.charging.snapshot();
+        let charging = self.charging.cached_snapshot().clone();
         ui.ctx()
             .request_repaint_after(crate::backend::charging::CONNECTION_INTERVAL);
         tile().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
+            let breakdown = charging.power_breakdown();
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("Wall power")
+                    RichText::new("Power cost")
                         .strong()
                         .color(theme::CLEANER_ACCENT_LIGHT),
                 );
@@ -103,43 +105,69 @@ impl StatusTab {
                         );
                     }
                 }
+                if let Some(b) = breakdown {
+                    let (bg, bdr, fg) = power_source_colors(b.source);
+                    theme::draw_pill_badge(ui, b.source.label(), bg, bdr, fg);
+                }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.small_button("Charging cost").clicked() {
+                    if ui.small_button("Details").clicked() {
                         self.show_charging = true;
                         *expand = true;
                     }
                 });
             });
-            let wall = charging.wall_power();
-            let watts =
-                wall.map_or_else(|| "— W".to_owned(), |wall| format!("{:.1} W", wall.watts));
+            let (watts_text, rate_hint) = match breakdown {
+                Some(b) if b.source == PowerSourceKind::OnBattery => (
+                    if b.battery_discharge_watts > 0.05 {
+                        format!("{:.1} W DC", b.battery_discharge_watts)
+                    } else {
+                        "On battery".to_owned()
+                    },
+                    format!("Today {}", rupiah(charging.today.rupiah)),
+                ),
+                Some(b) => {
+                    let hr = if charging.live_cost_per_hour > 0.0 {
+                        charging.live_cost_per_hour
+                    } else {
+                        b.hourly_cost(charging.settings.rate())
+                    };
+                    (
+                        format!("{:.1} W", b.wall_watts),
+                        format!(
+                            "{}/hr · Today {}",
+                            compact_rupiah(hr),
+                            compact_rupiah(charging.today.rupiah)
+                        ),
+                    )
+                }
+                None => (
+                    "— W".to_owned(),
+                    format!("Today {}", rupiah(charging.today.rupiah)),
+                ),
+            };
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new(watts)
-                        .size(22.0)
+                    RichText::new(watts_text)
+                        .size(20.0)
                         .strong()
                         .color(theme::TEXT_PRIMARY),
                 );
-                caption(ui, format!("Today {}", rupiah(charging.today.rupiah)));
+                caption(ui, rate_hint);
             });
-            let source = wall.map_or_else(
-                || {
-                    if charging.battery.plugged_in == Some(false) {
-                        "On battery"
-                    } else if charging.ready {
-                        "Wall reading unavailable"
-                    } else {
-                        "Reading power status…"
-                    }
-                },
-                |wall| wall.source.label(),
-            );
             let (battery, detail) = metric_text(snapshot, 5);
             let battery = charging
                 .battery
                 .percent
                 .map_or(battery, |percent| format!("{percent}%"));
-            caption(ui, format!("{source} · Battery {battery}")).on_hover_text(detail);
+            let footer = if charging.projected_monthly_cost > 0.0 {
+                format!(
+                    "Battery {battery} · Est. {}/mo",
+                    compact_rupiah(charging.projected_monthly_cost)
+                )
+            } else {
+                format!("Battery {battery}")
+            };
+            caption(ui, footer).on_hover_text(detail);
         });
         for row in [[0, 1], [2, 6], [4, 3]] {
             ui.columns(2, |columns| {

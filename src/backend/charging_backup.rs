@@ -72,6 +72,10 @@ impl Store {
                 let count = clear(&tx)?;
                 if reset_settings {
                     Self::write_settings(&tx, Settings::default(), false)?;
+                    tx.execute(
+                        "UPDATE charging_settings SET auto_idle_watts = NULL, auto_samples = 0 WHERE id = 1",
+                        [],
+                    )?;
                 }
                 tx.commit()?;
                 Ok(format!(
@@ -348,5 +352,33 @@ mod tests {
         }
         fs::remove_file(json_path).unwrap();
         fs::remove_file(db_path).unwrap();
+    }
+
+    #[test]
+    fn legacy_backup_without_auto_calibrate_deserializes_with_safe_default() {
+        let legacy_json = r#"{
+            "format": "lumina.charging",
+            "version": 1,
+            "settings": {
+                "enabled": true,
+                "away": false,
+                "home_rate": 1444.7,
+                "away_rate": 0.0,
+                "use_meter": false,
+                "meter_watts": 30.0,
+                "idle_meter_watts": 0.0,
+                "efficiency": 88.0,
+                "system_watts": 15.0,
+                "meter_address": null
+            },
+            "days": [],
+            "session": null
+        }"#;
+        let backup: Backup = serde_json::from_str(legacy_json).unwrap();
+        assert!(backup.settings.auto_calibrate);
+        let mut store = Store::initialize(Connection::open_in_memory().unwrap()).unwrap();
+        store.restore(&backup).unwrap();
+        assert!(store.settings().unwrap().auto_calibrate);
+        assert!((store.settings().unwrap().efficiency - 88.0).abs() < 1e-8);
     }
 }

@@ -26,18 +26,56 @@ pub(super) struct DataPanel {
 }
 
 impl DataPanel {
-    pub fn show(&mut self, ui: &mut Ui, monitor: Option<&Monitor>, available: bool) -> bool {
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        monitor: Option<&Monitor>,
+        available: bool,
+        all_time: crate::backend::charging::Totals,
+    ) -> bool {
         let replaced = self.poll(monitor);
         let busy = self.picker.is_some() || self.pending.is_some();
         if busy {
             ui.ctx().request_repaint_after(Duration::from_millis(350));
         }
         card(ui, |ui| {
-            ui.label(RichText::new("Charging data").strong());
+            ui.label(RichText::new("Charging data & backups").strong());
             muted(
                 ui,
-                "SQLite stores your tariff, daily history, and last AC session on this PC.",
+                "SQLite stores your tariff, auto-calibration, daily history, and AC sessions on this PC.",
             );
+            if all_time.seconds > 0 || all_time.kwh() > 0.0 {
+                egui::Frame::none()
+                    .fill(theme::SURFACE_ALT)
+                    .stroke(egui::Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+                    .rounding(egui::Rounding::same(6.0))
+                    .inner_margin(egui::Margin::symmetric(8.0, 5.0))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new("All-time recorded:")
+                                    .small()
+                                    .strong()
+                                    .color(theme::TEXT_SECONDARY),
+                            );
+                            ui.label(
+                                RichText::new(super::rupiah(all_time.rupiah))
+                                    .small()
+                                    .strong()
+                                    .color(ACCENT),
+                            );
+                            muted(
+                                ui,
+                                format!(
+                                    "· {} · {} on AC · {:.2} kg CO₂",
+                                    super::energy(all_time.kwh()),
+                                    super::duration(all_time.seconds),
+                                    crate::backend::charging::co2_kg(all_time.kwh()),
+                                ),
+                            );
+                        });
+                    });
+            }
             ui.add_enabled_ui(available && !busy && self.confirmation.is_none(), |ui| {
                 ui.horizontal_wrapped(|ui| {
                     if ui.button("Export backup…").clicked() {

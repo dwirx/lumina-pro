@@ -4,6 +4,28 @@ All notable changes to **Lumina Pro (`lumina-pro`)** are documented in this file
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0-beta.15] - 2026-12-07
+
+### Added
+
+- **Accurate Laptop Power Cost & Wall Power Model**:
+  - Added full **`PowerBreakdown`** modeling (`battery_charge_watts`, `system_load_watts`, `adapter_loss_watts`, `wall_watts`, `battery_discharge_watts`, and `PowerSourceKind`: `SmartMeter`, `Manual`, `MeterCalibrated`, `AutoCalibrated`, `Estimated`, `OnBattery`) so AC electricity usage is accurately measured both while charging and when plugged in at 80% charge-limit or 100% full.
+  - Added live **System Load Telemetry** (`SystemLoad` via `Monitor::update_system_load`) combining real GPU board power (`Sensors::gpu_watts` parsed in the existing `nvidia-smi` / LibreHardwareMonitor passes with zero extra subprocesses), CPU/GPU utilization, and screen brightness without spawning extra polling loops.
+  - Added passive **DC Auto-Calibration** (`AutoCalibration` EMA): while running on battery, Lumina reads live WinRT battery discharge watts (`Reading::discharge_watts` + `minutes_to_empty()`) and learns a bounded, load-normalized idle baseline specific to your laptop (persisted in SQLite with toggle and reset controls).
+  - Added **Adapter Efficiency Presets** (`Standard 85%`, `High-Power 87%`, `USB-C GaN 88%`) alongside 1-click **PLN Household Tariff Presets**, plus rich period aggregates (**Today**, **7 Days**, **This Month**, **Est. / Month**, **All-Time**, **Daily Average**, **Live Cost/hr**, and **CO₂ estimate**).
+- **Deep Status, Tray & Floating Bar Integration**:
+  - Added a glanceable **Power Cost** live strip on the **Status** dashboard (AC/DC indicator, accuracy badge, Wall W / DC draw, `Rp/hr`, Today `Rp (kWh)`, `Est. Rp/mo`, and quick navigation to details).
+  - Added compact `PWR` / `BAT` wattage readouts to the **Floating Bar**, upgraded the **Tray Panel** tile with source badge, hourly cost, and monthly projection, and enriched the Windows system tray tooltip with live `PowerBreakdown` metrics.
+  - Upgraded the **Power Cost** panel with a stacked visual **Power Breakdown bar** (`Charging` + `System` + `Adapter Loss` = `Wall W`), a responsive 4-card period summary grid, 1-click PLN/efficiency chips, DC auto-calibration controls, and an All-Time summary banner in Data & Backup.
+
+### Changed
+
+- **Zero-Allocation Frame Caching**: Exposed `ChargingPanel::cached_snapshot()` backed by `Monitor::revision()` across Status, Tray Panel, Floating Bar, and Power Cost panels, and forwarded `SystemLoad` only when values change so UI frames skip redundant mutex locks and clones.
+
+### Fixed
+
+- **Zero DC Double-Counting & Sleep Safety**: Running on battery (`PowerSourceKind::OnBattery`) strictly reports `0.0 W` grid wall power and `Rp 0/hr` so electricity already counted while charging is never double-counted, while displaying real battery discharge draw and runtime. Hardened `Sample::since` and `Store::record` against >15s sleep/hibernate jumps and non-finite/negative watts, and preserved full backward compatibility with legacy SQLite databases and JSON charging backups.
+
 ## [0.2.0-beta.14] - 2026-12-06
 
 ### Added

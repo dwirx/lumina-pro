@@ -1913,8 +1913,11 @@ impl eframe::App for BrightnessApp {
             self.active_tab = ActiveTab::Status;
         }
         let window_visible = ctx.input(|input| input.viewport().minimized != Some(true));
-        self.status_tab
-            .update(self.active_tab == ActiveTab::Status && window_visible);
+        let brightness_pct = (!self.monitors.is_empty()).then_some(self.master_brightness);
+        self.status_tab.update(
+            self.active_tab == ActiveTab::Status && window_visible,
+            brightness_pct,
+        );
         self.network_tab
             .set_visible(self.active_tab == ActiveTab::Network && window_visible);
         self.any_slider_dragging = false;

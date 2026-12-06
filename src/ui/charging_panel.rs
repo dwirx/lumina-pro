@@ -4,10 +4,11 @@ use std::{net::Ipv4Addr, path::PathBuf};
 use egui::{pos2, vec2, Align, Color32, Frame, Layout, Margin, Rect, RichText, Sense, Stroke, Ui};
 
 use crate::backend::charging::{
-    self, Monitor, Settings, Snapshot, SnapshotSink, Totals, WallSource,
+    self, Monitor, PowerBreakdown, PowerSourceKind, Settings, Snapshot, SnapshotSink, SystemLoad,
+    Totals,
 };
 
-use super::theme;
+use super::theme::{self, ActionStyle};
 #[path = "charging_data_panel.rs"]
 mod data_panel;
 
@@ -60,6 +61,16 @@ impl ChargingPanel {
         &self.cached_snapshot
     }
 
+    pub fn cached_snapshot(&mut self) -> &Snapshot {
+        self.refresh_cached_snapshot()
+    }
+
+    pub fn update_system_load(&self, load: SystemLoad) {
+        if let Some(monitor) = &self.monitor {
+            monitor.update_system_load(load);
+        }
+    }
+
     pub fn save_position(&self, panel: charging::PanelWindow, position: [f32; 2]) -> bool {
         self.monitor
             .as_ref()
@@ -89,15 +100,12 @@ impl ChargingPanel {
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 9.0;
                 live_card(ui, &snapshot, pulse);
-                ui.columns(2, |columns| {
-                    cost_card(&mut columns[0], "Today", snapshot.today);
-                    cost_card(&mut columns[1], "This month", snapshot.month);
-                });
-                ui.horizontal(|ui| {
+                period_summary_grid(ui, &snapshot);
+                ui.horizontal_wrapped(|ui| {
                     ui.selectable_value(&mut self.view, View::History, "Daily history");
                     ui.selectable_value(&mut self.view, View::Calculator, "Calculator");
-                    ui.selectable_value(&mut self.view, View::Settings, "Settings");
-                    ui.selectable_value(&mut self.view, View::Data, "Data");
+                    ui.selectable_value(&mut self.view, View::Settings, "Settings & Tariff");
+                    ui.selectable_value(&mut self.view, View::Data, "Data & Backup");
                 });
                 if let Some(error) = &snapshot.error {
                     ui.label(RichText::new(error).color(theme::STATUS_ERR));
@@ -107,10 +115,12 @@ impl ChargingPanel {
                     View::Calculator => self.calculator.show(ui, snapshot.settings),
                     View::Settings => self.settings(ui, &snapshot),
                     View::Data => {
-                        if self
-                            .data
-                            .show(ui, self.monitor.as_ref(), snapshot.storage_available)
-                        {
+                        if self.data.show(
+                            ui,
+                            self.monitor.as_ref(),
+                            snapshot.storage_available,
+                            snapshot.all_time,
+                        ) {
                             self.draft = None;
                             self.meter_address_input = None;
                         }
@@ -136,85 +146,275 @@ impl ChargingPanel {
             .unwrap_or_else(|| saved_meter.clone());
         let mut apply = false;
         let mut discard = false;
+        let mut reset_cal = false;
+
         card(ui, |ui| {
-            ui.label(RichText::new("Electricity rate and tracking").strong());
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Electricity tariff, calibration & meter").strong());
+                if snapshot.auto_calibration.samples > 0 {
+                    if let Some(w) = snapshot.auto_calibration.idle_watts {
+                        theme::draw_pill_badge(
+                            ui,
+                            &format!(
+                                "Auto-calibrated {w:.1} W ({} DC samples)",
+                                snapshot.auto_calibration.samples
+                            ),
+                            theme::AUDIO_SOFT_BG,
+                            theme::AUDIO_BORDER,
+                            theme::AUDIO_ACCENT_LIGHT,
+                        );
+                    }
+                }
+            });
+
             ui.add_enabled_ui(snapshot.storage_available && snapshot.ready, |ui| {
+                // 1-Click PLN Tariff Presets
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(5.0, 4.0);
+                    muted(ui, "PLN quick presets:");
+                    for (label, price) in charging::PLN_PRESETS {
+                        let active = (price - settings.home_rate).abs() < 0.01;
+                        let short = short_pln_label(label);
+                        if ui
+                            .selectable_label(active, RichText::new(short).size(11.0))
+                            .on_hover_text(format!("{label} · {}/kWh", rupiah(price)))
+                            .clicked()
+                        {
+                            settings.home_rate = price;
+                        }
+                    }
+                });
+                ui.add_space(2.0);
+
                 egui::Grid::new("charging-settings-grid")
                     .num_columns(2)
-                    .spacing([20.0, 7.0])
+                    .spacing([18.0, 7.0])
                     .show(ui, |ui| {
                         ui.label("Record AC power history");
                         ui.checkbox(&mut settings.enabled, "While Lumina is running");
                         ui.end_row();
+
                         ui.label("Electricity location");
                         ui.horizontal(|ui| {
                             ui.selectable_value(&mut settings.away, false, "Home");
                             ui.selectable_value(&mut settings.away, true, "Away");
                         });
                         ui.end_row();
-                        ui.label("PLN household preset");
+
+                        ui.label("PLN household tariff");
                         egui::ComboBox::from_id_salt("pln-household-rate")
-                            .selected_text(charging::PLN_PRESETS.iter()
-                                .find(|(_, price)| (*price - settings.home_rate).abs() < 0.005)
-                                .map_or("Custom home tariff", |(label, _)| *label))
+                            .selected_text(
+                                charging::PLN_PRESETS
+                                    .iter()
+                                    .find(|(_, price)| (*price - settings.home_rate).abs() < 0.01)
+                                    .map_or("Custom home tariff", |(label, _)| *label),
+                            )
                             .show_ui(ui, |ui| {
                                 for (label, price) in charging::PLN_PRESETS {
-                                    if ui.selectable_label((price - settings.home_rate).abs() < 0.005,
-                                        format!("{label} · {}/kWh", rupiah(price))).clicked() {
+                                    if ui
+                                        .selectable_label(
+                                            (price - settings.home_rate).abs() < 0.01,
+                                            format!("{label} · {}/kWh", rupiah(price)),
+                                        )
+                                        .clicked()
+                                    {
                                         settings.home_rate = price;
                                     }
                                 }
                             });
                         ui.end_row();
-                        input(ui, "Home tariff", &mut settings.home_rate, 0.0..=100_000.0, " Rp/kWh", 2);
-                        input(ui, "Away tariff", &mut settings.away_rate, 0.0..=100_000.0, " Rp/kWh", 2);
+
+                        input(
+                            ui,
+                            "Home tariff",
+                            &mut settings.home_rate,
+                            0.0..=100_000.0,
+                            " Rp/kWh",
+                            2,
+                        );
+                        input(
+                            ui,
+                            "Away tariff",
+                            &mut settings.away_rate,
+                            0.0..=100_000.0,
+                            " Rp/kWh",
+                            2,
+                        );
+
                         ui.label("Power source");
-                        ui.horizontal(|ui| {
-                            ui.selectable_value(&mut settings.use_meter, false, "System + battery estimate");
-                            ui.selectable_value(&mut settings.use_meter, true, "Manual wall readings");
+                        ui.horizontal_wrapped(|ui| {
+                            ui.selectable_value(
+                                &mut settings.use_meter,
+                                false,
+                                "Dynamic system + battery",
+                            );
+                            ui.selectable_value(
+                                &mut settings.use_meter,
+                                true,
+                                "Manual wall readings",
+                            );
                         });
                         ui.end_row();
-                        ui.label("Shelly live meter IPv4");
-                        ui.add(egui::TextEdit::singleline(&mut meter_address).desired_width(150.0).hint_text("192.168.1.50"));
+
+                        ui.label("DC auto-calibration");
+                        ui.horizontal_wrapped(|ui| {
+                            ui.checkbox(
+                                &mut settings.auto_calibrate,
+                                "Learn baseline from battery discharge",
+                            );
+                            if snapshot.auto_calibration.samples > 0
+                                && ui
+                                    .small_button("Reset")
+                                    .on_hover_text("Clear learned DC baseline samples")
+                                    .clicked()
+                            {
+                                reset_cal = true;
+                            }
+                        });
                         ui.end_row();
+
+                        ui.label("Shelly live meter IPv4");
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut meter_address)
+                                    .desired_width(145.0)
+                                    .hint_text("192.168.1.50"),
+                            );
+                            if settings.meter_address.is_some() {
+                                let live = snapshot
+                                    .power_breakdown()
+                                    .is_some_and(|b| b.source == PowerSourceKind::SmartMeter);
+                                if live {
+                                    theme::draw_pill_badge(
+                                        ui,
+                                        "Connected",
+                                        theme::CLEANER_SOFT_BG,
+                                        theme::CLEANER_BORDER,
+                                        ACCENT,
+                                    );
+                                } else {
+                                    theme::draw_pill_badge(
+                                        ui,
+                                        "Fallback",
+                                        theme::ACCENT_SOFT_BG,
+                                        theme::ACCENT_BORDER,
+                                        theme::ACCENT_LIGHT,
+                                    );
+                                }
+                            }
+                        });
+                        ui.end_row();
+
                         if settings.use_meter {
-                            input(ui, "Wall power while charging", &mut settings.meter_watts, 0.1..=1_000.0, " W", 1);
+                            input(
+                                ui,
+                                "Wall power while charging",
+                                &mut settings.meter_watts,
+                                0.1..=1_000.0,
+                                " W",
+                                1,
+                            );
                         }
-                        input(ui, "Measured wall power at battery idle", &mut settings.idle_meter_watts, 0.0..=1_000.0, " W", 1);
+                        input(
+                            ui,
+                            "Measured wall power at battery idle",
+                            &mut settings.idle_meter_watts,
+                            0.0..=1_000.0,
+                            " W",
+                            1,
+                        );
+
                         if !settings.use_meter || settings.idle_meter_watts == 0.0 {
-                            input(ui, "Adapter efficiency", &mut settings.efficiency, 10.0..=100.0, "%", 1);
+                            ui.label("Adapter efficiency");
+                            ui.horizontal_wrapped(|ui| {
+                                ui.add(
+                                    egui::DragValue::new(&mut settings.efficiency)
+                                        .range(10.0..=100.0)
+                                        .suffix("%")
+                                        .custom_formatter(|v, _| format!("{v:.1}").replace('.', ",")),
+                                );
+                                for (label, eff) in charging::EFFICIENCY_PRESETS {
+                                    let active = (eff - settings.efficiency).abs() < 0.05;
+                                    let chip = match eff as u32 {
+                                        88 => "GaN 88%",
+                                        87 => "High-Power 87%",
+                                        _ => "Standard 85%",
+                                    };
+                                    if ui
+                                        .selectable_label(active, RichText::new(chip).size(10.5))
+                                        .on_hover_text(label)
+                                        .clicked()
+                                    {
+                                        settings.efficiency = eff;
+                                    }
+                                }
+                            });
+                            ui.end_row();
                         }
+
                         if settings.idle_meter_watts == 0.0 {
                             let mut watts = settings.estimated_system_watts();
-                            input(ui, "Estimated system load", &mut watts, 0.1..=500.0, " W", 1);
-                            if watts != settings.estimated_system_watts() {
+                            input(
+                                ui,
+                                "Manual baseline system load",
+                                &mut watts,
+                                0.1..=500.0,
+                                " W",
+                                1,
+                            );
+                            if (watts - settings.estimated_system_watts()).abs() > 0.01 {
                                 settings.system_watts = watts;
                             }
                         }
                     });
+
                 let note = if settings.use_meter {
-                    "Enter average wall-meter readings for both states. Use 0 W in the idle field to estimate idle power from system load."
+                    "Enter average wall-meter readings for charging and idle states. Leave idle at 0 W to estimate from dynamic laptop load."
                 } else {
-                    "Enter average wall watts with the battery idle to calibrate the system baseline. Lumina adds the battery input adjusted for adapter efficiency. A 0 W baseline uses the system load estimate."
+                    "When unplugged on battery, Lumina passively learns your laptop's real idle wattage to refine AC power accuracy at 80%/100% charge. You can also enter a measured idle wall-meter baseline above."
                 };
                 muted(ui, note);
-                muted(ui, "Shelly Gen2+ power-metering plugs use a local IPv4 address. Leave the address blank to use the selected estimate or entered reading.");
                 ui.horizontal_wrapped(|ui| {
                     ui.hyperlink_to("PLN tariff table", charging::PLN_TARIFF_SOURCE);
                     ui.hyperlink_to("ESDM Oct–Dec 2026", charging::PLN_TARIFF_ANNOUNCEMENT);
                 });
-                muted(ui, "Energy rate only. Enter your own rate for tiered billing or taxes. Set Away to Rp 0 if you pay nothing.");
-                let parsed = meter_address.trim().parse::<Ipv4Addr>().ok().filter(Ipv4Addr::is_private);
+                muted(
+                    ui,
+                    "Energy rate only. Set Away to Rp 0 if you do not pay for away electricity.",
+                );
+                let parsed = meter_address
+                    .trim()
+                    .parse::<Ipv4Addr>()
+                    .ok()
+                    .filter(Ipv4Addr::is_private);
                 let address_valid = meter_address.trim().is_empty() || parsed.is_some();
                 if address_valid {
                     settings.meter_address = parsed;
                 } else {
-                    ui.label(RichText::new("Enter a private IPv4 address or clear the field.").color(theme::STATUS_ERR));
+                    ui.label(
+                        RichText::new("Enter a private IPv4 address or clear the field.")
+                            .color(theme::STATUS_ERR),
+                    );
                 }
+                ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     let dirty = settings != snapshot.settings;
-                    apply = ui.add_enabled(dirty && address_valid, egui::Button::new(RichText::new("Save settings").color(ACCENT))).clicked();
-                    discard = ui.add_enabled(dirty || meter_address != saved_meter, egui::Button::new("Discard changes")).clicked();
+                    apply = theme::action_button(
+                        ui,
+                        "Save settings",
+                        vec2(114.0, 26.0),
+                        ActionStyle::EmeraldSolid,
+                        dirty && address_valid,
+                    )
+                    .clicked();
+                    discard = theme::action_button(
+                        ui,
+                        "Discard",
+                        vec2(78.0, 26.0),
+                        ActionStyle::Neutral,
+                        dirty || meter_address != saved_meter,
+                    )
+                    .clicked();
                 });
             });
             if self.save_failed {
@@ -225,6 +425,12 @@ impl ChargingPanel {
             }
             muted(ui, "Rate and location changes apply to future readings.");
         });
+
+        if reset_cal {
+            if let Some(monitor) = &self.monitor {
+                let _ = monitor.reset_auto_calibration();
+            }
+        }
         if discard {
             self.draft = None;
             self.meter_address_input = None;
@@ -262,20 +468,23 @@ fn muted(ui: &mut Ui, text: impl Into<String>) {
 fn live_card(ui: &mut Ui, snapshot: &Snapshot, pulse: Option<f32>) {
     let settings = snapshot.settings;
     let battery = snapshot.battery;
-    let power = snapshot.wall_power();
-    let watts = power.map(|power| power.watts);
+    let breakdown = snapshot.power_breakdown();
     let connected = battery.plugged_in == Some(true);
+    let wall_watts = breakdown
+        .filter(|b| b.source != PowerSourceKind::OnBattery)
+        .map(|b| b.wall_watts);
     let state = match battery.plugged_in {
         _ if !snapshot.ready => "Reading Windows power status…",
         Some(true) if battery.charging => "AC connected · charging",
-        Some(true) if battery.present == Some(true) => "AC connected · battery idle",
+        Some(true) if battery.present == Some(true) => "AC connected · battery idle / full",
         Some(true) => "AC connected",
-        Some(false) if battery.present == Some(true) => "On battery",
+        Some(false) if battery.present == Some(true) => "On battery (DC)",
         Some(false) => "AC disconnected",
         None => "AC status unavailable",
     };
+
     card(ui, |ui| {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let recording =
                 connected && snapshot.ready && snapshot.storage_available && settings.enabled;
             power_icon(
@@ -286,8 +495,12 @@ fn live_card(ui: &mut Ui, snapshot: &Snapshot, pulse: Option<f32>) {
             ui.label(RichText::new(state).strong().color(if connected {
                 ACCENT
             } else {
-                theme::TEXT_SECONDARY
+                theme::AUDIO_ACCENT_LIGHT
             }));
+            if let Some(b) = breakdown {
+                let (bg, bdr, fg) = power_source_colors(b.source);
+                theme::draw_pill_badge(ui, b.source.label(), bg, bdr, fg);
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let location = if settings.away { "Away" } else { "Home" };
                 let rate = format!("{location} · {}/kWh", rupiah(settings.rate()));
@@ -301,29 +514,96 @@ fn live_card(ui: &mut Ui, snapshot: &Snapshot, pulse: Option<f32>) {
             });
         });
         ui.separator();
+
         ui.columns(2, |columns| {
-            let display = watts.map_or_else(|| "— W".into(), |value| format!("{value:.1} W"));
-            columns[0].label(RichText::new(display).size(35.0).strong().color(ACCENT));
-            if let Some(power) = power {
-                let source = match power.source {
-                    WallSource::LiveMeter => "Wall power · live Shelly reading",
-                    WallSource::Manual => "Wall power · entered meter reading",
-                    WallSource::Calibrated => "Wall estimate · calibrated with meter",
-                    WallSource::Estimated => "Wall estimate · configured system load",
-                };
-                muted(&mut columns[0], source);
-                if power.source != WallSource::LiveMeter && settings.meter_address.is_some() {
-                    muted(&mut columns[0], "Live meter unavailable · fallback active");
+            let left = &mut columns[0];
+            if let Some(b) = breakdown {
+                if b.source == PowerSourceKind::OnBattery {
+                    left.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new("0,0 W")
+                                .size(32.0)
+                                .strong()
+                                .color(theme::TEXT_SECONDARY),
+                        );
+                        ui.label(
+                            RichText::new("grid AC")
+                                .small()
+                                .color(theme::TEXT_MUTED),
+                        );
+                    });
+                    if b.battery_discharge_watts > 0.05 {
+                        left.label(
+                            RichText::new(format!(
+                                "Battery draw: {:.1} W (DC)",
+                                b.battery_discharge_watts
+                            ))
+                            .strong()
+                            .color(theme::AUDIO_ACCENT_LIGHT),
+                        );
+                    }
+                    muted(
+                        left,
+                        "On battery — electricity cost was already counted while charging.",
+                    );
+                    if snapshot.auto_calibration.samples > 0 {
+                        if let Some(idle_w) = snapshot.auto_calibration.idle_watts {
+                            muted(
+                                left,
+                                format!(
+                                    "Auto-calibrated idle baseline: {idle_w:.1} W ({} samples)",
+                                    snapshot.auto_calibration.samples
+                                ),
+                            );
+                        }
+                    }
+                } else {
+                    left.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(format!("{:.1} W", b.wall_watts))
+                                .size(34.0)
+                                .strong()
+                                .color(ACCENT),
+                        );
+                        let hourly = b.hourly_cost(settings.rate());
+                        theme::draw_pill_badge(
+                            ui,
+                            &format!("{}/hr", compact_rupiah(hourly)),
+                            theme::CLEANER_SOFT_BG,
+                            theme::CLEANER_BORDER,
+                            ACCENT,
+                        );
+                    });
+                    let source_desc = match b.source {
+                        PowerSourceKind::SmartMeter => "Live Shelly wall-plug measurement",
+                        PowerSourceKind::Manual => "Entered wall-meter power reading",
+                        PowerSourceKind::MeterCalibrated => {
+                            "Calibrated idle wall baseline + live battery charge"
+                        }
+                        PowerSourceKind::AutoCalibrated => {
+                            "Auto-calibrated laptop model (DC-learned + CPU/GPU/screen)"
+                        }
+                        PowerSourceKind::Estimated => {
+                            "Dynamic laptop estimate (baseline + CPU/GPU/screen)"
+                        }
+                        PowerSourceKind::OnBattery => "On battery",
+                    };
+                    muted(left, source_desc);
+                    if b.source != PowerSourceKind::SmartMeter && settings.meter_address.is_some() {
+                        muted(left, "Live Shelly meter unavailable · fallback active");
+                    }
+                    let hourly = if snapshot.live_cost_per_hour > 0.0 {
+                        snapshot.live_cost_per_hour
+                    } else {
+                        b.hourly_cost(settings.rate())
+                    };
+                    muted(left, format!("About {} per hour at current draw", rupiah(hourly)));
                 }
-                let (_, cost) = charging::energy_cost(power.watts, 3600.0, settings.rate());
-                muted(
-                    &mut columns[0],
-                    format!("About {} per hour at this power", rupiah(cost)),
-                );
             } else {
+                left.label(RichText::new("— W").size(34.0).strong().color(ACCENT));
                 muted(
-                    &mut columns[0],
-                    "Wall power is tracked when Windows reports an AC connection.",
+                    left,
+                    "Wall power is tracked automatically when Windows reports AC status.",
                 );
             }
 
@@ -337,7 +617,11 @@ fn live_card(ui: &mut Ui, snapshot: &Snapshot, pulse: Option<f32>) {
                 );
                 right.add(
                     egui::ProgressBar::new(fill)
-                        .fill(ACCENT)
+                        .fill(if connected {
+                            ACCENT
+                        } else {
+                            theme::AUDIO_ACCENT_LIGHT
+                        })
                         .desired_height(5.0),
                 );
             } else {
@@ -345,7 +629,7 @@ fn live_card(ui: &mut Ui, snapshot: &Snapshot, pulse: Option<f32>) {
             }
             if let Some(minutes) = battery.minutes_to_full() {
                 let time = duration((minutes.ceil() as u64) * 60);
-                let detail = watts.map_or_else(
+                let detail = wall_watts.map_or_else(
                     || format!("About {time} to full"),
                     |watts| {
                         let (_, price) =
@@ -358,6 +642,9 @@ fn live_card(ui: &mut Ui, snapshot: &Snapshot, pulse: Option<f32>) {
                     .on_hover_text(
                         "Uses the current charging rate. Charging usually slows near full.",
                     );
+            } else if let Some(minutes) = battery.minutes_to_empty() {
+                let time = duration((minutes.ceil() as u64) * 60);
+                muted(right, format!("About {time} battery runtime remaining"));
             }
             if let Some((full, design)) = battery.full_wh.zip(battery.design_wh) {
                 if full.is_finite() && design.is_finite() && design > 0.0 && full >= 0.0 {
@@ -368,49 +655,28 @@ fn live_card(ui: &mut Ui, snapshot: &Snapshot, pulse: Option<f32>) {
                     );
                 }
             }
-        });
-        if let Some(power) = power {
-            ui.separator();
-            ui.columns(3, |columns| {
-                let system = power
-                    .system_watts
-                    .map_or("Included in meter reading".to_owned(), |watts| {
-                        format!("{watts:.1} W")
-                    });
-                reading_detail(&mut columns[0], "System at wall", system);
-                let charge = if battery.charging {
-                    battery
-                        .charge_watts
-                        .map_or("Rate unavailable".to_owned(), |watts| {
-                            format!("{watts:.1} W")
-                        })
-                } else if battery.present == Some(false) {
-                    "No battery detected".to_owned()
+            if snapshot.session.seconds > 0 {
+                let prefix = if connected {
+                    "This AC session"
                 } else {
-                    "Battery idle".to_owned()
+                    "Last AC session"
                 };
-                reading_detail(&mut columns[1], "Battery input", charge);
-                reading_detail(
-                    &mut columns[2],
-                    "This AC session",
+                muted(
+                    right,
                     format!(
-                        "{} · {}",
+                        "{prefix}: {} · {} ({})",
                         duration(snapshot.session.seconds),
-                        rupiah(snapshot.session.rupiah)
+                        rupiah(snapshot.session.rupiah),
+                        energy(snapshot.session.kwh()),
                     ),
                 );
-                muted(&mut columns[2], energy(snapshot.session.kwh()));
-            });
+            }
+        });
+
+        if let Some(b) = breakdown.filter(|b| b.source != PowerSourceKind::OnBattery) {
+            ui.separator();
+            power_breakdown_bar(ui, b, snapshot);
             power_chart(ui, snapshot);
-        } else if snapshot.session.seconds > 0 {
-            muted(
-                ui,
-                format!(
-                    "Last AC session · {} · {}",
-                    duration(snapshot.session.seconds),
-                    rupiah(snapshot.session.rupiah)
-                ),
-            );
         }
         if !settings.enabled {
             muted(ui, "History recording is paused.");
@@ -418,9 +684,121 @@ fn live_card(ui: &mut Ui, snapshot: &Snapshot, pulse: Option<f32>) {
     });
 }
 
-fn reading_detail(ui: &mut Ui, name: &str, value: String) {
-    muted(ui, name);
-    ui.label(RichText::new(value).strong());
+fn power_breakdown_bar(ui: &mut Ui, b: PowerBreakdown, snapshot: &Snapshot) {
+    let chg = if b.battery_charge_watts.is_finite() {
+        b.battery_charge_watts.max(0.0)
+    } else {
+        0.0
+    };
+    let sys = if b.system_load_watts.is_finite() {
+        b.system_load_watts.max(0.0)
+    } else {
+        0.0
+    };
+    let loss = if b.adapter_loss_watts.is_finite() {
+        b.adapter_loss_watts.max(0.0)
+    } else {
+        0.0
+    };
+    let total = (chg + sys + loss).max(b.wall_watts.max(0.0));
+
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            RichText::new("Power breakdown")
+                .small()
+                .strong()
+                .color(theme::TEXT_SECONDARY),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            muted(
+                ui,
+                format!(
+                    "Total {:.1} W · {:.0}% adapter eff.",
+                    b.wall_watts, snapshot.settings.efficiency
+                ),
+            );
+        });
+    });
+
+    let avail_w = ui.available_width().max(60.0);
+    let (rect, response) = ui.allocate_exact_size(vec2(avail_w, 8.0), Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 4.0, theme::TRACK_BG);
+
+    if total > 0.01 {
+        let chg_w = (rect.width() * (chg / total) as f32).clamp(0.0, rect.width());
+        let sys_w = (rect.width() * (sys / total) as f32).clamp(0.0, (rect.width() - chg_w).max(0.0));
+        let loss_w = (rect.width() - chg_w - sys_w).max(0.0);
+
+        let mut x = rect.left();
+        if chg_w > 0.5 {
+            painter.rect_filled(
+                Rect::from_min_size(pos2(x, rect.top()), vec2(chg_w, rect.height())),
+                3.0,
+                ACCENT,
+            );
+            x += chg_w;
+        }
+        if sys_w > 0.5 {
+            painter.rect_filled(
+                Rect::from_min_size(pos2(x, rect.top()), vec2(sys_w, rect.height())),
+                3.0,
+                theme::AUDIO_ACCENT_LIGHT,
+            );
+            x += sys_w;
+        }
+        if loss_w > 0.5 {
+            painter.rect_filled(
+                Rect::from_min_size(pos2(x, rect.top()), vec2(loss_w, rect.height())),
+                3.0,
+                theme::ACCENT_LIGHT,
+            );
+        }
+    }
+
+    let mut hover = format!(
+        "Wall Power Breakdown ({:.1} W total)\n• Battery charging: {chg:.1} W\n• System load: {sys:.1} W\n• Adapter loss ({:.0}% eff.): {loss:.1} W",
+        b.wall_watts, snapshot.settings.efficiency
+    );
+    let load = snapshot.system_load;
+    if load.cpu_percent.is_some()
+        || load.gpu_percent.is_some()
+        || load.gpu_power_watts.is_some()
+        || load.brightness_percent.is_some()
+    {
+        hover.push_str("\nLive telemetry:");
+        if let Some(cpu) = load.cpu_percent.filter(|v| v.is_finite()) {
+            hover.push_str(&format!(" CPU {cpu:.0}%"));
+        }
+        if let Some(gpu_w) = load.gpu_power_watts.filter(|v| v.is_finite()) {
+            hover.push_str(&format!(" · GPU {gpu_w:.1} W"));
+        } else if let Some(gpu) = load.gpu_percent.filter(|v| v.is_finite()) {
+            hover.push_str(&format!(" · GPU {gpu:.0}%"));
+        }
+        if let Some(br) = load.brightness_percent {
+            hover.push_str(&format!(" · Screen {br}%"));
+        }
+    }
+    response.on_hover_text(hover);
+
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(8.0, 2.0);
+        ui.label(
+            RichText::new(format!("■ Charging {chg:.1} W"))
+                .small()
+                .color(ACCENT),
+        );
+        ui.label(
+            RichText::new(format!("■ System {sys:.1} W"))
+                .small()
+                .color(theme::AUDIO_ACCENT_LIGHT),
+        );
+        ui.label(
+            RichText::new(format!("■ Adapter loss {loss:.1} W"))
+                .small()
+                .color(theme::ACCENT_LIGHT),
+        );
+    });
 }
 
 pub(super) fn recording_phase(ui: &Ui, active: bool) -> Option<f32> {
@@ -680,33 +1058,142 @@ fn power_chart(ui: &mut Ui, snapshot: &Snapshot) {
     }
 }
 
-fn cost_card(ui: &mut Ui, title: &str, totals: Totals) {
+fn period_summary_grid(ui: &mut Ui, snapshot: &Snapshot) {
+    let wide = ui.available_width() >= 760.0;
+    if wide {
+        ui.columns(4, |cols| {
+            cost_card(&mut cols[0], "Today", snapshot.today, Some(snapshot.today_co2_kg));
+            cost_card(&mut cols[1], "7 Days", snapshot.week, None);
+            cost_card(
+                &mut cols[2],
+                "This Month",
+                snapshot.month,
+                Some(snapshot.month_co2_kg),
+            );
+            projection_card(&mut cols[3], snapshot);
+        });
+    } else {
+        ui.columns(2, |cols| {
+            cost_card(&mut cols[0], "Today", snapshot.today, Some(snapshot.today_co2_kg));
+            cost_card(&mut cols[1], "7 Days", snapshot.week, None);
+        });
+        ui.columns(2, |cols| {
+            cost_card(
+                &mut cols[0],
+                "This Month",
+                snapshot.month,
+                Some(snapshot.month_co2_kg),
+            );
+            projection_card(&mut cols[1], snapshot);
+        });
+    }
+}
+
+fn cost_card(ui: &mut Ui, title: &str, totals: Totals, co2_kg: Option<f64>) {
     card(ui, |ui| {
+        ui.set_min_height(98.0);
         ui.horizontal(|ui| {
             ui.label(RichText::new(title).strong());
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                muted(ui, energy(totals.kwh()))
+                muted(ui, energy(totals.kwh()));
             });
         });
-        ui.label(RichText::new(rupiah(totals.rupiah)).size(25.0).strong());
-        muted(
-            ui,
-            format!(
-                "Home {}  ·  Away {}",
-                energy(totals.home_kwh),
-                energy(totals.away_kwh)
-            ),
+        ui.add(
+            egui::Label::new(
+                RichText::new(rupiah(totals.rupiah))
+                    .size(21.0)
+                    .strong()
+                    .color(theme::TEXT_PRIMARY),
+            )
+            .truncate(),
+        )
+        .on_hover_text(rupiah(totals.rupiah));
+        ui.add(
+            egui::Label::new(
+                RichText::new(format!(
+                    "Home {} · Away {}",
+                    energy(totals.home_kwh),
+                    energy(totals.away_kwh)
+                ))
+                .small()
+                .color(theme::TEXT_SECONDARY),
+            )
+            .truncate(),
         );
-        let peak = if totals.seconds == 0 {
+        let peak = if totals.seconds == 0 || !totals.peak_watts.is_finite() {
             "—".into()
         } else {
             format!("{:.1} W", totals.peak_watts)
         };
-        muted(
-            ui,
-            format!("{} on AC  ·  Peak {peak}", duration(totals.seconds)),
+        let extra = match co2_kg.filter(|v| v.is_finite() && *v > 0.005) {
+            Some(kg) => format!(" · {kg:.2} kg CO₂"),
+            None => String::new(),
+        };
+        ui.add(
+            egui::Label::new(
+                RichText::new(format!("{} AC · Peak {peak}{extra}", duration(totals.seconds)))
+                    .small()
+                    .color(theme::TEXT_MUTED),
+            )
+            .truncate(),
+        )
+        .on_hover_text(battery_times(totals));
+    });
+}
+
+fn projection_card(ui: &mut Ui, snapshot: &Snapshot) {
+    let proj_cost = snapshot.projected_monthly_cost;
+    let proj_kwh = snapshot.projected_monthly_kwh;
+    let proj_co2 = charging::co2_kg(proj_kwh);
+    card(ui, |ui| {
+        ui.set_min_height(98.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Est. / month").strong().color(ACCENT));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                muted(ui, energy(proj_kwh));
+            });
+        });
+        ui.add(
+            egui::Label::new(
+                RichText::new(rupiah(proj_cost))
+                    .size(21.0)
+                    .strong()
+                    .color(ACCENT),
+            )
+            .truncate(),
+        )
+        .on_hover_text(format!(
+            "30-day projection based on recent daily average ({}/day)",
+            rupiah(snapshot.daily_average_cost)
+        ));
+        ui.add(
+            egui::Label::new(
+                RichText::new(format!(
+                    "Avg {}/day · {}",
+                    compact_rupiah(snapshot.daily_average_cost),
+                    energy(snapshot.daily_average_kwh)
+                ))
+                .small()
+                .color(theme::TEXT_SECONDARY),
+            )
+            .truncate(),
         );
-        muted(ui, battery_times(totals));
+        let all_time_text = if snapshot.all_time.kwh() > 0.0 {
+            format!(
+                "~{proj_co2:.1} kg CO₂/mo · All-time {}",
+                compact_rupiah(snapshot.all_time.rupiah)
+            )
+        } else {
+            format!("~{proj_co2:.1} kg CO₂/mo (ID grid)")
+        };
+        ui.add(
+            egui::Label::new(
+                RichText::new(all_time_text)
+                    .small()
+                    .color(theme::TEXT_MUTED),
+            )
+            .truncate(),
+        );
     });
 }
 
@@ -922,6 +1409,59 @@ fn input(
     ui.end_row();
 }
 
+pub(super) fn power_source_colors(source: PowerSourceKind) -> (Color32, Color32, Color32) {
+    match source {
+        PowerSourceKind::SmartMeter | PowerSourceKind::MeterCalibrated => (
+            theme::CLEANER_SOFT_BG,
+            theme::CLEANER_BORDER,
+            theme::CLEANER_ACCENT_LIGHT,
+        ),
+        PowerSourceKind::AutoCalibrated | PowerSourceKind::Manual => (
+            theme::AUDIO_SOFT_BG,
+            theme::AUDIO_BORDER,
+            theme::AUDIO_ACCENT_LIGHT,
+        ),
+        PowerSourceKind::Estimated => (
+            theme::ACCENT_SOFT_BG,
+            theme::ACCENT_BORDER,
+            theme::ACCENT_LIGHT,
+        ),
+        PowerSourceKind::OnBattery => (theme::CONTROL_BG, theme::BORDER, theme::TEXT_SECONDARY),
+    }
+}
+
+fn short_pln_label(label: &str) -> &str {
+    if label.starts_with("450 VA") {
+        "450 VA"
+    } else if label.contains("900 VA") && label.contains("subsidized") && !label.contains("non") {
+        "900 VA Sub"
+    } else if label.starts_with("900 VA") {
+        "900 VA RTM"
+    } else if label.starts_with("1,300") {
+        "1,300–2,200 VA"
+    } else if label.starts_with("3,500") {
+        "3,500 VA+"
+    } else {
+        label
+    }
+}
+
+pub(super) fn compact_rupiah(value: f64) -> String {
+    if !value.is_finite() || value <= 0.0 {
+        return "Rp 0".to_owned();
+    }
+    let whole = value.round() as u64;
+    let digits = whole.to_string();
+    let mut amount = String::from("Rp ");
+    for (index, digit) in digits.bytes().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            amount.push('.');
+        }
+        amount.push(char::from(digit));
+    }
+    amount
+}
+
 pub(super) fn rupiah(value: f64) -> String {
     if !value.is_finite() || value <= 0.0 {
         return "Rp 0,00".to_owned();
@@ -939,7 +1479,7 @@ pub(super) fn rupiah(value: f64) -> String {
     amount
 }
 
-fn energy(kwh: f64) -> String {
+pub(super) fn energy(kwh: f64) -> String {
     if !kwh.is_finite() || kwh <= 0.0 {
         return "0,0000 kWh".to_owned();
     }
@@ -949,7 +1489,7 @@ fn energy(kwh: f64) -> String {
     format!("{kwh:.4} kWh").replace('.', ",")
 }
 
-fn duration(seconds: u64) -> String {
+pub(super) fn duration(seconds: u64) -> String {
     if seconds >= 3600 {
         format!("{}h {}m", seconds / 3600, seconds / 60 % 60)
     } else if seconds >= 60 {
@@ -970,6 +1510,8 @@ mod tests {
         assert_eq!(rupiah(f64::NAN), "Rp 0,00");
         assert_eq!(rupiah(f64::INFINITY), "Rp 0,00");
         assert_eq!(rupiah(1444.70), "Rp 1.444,70");
+        assert_eq!(compact_rupiah(1444.70), "Rp 1.445");
+        assert_eq!(compact_rupiah(f64::NAN), "Rp 0");
 
         assert_eq!(energy(0.0), "0,0000 kWh");
         assert_eq!(energy(f64::NAN), "0,0000 kWh");
@@ -1020,9 +1562,10 @@ mod tests {
             ),
         ];
 
-        for width in [720.0, 960.0] {
-            let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 640.0));
-            let _ = ctx.run(
+        for width in [720.0, 960.0, 1200.0] {
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 900.0));
+            let mut panel = ChargingPanel::default();
+            let output = ctx.run(
                 egui::RawInput {
                     screen_rect: Some(screen),
                     ..Default::default()
@@ -1031,7 +1574,9 @@ mod tests {
                     egui::CentralPanel::default().show(ctx, |ui| {
                         let avail = ui.available_width();
                         live_card(ui, &snapshot, None);
+                        period_summary_grid(ui, &snapshot);
                         history(ui, &snapshot);
+                        panel.settings(ui, &snapshot);
                         assert!(
                             ui.min_rect().width() <= avail + 1.0,
                             "charging panel overflowed at {width}: {:?}",
@@ -1040,6 +1585,65 @@ mod tests {
                     });
                 },
             );
+            let texts: Vec<&str> = output
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text()),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                texts.contains(&"Power breakdown"),
+                "missing Power breakdown section at {width}"
+            );
+            assert!(
+                texts.contains(&"Est. / month"),
+                "missing monthly projection card at {width}"
+            );
+            assert!(
+                texts.contains(&"1,300–2,200 VA"),
+                "missing PLN tariff preset chip at {width}"
+            );
         }
+
+        // Also verify On-Battery (DC) mode renders zero AC cost + DC battery draw cleanly
+        let mut dc_snap = Snapshot::default();
+        dc_snap.ready = true;
+        dc_snap.battery.plugged_in = Some(false);
+        dc_snap.battery.present = Some(true);
+        dc_snap.battery.percent = Some(64);
+        dc_snap.battery.discharge_watts = Some(14.2);
+        dc_snap.auto_calibration = charging::AutoCalibration {
+            idle_watts: Some(13.6),
+            samples: 18,
+        };
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(720.0, 640.0));
+        let dc_out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let avail = ui.available_width();
+                    live_card(ui, &dc_snap, None);
+                    assert!(ui.min_rect().width() <= avail + 1.0);
+                });
+            },
+        );
+        let dc_texts: Vec<&str> = dc_out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text()),
+                _ => None,
+            })
+            .collect();
+        assert!(dc_texts.contains(&"0,0 W"), "DC mode must show 0,0 W AC");
+        assert!(
+            dc_texts.iter().any(|t| t.contains("Battery draw: 14.2 W")),
+            "DC mode must show live battery draw"
+        );
     }
 }

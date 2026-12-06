@@ -4,6 +4,7 @@ pub struct Sensors {
     pub battery_state: Option<String>,
     pub system_c: Option<f64>,
     pub gpu_c: Option<f64>,
+    pub gpu_watts: Option<f64>,
     pub design_mwh: Option<u64>,
     pub full_mwh: Option<u64>,
 }
@@ -52,20 +53,39 @@ pub fn latest() -> Sensors {
     state.data.clone()
 }
 
-/// Parses `nvidia-smi --query-gpu=temperature.gpu --format=csv,noheader,nounits` stdout
-/// into the highest valid GPU temperature in `(0, 150)` °C.
-fn parse_nvidia_smi_temps(stdout: &str) -> Option<f64> {
-    stdout
-        .lines()
-        .filter_map(|line| {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.len() > 3 || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
+/// Parses `nvidia-smi --query-gpu=temperature.gpu,power.draw --format=csv,noheader,nounits`
+/// stdout into `(max_gpu_temp_c, total_gpu_watts)`. Also accepts single-column temp-only rows.
+fn parse_nvidia_smi_metrics(stdout: &str) -> (Option<f64>, Option<f64>) {
+    let mut max_temp: Option<f64> = None;
+    let mut total_watts = 0.0f64;
+    let mut has_watts = false;
+    for line in stdout.lines() {
+        let mut parts = line.split(',');
+        if let Some(temp_str) = parts.next() {
+            let trimmed = temp_str.trim();
+            if !trimmed.is_empty()
+                && trimmed.len() <= 3
+                && trimmed.bytes().all(|b| b.is_ascii_digit())
+            {
+                if let Ok(val) = trimmed.parse::<u16>() {
+                    let c = f64::from(val);
+                    if c > 0.0 && c < 150.0 {
+                        max_temp = Some(max_temp.map_or(c, |prev| prev.max(c)));
+                    }
+                }
             }
-            let val = trimmed.parse::<u16>().ok()? as f64;
-            (val > 0.0 && val < 150.0).then_some(val)
-        })
-        .reduce(f64::max)
+        }
+        if let Some(power_str) = parts.next() {
+            let trimmed = power_str.trim();
+            if let Ok(watts) = trimmed.parse::<f64>() {
+                if watts.is_finite() && (0.5..=1_000.0).contains(&watts) {
+                    total_watts += watts;
+                    has_watts = true;
+                }
+            }
+        }
+    }
+    (max_temp, has_watts.then_some(total_watts))
 }
 
 /// Converts a raw ACPI thermal zone reading (tenths of Kelvin) into Celsius if in `(0, 150)`.
@@ -116,7 +136,7 @@ mod native {
         WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_INFINITE,
     };
 
-    use super::{acpi_deci_kelvin_to_celsius, kelvin_to_celsius, parse_nvidia_smi_temps, Sensors};
+    use super::{acpi_deci_kelvin_to_celsius, kelvin_to_celsius, parse_nvidia_smi_metrics, Sensors};
 
     const RPC_C_AUTHN_WINNT: u32 = 10;
     const RPC_C_AUTHZ_NONE: u32 = 0;
@@ -426,7 +446,7 @@ mod native {
             .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
     }
 
-    fn read_hwmonitor_gpu_c(locator: &IWbemLocator) -> Option<f64> {
+    fn read_hwmonitor_gpu(locator: &IWbemLocator) -> (Option<f64>, Option<f64>) {
         struct MonitorNsCache {
             namespace: Option<&'static str>,
             checked_at: Instant,
@@ -458,7 +478,7 @@ mod native {
                     (None, None)
                 }
             },
-            Some(None) => return None,
+            Some(None) => return (None, None),
             None => {
                 let mut found = (None, None);
                 for ns in [r"ROOT\LibreHardwareMonitor", r"ROOT\OpenHardwareMonitor"] {
@@ -477,11 +497,14 @@ mod native {
         };
 
         let _ = ns_used;
-        let services = services?;
-        let mut max_gpu: Option<f64> = None;
+        let Some(services) = services else {
+            return (None, None);
+        };
+        let mut max_gpu_c: Option<f64> = None;
+        let mut max_gpu_w: Option<f64> = None;
         exec_wql(
             &services,
-            "SELECT Identifier, Name, Value FROM Sensor WHERE SensorType = 'Temperature'",
+            "SELECT Identifier, Name, SensorType, Value FROM Sensor WHERE SensorType = 'Temperature' OR SensorType = 'Power'",
             |obj| {
                 let Some(ident) = get_string_prop(obj, "Identifier") else {
                     return;
@@ -489,22 +512,39 @@ mod native {
                 if !contains_ignore_ascii_case(&ident, "/gpu") {
                     return;
                 }
+                let Some(sensor_type) = get_string_prop(obj, "SensorType") else {
+                    return;
+                };
                 let Some(name) = get_string_prop(obj, "Name") else {
                     return;
                 };
-                if !contains_ignore_ascii_case(&name, "Core")
-                    && !contains_ignore_ascii_case(&name, "GPU Temperature")
-                {
+                let Some(val) = get_f64_prop(obj, "Value") else {
+                    return;
+                };
+                if !val.is_finite() {
                     return;
                 }
-                if let Some(val) = get_f64_prop(obj, "Value") {
-                    if val.is_finite() && val > 0.0 && val < 150.0 {
-                        max_gpu = Some(max_gpu.map_or(val, |prev| prev.max(val)));
+                if sensor_type.eq_ignore_ascii_case("Temperature") {
+                    if (contains_ignore_ascii_case(&name, "Core")
+                        || contains_ignore_ascii_case(&name, "GPU Temperature"))
+                        && val > 0.0
+                        && val < 150.0
+                    {
+                        max_gpu_c = Some(max_gpu_c.map_or(val, |prev| prev.max(val)));
                     }
+                } else if sensor_type.eq_ignore_ascii_case("Power")
+                    && (contains_ignore_ascii_case(&name, "Package")
+                        || contains_ignore_ascii_case(&name, "GPU Power")
+                        || contains_ignore_ascii_case(&name, "Board")
+                        || contains_ignore_ascii_case(&name, "Total")
+                        || contains_ignore_ascii_case(&name, "Core"))
+                    && (0.5..=1_000.0).contains(&val)
+                {
+                    max_gpu_w = Some(max_gpu_w.map_or(val, |prev| prev.max(val)));
                 }
             },
         );
-        max_gpu
+        (max_gpu_c, max_gpu_w)
     }
 
     fn nvidia_smi_path() -> Option<&'static PathBuf> {
@@ -522,18 +562,25 @@ mod native {
         .as_ref()
     }
 
-    fn read_nvidia_smi_gpu_c() -> Option<f64> {
-        let path = nvidia_smi_path()?;
-        let output = Command::new(path)
-            .args(["--query-gpu=temperature.gpu", "--format=csv,noheader,nounits"])
+    fn read_nvidia_smi_gpu() -> (Option<f64>, Option<f64>) {
+        let Some(path) = nvidia_smi_path() else {
+            return (None, None);
+        };
+        let Ok(output) = Command::new(path)
+            .args([
+                "--query-gpu=temperature.gpu,power.draw",
+                "--format=csv,noheader,nounits",
+            ])
             .stdin(Stdio::null())
             .creation_flags(CREATE_NO_WINDOW.0)
             .output()
-            .ok()?;
+        else {
+            return (None, None);
+        };
         if !output.status.success() {
-            return None;
+            return (None, None);
         }
-        parse_nvidia_smi_temps(&String::from_utf8_lossy(&output.stdout))
+        parse_nvidia_smi_metrics(&String::from_utf8_lossy(&output.stdout))
     }
 
     pub fn read_sensors() -> Sensors {
@@ -542,6 +589,7 @@ mod native {
         let (battery_state, mut design_mwh, mut full_mwh, battery_not_present) = read_winrt_battery();
         let mut system_c = None;
         let mut gpu_c = None;
+        let mut gpu_watts = None;
 
         if let Some(locator) = create_locator() {
             if let Some(root_wmi) = connect_namespace(&locator, r"ROOT\WMI") {
@@ -556,17 +604,22 @@ mod native {
             if system_c.is_none() {
                 system_c = read_perf_thermal_c(&locator);
             }
-            gpu_c = read_hwmonitor_gpu_c(&locator);
+            let (hw_c, hw_w) = read_hwmonitor_gpu(&locator);
+            gpu_c = hw_c;
+            gpu_watts = hw_w;
         }
 
-        if gpu_c.is_none() {
-            gpu_c = read_nvidia_smi_gpu_c();
+        if gpu_c.is_none() || gpu_watts.is_none() {
+            let (nv_c, nv_w) = read_nvidia_smi_gpu();
+            gpu_c = gpu_c.or(nv_c);
+            gpu_watts = gpu_watts.or(nv_w);
         }
 
         Sensors {
             battery_state,
             system_c,
             gpu_c,
+            gpu_watts,
             design_mwh,
             full_mwh,
         }
@@ -578,11 +631,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_nvidia_smi_temperatures_and_ignores_garbage() {
-        assert_eq!(parse_nvidia_smi_temps("54\r\n62\r\n"), Some(62.0));
-        assert_eq!(parse_nvidia_smi_temps("  47 \n"), Some(47.0));
-        assert_eq!(parse_nvidia_smi_temps("0\n150\n999\nN/A\n"), None);
-        assert_eq!(parse_nvidia_smi_temps(""), None);
+    fn parses_nvidia_smi_temperatures_and_power_and_ignores_garbage() {
+        assert_eq!(parse_nvidia_smi_metrics("54\r\n62\r\n"), (Some(62.0), None));
+        assert_eq!(parse_nvidia_smi_metrics("  47 \n"), (Some(47.0), None));
+        assert_eq!(
+            parse_nvidia_smi_metrics("58, 24.50\r\n64, 15.25\r\n"),
+            (Some(64.0), Some(39.75))
+        );
+        assert_eq!(
+            parse_nvidia_smi_metrics("51, [N/A]\r\n"),
+            (Some(51.0), None)
+        );
+        assert_eq!(
+            parse_nvidia_smi_metrics("0, -5.0\n150, 2500.0\n999, NaN\nN/A\n"),
+            (None, None)
+        );
+        assert_eq!(parse_nvidia_smi_metrics(""), (None, None));
     }
 
     #[test]
