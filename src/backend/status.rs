@@ -288,6 +288,7 @@ mod windows_status {
                 cb: size_of::<DISPLAY_DEVICEW>() as u32,
                 ..Default::default()
             };
+            // SAFETY: `device.cb` is initialized to `size_of::<DISPLAY_DEVICEW>()`.
             if !unsafe { EnumDisplayDevicesW(PCWSTR::null(), index, &mut device, 0) }.as_bool() {
                 break;
             }
@@ -309,6 +310,7 @@ mod windows_status {
         let windows = std::env::var_os("SystemRoot")?;
         let path: Vec<_> = windows.encode_wide().chain([0]).collect();
         let (mut free, mut total) = (0, 0);
+        // SAFETY: `path` is NUL-terminated UTF-16 and `free`/`total` are valid writable out-pointers.
         unsafe {
             GetDiskFreeSpaceExW(
                 PCWSTR(path.as_ptr()),
@@ -372,6 +374,7 @@ mod windows_status {
                 } else {
                     Some(self.gpu_buffer.as_mut_ptr())
                 };
+                // SAFETY: `counter` is a live PDH counter and `buf_ptr` (when `Some`) has capacity `buffer_bytes`.
                 let status = unsafe {
                     PdhGetFormattedCounterArrayW(
                         counter,
@@ -405,8 +408,9 @@ mod windows_status {
                     continue;
                 };
                 if !item.szName.is_null() {
-                    // PDH writes NUL-terminated UTF-16 names into the caller's buffer.
                     self.gpu_name_buf.clear();
+                    // SAFETY: PDH writes NUL-terminated UTF-16 names inside `self.gpu_buffer`
+                    // which stays alive and unmodified while iterating.
                     let wide = unsafe { item.szName.as_wide() };
                     self.gpu_name_buf
                         .extend(std::char::decode_utf16(wide.iter().copied()).map(|r| {
@@ -441,6 +445,7 @@ mod windows_status {
     impl PdhQuery {
         fn new() -> Option<Self> {
             let mut handle = 0;
+            // SAFETY: `handle` is a valid out-pointer for `PdhOpenQueryW` with real-time null source.
             if unsafe { PdhOpenQueryW(PCWSTR::null(), 0, &mut handle) } != 0 {
                 return None;
             }
@@ -452,11 +457,13 @@ mod windows_status {
 
         fn add_counter(&self, path: PCWSTR) -> Option<isize> {
             let mut counter = 0;
+            // SAFETY: `self.handle` is an open PDH query and `path` is a static NUL-terminated UTF-16 literal.
             (unsafe { PdhAddEnglishCounterW(self.handle, path, 0, &mut counter) } == 0)
                 .then_some(counter)
         }
 
         fn collect(&mut self) -> bool {
+            // SAFETY: `self.handle` is an open PDH query handle.
             let succeeded = unsafe { PdhCollectQueryData(self.handle) } == 0;
             let had_baseline = std::mem::replace(&mut self.has_baseline, succeeded);
             succeeded && had_baseline
@@ -465,6 +472,7 @@ mod windows_status {
 
     impl Drop for PdhQuery {
         fn drop(&mut self) {
+            // SAFETY: `self.handle` is owned by `PdhQuery` and closed once on drop.
             unsafe { PdhCloseQuery(self.handle) };
         }
     }
@@ -474,6 +482,7 @@ mod windows_status {
         const PDH_FMT_NOCAP100: u32 = 0x0000_8000;
         let format = PDH_FMT(PDH_FMT_DOUBLE.0 | PDH_FMT_NOCAP100);
         let mut value = PDH_FMT_COUNTERVALUE::default();
+        // SAFETY: `counter` belongs to a live query and `value` is a valid out-pointer.
         if unsafe { PdhGetFormattedCounterValue(counter, format, None, &mut value) } != 0 {
             return None;
         }
@@ -484,7 +493,7 @@ mod windows_status {
         if !matches!(value.CStatus, PDH_CSTATUS_NEW_DATA | PDH_CSTATUS_VALID_DATA) {
             return None;
         }
-        // Both callers requested PDH_FMT_DOUBLE.
+        // SAFETY: Both callers requested `PDH_FMT_DOUBLE`, so the `doubleValue` union arm is active.
         let number = unsafe { value.Anonymous.doubleValue };
         (number.is_finite() && number >= 0.0).then_some(number)
     }
@@ -513,11 +522,12 @@ mod windows_status {
             const ENDPOINT_INTERFACE: u8 = 1 << 7;
 
             let mut table: *mut MIB_IF_TABLE2 = null_mut();
+            // SAFETY: `table` receives a MIB table allocated by `GetIfTable2` and freed via `FreeMibTable`.
             if unsafe { GetIfTable2(&mut table) } != ERROR_SUCCESS || table.is_null() {
                 return None;
             }
             let time = Instant::now();
-            // GetIfTable2 allocates NumEntries rows behind the single-element Table field.
+            // SAFETY: `GetIfTable2` succeeded and guarantees `NumEntries` contiguous `MIB_IF_ROW2` elements.
             let rows: &[MIB_IF_ROW2] = unsafe {
                 slice::from_raw_parts(
                     addr_of!((*table).Table).cast(),
@@ -551,6 +561,7 @@ mod windows_status {
                     virtual_adapters.push((row.InterfaceGuid, octets, alias));
                 }
             }
+            // SAFETY: `table` was allocated by `GetIfTable2` and `rows` borrow has ended.
             unsafe { FreeMibTable(table.cast()) };
             // Prefer physical links so traffic traversing a VPN or vSwitch is counted once.
             let chosen = if hardware.is_empty() {
@@ -605,6 +616,7 @@ mod windows_status {
 
     fn battery_status() -> Option<BatteryStatus> {
         let mut power = SYSTEM_POWER_STATUS::default();
+        // SAFETY: `power` is a valid zero-initialized `SYSTEM_POWER_STATUS` out-pointer.
         unsafe { GetSystemPowerStatus(&mut power) }.ok()?;
         if power.BatteryFlag & 128 != 0 || power.BatteryLifePercent > 100 {
             return None;

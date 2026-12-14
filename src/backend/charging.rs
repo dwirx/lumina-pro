@@ -64,6 +64,7 @@ extern "system" {
 fn awake_time() -> Duration {
     // Windows 10+ reports elapsed working time in 100 ns ticks, excluding suspend.
     let mut ticks = 0;
+    // SAFETY: `ticks` is a valid aligned writable `u64` out-pointer for kernel32.
     unsafe { QueryUnbiasedInterruptTimePrecise(&mut ticks) };
     Duration::from_nanos(ticks.saturating_mul(100))
 }
@@ -132,7 +133,7 @@ impl Settings {
         }
     }
 
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "Backward-compatible static wall power helper exercised by unit tests")]
     pub fn wall_power(self, battery: Reading) -> Option<WallPower> {
         if battery.plugged_in != Some(true) {
             return None;
@@ -197,7 +198,7 @@ pub enum WallSource {
 }
 
 impl WallSource {
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "Backward-compatible display label kept alongside PowerSourceKind::label")]
     pub fn label(self) -> &'static str {
         match self {
             Self::LiveMeter => "Live wall meter",
@@ -211,7 +212,7 @@ impl WallSource {
 #[derive(Clone, Copy)]
 pub struct WallPower {
     pub watts: f64,
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "Backward-compatible WallPower field kept alongside PowerBreakdown")]
     pub system_watts: Option<f64>,
     pub source: WallSource,
 }
@@ -729,7 +730,7 @@ struct WinRt;
 
 impl WinRt {
     fn initialize() -> Option<Self> {
-        // The monitor owns this thread and releases its WinRT objects before uninitializing.
+        // SAFETY: The monitor owns this dedicated thread and pairs initialization with `Drop`.
         unsafe { RoInitialize(RO_INIT_MULTITHREADED) }
             .ok()
             .map(|()| Self)
@@ -738,12 +739,15 @@ impl WinRt {
 
 impl Drop for WinRt {
     fn drop(&mut self) {
+        // SAFETY: `WinRt` is only constructed after a successful `RoInitialize` on this thread
+        // and all thread-local WinRT objects are dropped before `self`.
         unsafe { RoUninitialize() };
     }
 }
 
 fn system_power() -> Option<SYSTEM_POWER_STATUS> {
     let mut power = SYSTEM_POWER_STATUS::default();
+    // SAFETY: `power` is a valid zero-initialized `SYSTEM_POWER_STATUS` out-pointer.
     unsafe { GetSystemPowerStatus(&mut power) }
         .ok()
         .map(|()| power)
@@ -1069,7 +1073,10 @@ impl Store {
     }
 
     fn initialize(mut db: Connection) -> rusqlite::Result<Self> {
-        db.busy_timeout(Duration::from_millis(750))?;
+        db.busy_timeout(Duration::from_millis(3000))?;
+        let _ = db.query_row("PRAGMA journal_mode = WAL", [], |row| {
+            row.get::<_, String>(0)
+        });
         let _ = db.pragma_update(None, "synchronous", "NORMAL");
         db.pragma_update(None, "secure_delete", true)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -2038,6 +2045,11 @@ mod tests {
     #[test]
     fn record_rejects_sleep_jump_and_non_finite_samples() {
         let mut store = Store::initialize(Connection::open_in_memory().unwrap()).unwrap();
+        let busy_ms: i64 = store
+            .0
+            .pragma_query_value(None, "busy_timeout", |row| row.get(0))
+            .unwrap();
+        assert_eq!(busy_ms, 3000);
         let base = Sample {
             time: Duration::from_secs(100),
             utc: 1_796_143_200,

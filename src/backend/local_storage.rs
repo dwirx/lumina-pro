@@ -24,6 +24,8 @@ pub struct Preferences {
     pub keep_days: u32,
     pub scans: bool,
     pub operations: bool,
+    pub run_in_background: bool,
+    pub start_minimized: bool,
 }
 
 impl Default for Preferences {
@@ -33,6 +35,8 @@ impl Default for Preferences {
             keep_days: 90,
             scans: true,
             operations: true,
+            run_in_background: true,
+            start_minimized: false,
         }
     }
 }
@@ -89,6 +93,7 @@ type Reply = Result<Snapshot, String>;
 enum Command {
     Shutdown,
     Record(Kind, String, Option<PathBuf>, String),
+    SavePreferences(Preferences, Sender<Result<Preferences, String>>),
     Request(Query, Change, Sender<Reply>),
 }
 
@@ -162,6 +167,11 @@ impl LocalStorage {
                                     Some(error.to_string());
                             }
                         }
+                        Command::SavePreferences(prefs, reply) => {
+                            let _ = reply.send(
+                                db.save_preferences(prefs).map_err(|e| e.to_string()),
+                            );
+                        }
                         Command::Request(query, change, reply) => {
                             let _ =
                                 reply.send(db.request(&query, change).map_err(|e| e.to_string()));
@@ -199,6 +209,16 @@ impl LocalStorage {
         rx
     }
 
+    /// Saves user preferences directly on the background SQLite thread without requiring a `Query`.
+    pub fn save_preferences(&self, preferences: Preferences) -> Receiver<Result<Preferences, String>> {
+        let (tx, rx) = mpsc::channel();
+        let _ = self
+            .worker
+            .sender
+            .send(Command::SavePreferences(preferences, tx));
+        rx
+    }
+
     pub fn record(
         &self,
         kind: Kind,
@@ -223,7 +243,7 @@ struct Database {
 impl Database {
     fn open(path: &Path) -> Result<Self> {
         let mut conn = Connection::open(path).context("Open the Lumina SQLite database")?;
-        conn.busy_timeout(Duration::from_millis(350))?;
+        conn.busy_timeout(Duration::from_millis(3000))?;
         let _ = conn.query_row("PRAGMA journal_mode = WAL", [], |row| {
             row.get::<_, String>(0)
         });
@@ -242,9 +262,11 @@ impl Database {
                     start_page TEXT NOT NULL,
                     keep_days INTEGER NOT NULL,
                     scans INTEGER NOT NULL,
-                    operations INTEGER NOT NULL
+                    operations INTEGER NOT NULL,
+                    run_in_background INTEGER NOT NULL DEFAULT 1,
+                    start_minimized INTEGER NOT NULL DEFAULT 0
                 );
-                INSERT OR IGNORE INTO preferences VALUES (1, 'controls', 90, 1, 1);
+                INSERT OR IGNORE INTO preferences VALUES (1, 'controls', 90, 1, 1, 1, 0);
                 CREATE TABLE IF NOT EXISTS activity (
                     id INTEGER PRIMARY KEY,
                     kind INTEGER NOT NULL CHECK (kind IN (1, 2)),
@@ -258,6 +280,27 @@ impl Database {
             )?;
             tx.commit()?;
         }
+        // Additive column migrations for existing v1 databases (100% backward-compatible).
+        let has_bg: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info('preferences') WHERE name = 'run_in_background')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_bg {
+            conn.execute_batch(
+                "ALTER TABLE preferences ADD COLUMN run_in_background INTEGER NOT NULL DEFAULT 1;",
+            )?;
+        }
+        let has_min: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info('preferences') WHERE name = 'start_minimized')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_min {
+            conn.execute_batch(
+                "ALTER TABLE preferences ADD COLUMN start_minimized INTEGER NOT NULL DEFAULT 0;",
+            )?;
+        }
         Ok(Self {
             conn,
             path: path.to_owned(),
@@ -266,7 +309,8 @@ impl Database {
 
     fn preferences(&self) -> rusqlite::Result<Preferences> {
         self.conn.query_row(
-            "SELECT start_page, keep_days, scans, operations FROM preferences WHERE id = 1",
+            "SELECT start_page, keep_days, scans, operations, run_in_background, start_minimized
+             FROM preferences WHERE id = 1",
             [],
             |row| {
                 Ok(Preferences {
@@ -274,9 +318,44 @@ impl Database {
                     keep_days: row.get(1)?,
                     scans: row.get(2)?,
                     operations: row.get(3)?,
+                    run_in_background: row.get(4)?,
+                    start_minimized: row.get(5)?,
                 })
             },
         )
+    }
+
+    fn save_preferences(&mut self, value: Preferences) -> Result<Preferences> {
+        anyhow::ensure!(
+            START_PAGES
+                .iter()
+                .any(|(page, _)| *page == value.start_page),
+            "Invalid opening page"
+        );
+        anyhow::ensure!(
+            [30, 90, 365].contains(&value.keep_days),
+            "Invalid retention period"
+        );
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE preferences
+             SET start_page = ?1, keep_days = ?2, scans = ?3, operations = ?4,
+                 run_in_background = ?5, start_minimized = ?6
+             WHERE id = 1",
+            params![
+                value.start_page,
+                value.keep_days,
+                value.scans,
+                value.operations,
+                value.run_in_background,
+                value.start_minimized
+            ],
+        )?;
+        prune_rows(&tx)?;
+        tx.commit()?;
+        Ok(self.preferences()?)
     }
 
     fn prune(&mut self) -> rusqlite::Result<()> {
@@ -317,25 +396,7 @@ impl Database {
                 None
             }
             Change::Save(value) => {
-                anyhow::ensure!(
-                    START_PAGES
-                        .iter()
-                        .any(|(page, _)| *page == value.start_page),
-                    "Invalid opening page"
-                );
-                anyhow::ensure!(
-                    [30, 90, 365].contains(&value.keep_days),
-                    "Invalid retention period"
-                );
-                let tx = self
-                    .conn
-                    .transaction_with_behavior(TransactionBehavior::Immediate)?;
-                tx.execute(
-                    "UPDATE preferences SET start_page = ?1, keep_days = ?2, scans = ?3, operations = ?4 WHERE id = 1",
-                    params![value.start_page, value.keep_days, value.scans, value.operations],
-                )?;
-                prune_rows(&tx)?;
-                tx.commit()?;
+                self.save_preferences(value)?;
                 Some("Preferences saved.".into())
             }
             Change::Clear { scans, operations } => {
@@ -512,5 +573,76 @@ mod tests {
         assert_eq!((state.scans, state.operations), (0, 0));
         let state = db.request(&query, Change::Compact).unwrap();
         assert_eq!(state.preferences, prefs);
+    }
+
+    #[test]
+    fn legacy_v1_database_migrates_background_preferences_with_safe_defaults() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db_path = std::env::temp_dir().join(format!(
+            "lumina-local-storage-migrate-{}-{stamp}.sqlite3",
+            std::process::id()
+        ));
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE preferences (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    start_page TEXT NOT NULL,
+                    keep_days INTEGER NOT NULL,
+                    scans INTEGER NOT NULL,
+                    operations INTEGER NOT NULL
+                );
+                INSERT INTO preferences VALUES (1, 'status', 365, 1, 0);
+                CREATE TABLE activity (
+                    id INTEGER PRIMARY KEY,
+                    kind INTEGER NOT NULL CHECK (kind IN (1, 2)),
+                    created INTEGER NOT NULL DEFAULT (unixepoch()),
+                    title TEXT NOT NULL,
+                    path TEXT,
+                    detail TEXT NOT NULL
+                );
+                PRAGMA user_version = 1;",
+            )
+            .unwrap();
+        }
+        let mut db = Database::open(&db_path).unwrap();
+        let loaded = db.preferences().unwrap();
+        assert_eq!(loaded.start_page, "status");
+        assert_eq!(loaded.keep_days, 365);
+        assert!(loaded.scans);
+        assert!(!loaded.operations);
+        assert!(loaded.run_in_background);
+        assert!(!loaded.start_minimized);
+
+        let updated = Preferences {
+            run_in_background: false,
+            start_minimized: true,
+            ..loaded
+        };
+        let saved = db.save_preferences(updated.clone()).unwrap();
+        assert_eq!(saved, updated);
+        drop(db);
+
+        let reopened = Database::open(&db_path).unwrap();
+        let busy_ms: i64 = reopened
+            .conn
+            .pragma_query_value(None, "busy_timeout", |row| row.get(0))
+            .unwrap();
+        assert_eq!(busy_ms, 3000);
+        let journal_mode: String = reopened
+            .conn
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))
+            .unwrap();
+        assert!(journal_mode.eq_ignore_ascii_case("wal"));
+        assert_eq!(reopened.preferences().unwrap(), updated);
+        drop(reopened);
+
+        for suffix in ["", "-wal", "-shm"] {
+            let candidate = PathBuf::from(format!("{}{suffix}", db_path.display()));
+            let _ = std::fs::remove_file(candidate);
+        }
     }
 }

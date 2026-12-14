@@ -251,6 +251,7 @@ mod platform {
         if ok == 0 {
             // Brief single retry for monitors that occasionally drop back-to-back I2C frames.
             thread::sleep(Duration::from_millis(15));
+            // SAFETY: `pm.hPhysicalMonitor` remains valid while `guard` is alive.
             ok = unsafe { SetMonitorBrightness(pm.hPhysicalMonitor, raw_target) };
         }
 
@@ -289,7 +290,7 @@ mod platform {
 }
 
 /// Enumerates all monitors supporting DDC/CI brightness control.
-#[allow(dead_code)]
+#[allow(dead_code, reason = "Public DDC/CI enumeration entry point retained alongside enumerate_monitors_excluding")]
 pub fn enumerate_monitors() -> Vec<DdcMonitor> {
     platform::enumerate_ddcci_monitors(&HashSet::new())
 }

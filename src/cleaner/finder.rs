@@ -194,6 +194,7 @@ fn exact(
                     .map(|(index, _)| index)
             }))
             .collect();
+        let full_in_sample = size <= (BLOCK * 3) as u64;
         if ids.len() >= 4 {
             progress(Progress {
                 phase: "Matching file samples",
@@ -202,35 +203,42 @@ fn exact(
             });
             let opened: Vec<(usize, Option<(Stamp, blake3::Hash)>)> = ids
                 .into_par_iter()
-                .map(|index| {
-                    if stopped(stop) {
-                        return (index, None);
-                    }
-                    let entry = tree.indexed_file(index);
-                    let Ok((mut file, stamp)) = open_regular(&entry.path, size) else {
-                        return (index, None);
-                    };
-                    let mut local_buf = vec![0u8; BLOCK];
-                    match hash_sample(&mut file, size, &mut local_buf, stop) {
-                        Ok(hash) => (index, Some((stamp, hash))),
-                        Err(_) => (index, None),
-                    }
-                })
+                .map_init(
+                    || vec![0u8; BLOCK],
+                    |local_buf, index| {
+                        if stopped(stop) {
+                            return (index, None);
+                        }
+                        let entry = tree.indexed_file(index);
+                        let Ok((mut file, file_stamp)) = open_regular(&entry.path, size) else {
+                            return (index, None);
+                        };
+                        match hash_sample(&mut file, size, local_buf, stop) {
+                            Ok(hash)
+                                if !full_in_sample
+                                    || stamp(&file).is_ok_and(|value| value == file_stamp) =>
+                            {
+                                (index, Some((file_stamp, hash)))
+                            }
+                            _ => (index, None),
+                        }
+                    },
+                )
                 .collect();
             if stopped(stop) {
                 return result;
             }
             for (index, outcome) in opened {
                 match outcome {
-                    Some((stamp, hash)) => {
-                        if !identities.insert(stamp.identity) {
+                    Some((file_stamp, hash)) => {
+                        if !identities.insert(file_stamp.identity) {
                             result.aliases += 1;
                             continue;
                         }
-                        partial
-                            .entry(hash)
-                            .or_default()
-                            .push(Candidate { index, stamp });
+                        partial.entry(hash).or_default().push(Candidate {
+                            index,
+                            stamp: file_stamp,
+                        });
                     }
                     None => result.skipped += 1,
                 }
@@ -246,55 +254,91 @@ fn exact(
                     total,
                 });
                 let entry = tree.indexed_file(index);
-                let Some((mut file, stamp)) = open_regular(&entry.path, size).ok() else {
+                let Some((mut file, file_stamp)) = open_regular(&entry.path, size).ok() else {
                     result.skipped += 1;
                     continue;
                 };
-                if !identities.insert(stamp.identity) {
+                if !identities.insert(file_stamp.identity) {
                     result.aliases += 1;
                     continue;
                 }
                 match hash_sample(&mut file, size, &mut buffer, stop) {
-                    Ok(hash) => partial
-                        .entry(hash)
-                        .or_default()
-                        .push(Candidate { index, stamp }),
-                    Err(_) => result.skipped += 1,
+                    Ok(hash)
+                        if !full_in_sample
+                            || stamp(&file).is_ok_and(|value| value == file_stamp) =>
+                    {
+                        partial.entry(hash).or_default().push(Candidate {
+                            index,
+                            stamp: file_stamp,
+                        });
+                    }
+                    _ => result.skipped += 1,
                 }
             }
         }
 
-        for candidates in partial
-            .into_values()
-            .filter(|candidates| candidates.len() > 1)
+        for (sample_hash, candidates) in partial
+            .into_iter()
+            .filter(|(_, candidates)| candidates.len() > 1)
         {
+            if stopped(stop) {
+                return result;
+            }
             let mut complete: HashMap<blake3::Hash, Vec<(Item, u64)>> = HashMap::new();
-            for candidate in candidates {
-                if stopped(stop) {
-                    return result;
-                }
+            if full_in_sample {
+                // Files `<= BLOCK * 3` were already hashed in full with post-hash TOCTOU stamp
+                // verification during the sample pass — skip redundant second open/read.
+                let files: Vec<(Item, u64)> = candidates
+                    .into_iter()
+                    .map(|candidate| {
+                        let entry = tree.indexed_file(candidate.index);
+                        let allocation = entry.allocated_bytes;
+                        let mut item = Item::from(entry);
+                        item.links = candidate.stamp.links;
+                        (item, allocation)
+                    })
+                    .collect();
+                complete.insert(sample_hash, files);
+            } else {
                 progress(Progress {
                     phase: "Verifying complete file contents",
                     checked: start,
                     total,
                 });
-                let entry = tree.indexed_file(candidate.index);
-                let allocation = entry.allocated_bytes;
-                let Ok((mut file, current)) = open_regular(&entry.path, size) else {
-                    result.skipped += 1;
-                    continue;
-                };
-                if current != candidate.stamp {
-                    result.skipped += 1;
-                    continue;
+                let verified: Vec<Option<(blake3::Hash, Item, u64)>> = candidates
+                    .into_par_iter()
+                    .map_init(
+                        || vec![0u8; BLOCK],
+                        |local_buf, candidate| {
+                            if stopped(stop) {
+                                return None;
+                            }
+                            let entry = tree.indexed_file(candidate.index);
+                            let allocation = entry.allocated_bytes;
+                            let (mut file, current) = open_regular(&entry.path, size).ok()?;
+                            if current != candidate.stamp {
+                                return None;
+                            }
+                            let hash = hash_all(&mut file, local_buf, stop).ok()?;
+                            if !stamp(&file).is_ok_and(|value| value == current) {
+                                return None;
+                            }
+                            let mut item = Item::from(entry);
+                            item.links = current.links;
+                            Some((hash, item, allocation))
+                        },
+                    )
+                    .collect();
+                if stopped(stop) {
+                    return result;
                 }
-                match hash_all(&mut file, &mut buffer, stop) {
-                    Ok(hash) if stamp(&file).is_ok_and(|value| value == current) => {
-                        let mut item = Item::from(entry);
-                        item.links = current.links;
-                        complete.entry(hash).or_default().push((item, allocation));
+                for outcome in verified {
+                    match outcome {
+                        Some((hash, item, allocation)) => {
+                            complete.entry(hash).or_default().push((item, allocation));
+                        }
+                        None => result.skipped += 1,
                     }
-                    _ => result.skipped += 1,
                 }
             }
             for files in complete.into_values().filter(|files| files.len() > 1) {
@@ -433,8 +477,10 @@ fn stamp(file: &File) -> io::Result<Stamp> {
     }
     let handle = HANDLE(file.as_raw_handle());
     let mut basic = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `handle` is borrowed from the open `file` and `basic` is a valid out-struct.
     unsafe { GetFileInformationByHandle(handle, &mut basic) }.map_err(io::Error::other)?;
     let mut id = FILE_ID_INFO::default();
+    // SAFETY: `handle` is open and `id` is a properly sized `FILE_ID_INFO` out-buffer.
     let identity = if unsafe {
         GetFileInformationByHandleEx(
             handle,
@@ -494,11 +540,13 @@ fn empty(tree: &DiskTree, stop: &AtomicBool, progress: &impl Fn(Progress)) -> Re
         .take_while(|_| !stopped(stop))
         .enumerate()
     {
-        progress(Progress {
-            phase: "Checking empty folders",
-            checked: index,
-            total: tree.total_dirs() as usize,
-        });
+        if index == 0 || index.is_multiple_of(64) {
+            progress(Progress {
+                phase: "Checking empty folders",
+                checked: index,
+                total: tree.total_dirs() as usize,
+            });
+        }
         if !super::is_plain_path(&path) {
             result.skipped += 1;
             continue;
@@ -524,8 +572,8 @@ fn empty(tree: &DiskTree, stop: &AtomicBool, progress: &impl Fn(Progress)) -> Re
 }
 
 fn indexed(tree: &DiskTree, options: Options) -> ResultSet {
-    let cutoff = super::storage_review::unix_date(SystemTime::now())
-        .saturating_sub(options.age_days.saturating_mul(86_400));
+    let now = super::storage_review::unix_date(SystemTime::now());
+    let cutoff = now.saturating_sub(options.age_days.saturating_mul(86_400));
     let files = tree.filter_top_files(
         "",
         None,
@@ -535,9 +583,7 @@ fn indexed(tree: &DiskTree, options: Options) -> ResultSet {
     );
     let mut result = ResultSet::default();
     for file in files {
-        let age = super::storage_review::unix_date(SystemTime::now())
-            .saturating_sub(file.modified_unix)
-            / 86_400;
+        let age = now.saturating_sub(file.modified_unix) / 86_400;
         let mut item = Item::from(file);
         if options.mode == Mode::Old {
             item.detail = format!("Last modified {age} days ago");
@@ -614,5 +660,64 @@ mod tests {
             .all(|file| file.path.file_name().unwrap() != "different.bin"));
         assert_eq!(folders.items.len(), 1);
         assert_eq!(folders.items[0].path.file_name().unwrap(), "empty");
+    }
+
+    #[test]
+    fn exact_matches_small_files_in_single_pass_and_large_files_in_parallel() {
+        let root = std::env::temp_dir().join(format!(
+            "lumina-finder-fastpath-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        // Small duplicate group (<= BLOCK * 3): verified in Phase 1 single-pass
+        let small = vec![7u8; 4096];
+        fs::write(root.join("small-1.dat"), &small).unwrap();
+        fs::write(root.join("small-2.dat"), &small).unwrap();
+        let mut small_diff = small;
+        small_diff[2048] = 99;
+        fs::write(root.join("small-diff.dat"), &small_diff).unwrap();
+
+        // Large duplicate group (> BLOCK * 3) with 4 candidates: exercises rayon Phase 1 + Phase 2
+        let large = vec![11u8; BLOCK * 5];
+        fs::write(root.join("large-1.dat"), &large).unwrap();
+        fs::write(root.join("large-2.dat"), &large).unwrap();
+        fs::write(root.join("large-3.dat"), &large).unwrap();
+        let mut large_diff = large;
+        large_diff[BLOCK + 123] = 77;
+        fs::write(root.join("large-diff.dat"), &large_diff).unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let tree = crate::cleaner::scan_disk_tree(
+            &root,
+            Arc::new(Mutex::new(Default::default())),
+            Arc::clone(&stop),
+        )
+        .unwrap();
+
+        let res = run(
+            &tree,
+            Options {
+                mode: Mode::Exact,
+                minimum_bytes: 0,
+                age_days: 90,
+            },
+            &stop,
+            |_| {},
+        )
+        .unwrap();
+        let _ = fs::remove_dir_all(&root);
+
+        assert_eq!(res.matches, 2);
+        assert_eq!(res.groups.len(), 2);
+        // Sorted by possible_bytes descending: large group (3 members) first, small group (2 members) second
+        assert_eq!(res.groups[0].members.len(), 3);
+        assert_eq!(res.groups[1].members.len(), 2);
+        assert!(res
+            .groups
+            .iter()
+            .flat_map(|g| &g.members)
+            .all(|m| !m.path.to_string_lossy().contains("diff")));
     }
 }

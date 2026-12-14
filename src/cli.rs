@@ -6,8 +6,9 @@ use clap::Parser;
 
 use crate::backend::{AudioManager, BrightnessManager};
 use crate::types::{
-    format_bytes, AudioError, AudioInfo, BrightnessError, CleanCategory, CleanExecutionResult,
-    CleanGroup, CleanerError, DiskEntry, DriveInfo, ExtensionStat, FileSearchItem, MonitorInfo,
+    format_bytes, AdvisorySpaceHog, AudioError, AudioInfo, BrightnessError,
+    CategoryItemInspection, CleanCategory, CleanExecutionResult, CleanGroup, CleanerError,
+    DeepAnalysisSnapshot, DiskEntry, DriveInfo, ExtensionStat, FileSearchItem, MonitorInfo,
     OneClickCleanResult, OneClickOptions, ScanEngineKind,
 };
 
@@ -30,7 +31,7 @@ pub struct CliArgs {
             "volume_get", "volume_set", "volume_inc", "volume_dec",
             "mute", "unmute", "toggle_mute",
             "drives", "clean_scan", "clean_details", "clean_run", "clean_all",
-            "analyze", "top_files", "file_types", "open"
+            "analyze", "deep_analyze", "top_files", "file_types", "open"
         ]
     )]
     pub list: bool,
@@ -43,7 +44,7 @@ pub struct CliArgs {
             "volume_get", "volume_set", "volume_inc", "volume_dec",
             "mute", "unmute", "toggle_mute",
             "drives", "clean_scan", "clean_details", "clean_run", "clean_all",
-            "analyze", "top_files", "file_types", "open"
+            "analyze", "deep_analyze", "top_files", "file_types", "open"
         ]
     )]
     pub status: bool,
@@ -55,7 +56,7 @@ pub struct CliArgs {
         conflicts_with_all = [
             "list", "status", "set", "inc", "dec", "reset",
             "drives", "clean_scan", "clean_details", "clean_run", "clean_all",
-            "analyze", "top_files", "file_types", "open"
+            "analyze", "deep_analyze", "top_files", "file_types", "open"
         ]
     )]
     pub get: bool,
@@ -69,7 +70,7 @@ pub struct CliArgs {
         conflicts_with_all = [
             "list", "status", "get", "inc", "dec", "reset",
             "drives", "clean_scan", "clean_details", "clean_run", "clean_all",
-            "analyze", "top_files", "file_types", "open"
+            "analyze", "deep_analyze", "top_files", "file_types", "open"
         ]
     )]
     pub set: Option<u8>,
@@ -82,7 +83,7 @@ pub struct CliArgs {
         conflicts_with_all = [
             "list", "status", "get", "set", "dec", "reset",
             "drives", "clean_scan", "clean_details", "clean_run", "clean_all",
-            "analyze", "top_files", "file_types", "open"
+            "analyze", "deep_analyze", "top_files", "file_types", "open"
         ]
     )]
     pub inc: Option<u8>,
@@ -95,7 +96,7 @@ pub struct CliArgs {
         conflicts_with_all = [
             "list", "status", "get", "set", "inc", "reset",
             "drives", "clean_scan", "clean_details", "clean_run", "clean_all",
-            "analyze", "top_files", "file_types", "open"
+            "analyze", "deep_analyze", "top_files", "file_types", "open"
         ]
     )]
     pub dec: Option<u8>,
@@ -107,7 +108,7 @@ pub struct CliArgs {
         conflicts_with_all = [
             "list", "status", "get", "set", "inc", "dec", "monitor",
             "drives", "clean_scan", "clean_details", "clean_run", "clean_all",
-            "analyze", "top_files", "file_types", "open"
+            "analyze", "deep_analyze", "top_files", "file_types", "open"
         ]
     )]
     pub reset: bool,
@@ -119,7 +120,7 @@ pub struct CliArgs {
         value_name = "ID|INDEX",
         conflicts_with_all = [
             "drives", "clean_scan", "clean_details", "clean_run", "clean_all",
-            "analyze", "top_files", "file_types", "open"
+            "analyze", "deep_analyze", "top_files", "file_types", "open"
         ]
     )]
     pub monitor: Option<String>,
@@ -131,7 +132,7 @@ pub struct CliArgs {
             "list", "status", "volume_set", "volume_inc", "volume_dec",
             "mute", "unmute", "toggle_mute",
             "drives", "clean_scan", "clean_details", "clean_run", "clean_all",
-            "analyze", "top_files", "file_types", "open"
+            "analyze", "deep_analyze", "top_files", "file_types", "open"
         ]
     )]
     pub volume_get: bool,
@@ -144,7 +145,7 @@ pub struct CliArgs {
         conflicts_with_all = [
             "list", "status", "volume_get", "volume_inc", "volume_dec",
             "drives", "clean_scan", "clean_details", "clean_run", "clean_all",
-            "analyze", "top_files", "file_types", "open"
+            "analyze", "deep_analyze", "top_files", "file_types", "open"
         ]
     )]
     pub volume_set: Option<u8>,
@@ -157,7 +158,7 @@ pub struct CliArgs {
         conflicts_with_all = [
             "list", "status", "volume_get", "volume_set", "volume_dec",
             "drives", "clean_scan", "clean_details", "clean_run", "clean_all",
-            "analyze", "top_files", "file_types", "open"
+            "analyze", "deep_analyze", "top_files", "file_types", "open"
         ]
     )]
     pub volume_inc: Option<u8>,
@@ -170,7 +171,7 @@ pub struct CliArgs {
         conflicts_with_all = [
             "list", "status", "volume_get", "volume_set", "volume_inc",
             "drives", "clean_scan", "clean_details", "clean_run", "clean_all",
-            "analyze", "top_files", "file_types", "open"
+            "analyze", "deep_analyze", "top_files", "file_types", "open"
         ]
     )]
     pub volume_dec: Option<u8>,
@@ -181,7 +182,7 @@ pub struct CliArgs {
         conflicts_with_all = [
             "list", "status", "volume_get", "unmute", "toggle_mute",
             "drives", "clean_scan", "clean_details", "clean_run", "clean_all",
-            "analyze", "top_files", "file_types", "open"
+            "analyze", "deep_analyze", "top_files", "file_types", "open"
         ]
     )]
     pub mute: bool,
@@ -192,7 +193,7 @@ pub struct CliArgs {
         conflicts_with_all = [
             "list", "status", "volume_get", "mute", "toggle_mute",
             "drives", "clean_scan", "clean_details", "clean_run", "clean_all",
-            "analyze", "top_files", "file_types", "open"
+            "analyze", "deep_analyze", "top_files", "file_types", "open"
         ]
     )]
     pub unmute: bool,
@@ -203,7 +204,7 @@ pub struct CliArgs {
         conflicts_with_all = [
             "list", "status", "volume_get", "mute", "unmute",
             "drives", "clean_scan", "clean_details", "clean_run", "clean_all",
-            "analyze", "top_files", "file_types", "open"
+            "analyze", "deep_analyze", "top_files", "file_types", "open"
         ]
     )]
     pub toggle_mute: bool,
@@ -216,7 +217,7 @@ pub struct CliArgs {
             "volume_get", "volume_set", "volume_inc", "volume_dec",
             "mute", "unmute", "toggle_mute",
             "clean_scan", "clean_details", "clean_run", "clean_all",
-            "analyze", "top_files", "file_types", "open"
+            "analyze", "deep_analyze", "top_files", "file_types", "open"
         ]
     )]
     pub drives: bool,
@@ -229,21 +230,22 @@ pub struct CliArgs {
             "volume_get", "volume_set", "volume_inc", "volume_dec",
             "mute", "unmute", "toggle_mute",
             "drives", "clean_details", "clean_run", "clean_all",
-            "analyze", "top_files", "file_types", "open"
+            "analyze", "deep_analyze", "top_files", "file_types", "open"
         ]
     )]
     pub clean_scan: bool,
 
-    /// Preview largest files/subfolders inside a specific cleanup category ID (e.g. user-temp)
+    /// Preview complete item-level files/subfolders inside a cleanup category ID (e.g. user-temp)
     #[arg(
         long = "clean-details",
         value_name = "CATEGORY_ID",
+        group = "limit_target",
         conflicts_with_all = [
             "list", "status", "get", "set", "inc", "dec", "reset", "monitor",
             "volume_get", "volume_set", "volume_inc", "volume_dec",
             "mute", "unmute", "toggle_mute",
             "drives", "clean_scan", "clean_run", "clean_all",
-            "analyze", "top_files", "file_types", "open"
+            "analyze", "deep_analyze", "top_files", "file_types", "open"
         ]
     )]
     pub clean_details: Option<String>,
@@ -257,7 +259,7 @@ pub struct CliArgs {
             "volume_get", "volume_set", "volume_inc", "volume_dec",
             "mute", "unmute", "toggle_mute",
             "drives", "clean_scan", "clean_details", "clean_all",
-            "analyze", "top_files", "file_types", "open"
+            "analyze", "deep_analyze", "top_files", "file_types", "open"
         ]
     )]
     pub clean_run: bool,
@@ -271,7 +273,7 @@ pub struct CliArgs {
             "volume_get", "volume_set", "volume_inc", "volume_dec",
             "mute", "unmute", "toggle_mute",
             "drives", "clean_scan", "clean_details", "clean_run",
-            "analyze", "top_files", "file_types", "open"
+            "analyze", "deep_analyze", "top_files", "file_types", "open"
         ]
     )]
     pub clean_all: bool,
@@ -303,14 +305,14 @@ pub struct CliArgs {
             "volume_get", "volume_set", "volume_inc", "volume_dec",
             "mute", "unmute", "toggle_mute",
             "drives", "clean_scan", "clean_details", "clean_run", "clean_all",
-            "top_files", "file_types", "open"
+            "deep_analyze", "top_files", "file_types", "open"
         ]
     )]
     pub analyze: Option<String>,
 
-    /// WizTree File View: find largest files in PATH (defaults to C:\)
+    /// Deep disk analysis for PATH (defaults to C:\): space accounting, advisory space hogs & top entries
     #[arg(
-        long = "top-files",
+        long = "deep-analyze",
         num_args = 0..=1,
         default_missing_value = "C:\\",
         value_name = "PATH",
@@ -319,7 +321,24 @@ pub struct CliArgs {
             "volume_get", "volume_set", "volume_inc", "volume_dec",
             "mute", "unmute", "toggle_mute",
             "drives", "clean_scan", "clean_details", "clean_run", "clean_all",
-            "analyze", "file_types", "open"
+            "analyze", "top_files", "file_types", "open"
+        ]
+    )]
+    pub deep_analyze: Option<String>,
+
+    /// WizTree File View: find largest files in PATH (defaults to C:\)
+    #[arg(
+        long = "top-files",
+        num_args = 0..=1,
+        default_missing_value = "C:\\",
+        value_name = "PATH",
+        group = "limit_target",
+        conflicts_with_all = [
+            "list", "status", "get", "set", "inc", "dec", "reset", "monitor",
+            "volume_get", "volume_set", "volume_inc", "volume_dec",
+            "mute", "unmute", "toggle_mute",
+            "drives", "clean_scan", "clean_details", "clean_run", "clean_all",
+            "analyze", "deep_analyze", "file_types", "open"
         ]
     )]
     pub top_files: Option<String>,
@@ -332,12 +351,12 @@ pub struct CliArgs {
     #[arg(long, value_name = "EXT", requires = "top_files")]
     pub ext: Option<String>,
 
-    /// Maximum number of files to print for --top-files (1..=1000, default 30)
+    /// Maximum number of items to print for --top-files or --clean-details (1..=1000)
     #[arg(
         long,
         value_name = "N",
         value_parser = clap::value_parser!(u16).range(1..=1000),
-        requires = "top_files"
+        requires = "limit_target"
     )]
     pub limit: Option<u16>,
 
@@ -352,7 +371,7 @@ pub struct CliArgs {
             "volume_get", "volume_set", "volume_inc", "volume_dec",
             "mute", "unmute", "toggle_mute",
             "drives", "clean_scan", "clean_details", "clean_run", "clean_all",
-            "analyze", "top_files", "open"
+            "analyze", "deep_analyze", "top_files", "open"
         ]
     )]
     pub file_types: Option<String>,
@@ -366,7 +385,7 @@ pub struct CliArgs {
             "volume_get", "volume_set", "volume_inc", "volume_dec",
             "mute", "unmute", "toggle_mute",
             "drives", "clean_scan", "clean_details", "clean_run", "clean_all",
-            "analyze", "top_files", "file_types"
+            "analyze", "deep_analyze", "top_files", "file_types"
         ]
     )]
     pub open: Option<String>,
@@ -374,6 +393,20 @@ pub struct CliArgs {
     /// Launch a GUI tab (controls, clean, system-cleanup, apps, optimize, analyze, status, charging, network, or storage)
     #[arg(long, value_name = "TAB")]
     pub tab: Option<String>,
+
+    /// Launch the GUI directly hidden in the Windows system tray (background monitoring mode)
+    #[arg(
+        long,
+        alias = "minimized",
+        conflicts_with_all = [
+            "list", "status", "get", "set", "inc", "dec", "reset", "monitor",
+            "volume_get", "volume_set", "volume_inc", "volume_dec",
+            "mute", "unmute", "toggle_mute",
+            "drives", "clean_scan", "clean_details", "clean_run", "clean_all",
+            "analyze", "deep_analyze", "top_files", "file_types", "open"
+        ]
+    )]
+    pub background: bool,
 }
 
 impl CliArgs {
@@ -411,6 +444,7 @@ impl CliArgs {
             || self.clean_run
             || self.clean_all
             || self.analyze.is_some()
+            || self.deep_analyze.is_some()
             || self.top_files.is_some()
             || self.file_types.is_some()
             || self.open.is_some()
@@ -512,6 +546,18 @@ pub struct TopFilesSummary {
 pub trait CleanerBackend {
     fn list_drives(&mut self) -> Vec<DriveInfo>;
     fn scan_clean_categories(&mut self) -> Vec<CleanCategory>;
+    fn inspect_category_items(
+        &mut self,
+        category: &CleanCategory,
+        limit: Option<usize>,
+    ) -> CategoryItemInspection;
+    fn scan_advisory_space_hogs(&mut self) -> Vec<AdvisorySpaceHog>;
+    fn deep_analysis(
+        &mut self,
+        root: &Path,
+        scanned_bytes: u64,
+        scanned_allocated_bytes: u64,
+    ) -> DeepAnalysisSnapshot;
     fn clean_categories(
         &mut self,
         categories: &[CleanCategory],
@@ -591,12 +637,14 @@ where
 
     if args.clean_scan {
         let categories = cleaner.scan_clean_categories();
-        return handle_clean_scan(&categories, out);
+        let hogs = cleaner.scan_advisory_space_hogs();
+        return handle_clean_scan(&categories, &hogs, out);
     }
 
     if let Some(category_id) = args.clean_details.as_deref() {
         let categories = cleaner.scan_clean_categories();
-        return handle_clean_details(&categories, category_id, out);
+        let limit = args.limit.map(usize::from).or(Some(100));
+        return handle_clean_details(cleaner, &categories, category_id, limit, out);
     }
 
     if args.clean_run {
@@ -618,6 +666,10 @@ where
 
     if let Some(path) = args.analyze.as_deref() {
         return handle_analyze(cleaner, Path::new(path), out);
+    }
+
+    if let Some(path) = args.deep_analyze.as_deref() {
+        return handle_deep_analyze(cleaner, Path::new(path), out);
     }
 
     if let Some(path) = args.top_files.as_deref() {
@@ -739,7 +791,11 @@ fn handle_drives<W: Write>(drives: &[DriveInfo], out: &mut W) -> Result<()> {
     Ok(())
 }
 
-fn handle_clean_scan<W: Write>(categories: &[CleanCategory], out: &mut W) -> Result<()> {
+fn handle_clean_scan<W: Write>(
+    categories: &[CleanCategory],
+    advisory_hogs: &[AdvisorySpaceHog],
+    out: &mut W,
+) -> Result<()> {
     if categories.is_empty() {
         writeln!(out, "No cleanup categories found.")?;
         return Ok(());
@@ -823,16 +879,40 @@ fn handle_clean_scan<W: Write>(categories: &[CleanCategory], out: &mut W) -> Res
             writeln!(out, "  Scan note for {}: {note}", category.id)?;
         }
     }
+    if !advisory_hogs.is_empty() {
+        let advisory_total: u64 = advisory_hogs
+            .iter()
+            .fold(0u64, |acc, hog| acc.saturating_add(hog.size_bytes));
+        writeln!(
+            out,
+            "\n== Deep Advisory Space Hogs ({}, read-only — never auto-deleted) ==",
+            format_bytes(advisory_total)
+        )?;
+        writeln!(out, "KIND                    SIZE        NAME / PATH")?;
+        for hog in advisory_hogs {
+            writeln!(
+                out,
+                "{:<23} {:>10}  {} ({})",
+                hog.kind.label(),
+                format_bytes(hog.size_bytes),
+                hog.name,
+                hog.path.display()
+            )?;
+            writeln!(out, "    guidance: {}", hog.guidance)?;
+        }
+    }
     writeln!(
         out,
-        "Tip: run `--clean-details <category-id>` to inspect largest files in a category."
+        "Tip: run `--clean-details <category-id>` for full item inspection or `--deep-analyze` for space accounting."
     )?;
     Ok(())
 }
 
-fn handle_clean_details<W: Write>(
+fn handle_clean_details<C: CleanerBackend, W: Write>(
+    cleaner: &mut C,
     categories: &[CleanCategory],
     category_id: &str,
+    limit: Option<usize>,
     out: &mut W,
 ) -> Result<()> {
     let query = category_id.trim();
@@ -865,6 +945,52 @@ fn handle_clean_details<W: Write>(
     }
     if let Some(note) = &cat.scan_note {
         writeln!(out, "  Scan note: {note}")?;
+    }
+
+    let inspection = cleaner.inspect_category_items(cat, limit);
+    if !inspection.items.is_empty() {
+        writeln!(
+            out,
+            "  Inspected:   {} item(s) ({} logical, {} allocated) in {} ms",
+            inspection.total_items,
+            format_bytes(inspection.total_bytes),
+            format_bytes(inspection.total_allocated_bytes),
+            inspection.duration_ms
+        )?;
+        if let Some(note) = &inspection.note {
+            writeln!(out, "  Inspection note: {note}")?;
+        }
+        writeln!(
+            out,
+            "\nRANK  TYPE  SIZE        ALLOC       FILES    AGE   NAME / PATH"
+        )?;
+        for (idx, item) in inspection.items.iter().enumerate() {
+            let kind = if item.is_dir { "DIR " } else { "FILE" };
+            writeln!(
+                out,
+                "{:>4}  {}  {:>10}  {:>10}  {:>7}  {:>3}d  {} ({})",
+                idx + 1,
+                kind,
+                format_bytes(item.size_bytes),
+                format_bytes(item.allocated_bytes),
+                item.file_count,
+                item.age_days,
+                item.name,
+                item.path.display()
+            )?;
+            if let Some(safety) = &item.safety_note {
+                writeln!(out, "      note: {safety}")?;
+            }
+        }
+        if inspection.truncated {
+            writeln!(
+                out,
+                "... showing {} of {} total item(s) (pass --limit <N> to show more).",
+                inspection.items.len(),
+                inspection.total_items
+            )?;
+        }
+        return Ok(());
     }
 
     if cat.top_items.is_empty() {
@@ -1083,6 +1209,132 @@ fn handle_analyze<C: CleanerBackend, W: Write>(
     if summary.entries.is_empty() {
         writeln!(out, "\nNo entries found.")?;
     } else {
+        writeln!(out, "\nTop Entries:")?;
+        writeln!(out, "RANK  TYPE  SIZE        SHARE   NAME")?;
+        for (idx, entry) in summary.entries.iter().take(20).enumerate() {
+            let kind = if entry.is_dir { "DIR " } else { "FILE" };
+            let pct = if summary.total_bytes == 0 {
+                0.0
+            } else {
+                (entry.size_bytes as f64 / summary.total_bytes as f64) * 100.0
+            };
+            writeln!(
+                out,
+                "{:>4}  {}  {:>10}  {:>5.1}%  {}",
+                idx + 1,
+                kind,
+                format_bytes(entry.size_bytes),
+                pct,
+                entry.name
+            )?;
+        }
+    }
+
+    if !summary.extension_stats.is_empty() {
+        writeln!(out, "\nTop File Extensions:")?;
+        writeln!(out, "RANK  EXT          CATEGORY    FILES      SIZE        SHARE")?;
+        for (idx, stat) in summary.extension_stats.iter().take(10).enumerate() {
+            let pct = if summary.total_bytes == 0 {
+                0.0
+            } else {
+                (stat.size_bytes as f64 / summary.total_bytes as f64) * 100.0
+            };
+            writeln!(
+                out,
+                "{:>4}  {:<12} {:<11} {:>8}  {:>10}  {:>5.1}%",
+                idx + 1,
+                stat.ext,
+                stat.category,
+                stat.file_count,
+                format_bytes(stat.size_bytes),
+                pct
+            )?;
+        }
+    }
+
+    Ok(())
+}
+
+fn handle_deep_analyze<C: CleanerBackend, W: Write>(
+    cleaner: &mut C,
+    path: &Path,
+    out: &mut W,
+) -> Result<()> {
+    let summary = cleaner.analyze_path(path)?;
+    let deep = cleaner.deep_analysis(
+        &summary.root,
+        summary.total_bytes,
+        summary.total_allocated_bytes,
+    );
+
+    writeln!(
+        out,
+        "Deep Disk Analysis for {} [{}]",
+        summary.root.display(),
+        summary.engine
+    )?;
+    writeln!(
+        out,
+        "  Scanned: {} (Allocated: {}) | {} files, {} folders | {} ms ({})",
+        format_bytes(summary.total_bytes),
+        format_bytes(summary.total_allocated_bytes),
+        summary.total_files,
+        summary.total_dirs,
+        summary.duration_ms,
+        format_files_per_sec(summary.total_files, summary.duration_ms)
+    )?;
+
+    if let Some(acc) = &deep.accounting {
+        let privilege = if acc.elevated {
+            "Administrator"
+        } else {
+            "Standard user"
+        };
+        writeln!(out, "\nDisk Space Accounting ({} · {}):", acc.volume_root, privilege)?;
+        writeln!(
+            out,
+            "  Volume:      {} used / {} total ({} free)",
+            format_bytes(acc.volume_used_bytes),
+            format_bytes(acc.volume_total_bytes),
+            format_bytes(acc.volume_free_bytes)
+        )?;
+        writeln!(
+            out,
+            "  Accounted:   {} logical ({} allocated)",
+            format_bytes(acc.scanned_bytes),
+            format_bytes(acc.scanned_allocated_bytes)
+        )?;
+        writeln!(
+            out,
+            "  Unaccounted: {} (protected/system/shadow copies)",
+            format_bytes(acc.unaccounted_system_bytes)
+        )?;
+        if !acc.explanation.is_empty() {
+            writeln!(out, "  Note:        {}", acc.explanation)?;
+        }
+    }
+
+    if !deep.advisory_hogs.is_empty() {
+        writeln!(
+            out,
+            "\nDeep Advisory Space Hogs ({} total, read-only — never auto-deleted):",
+            format_bytes(deep.total_advisory_bytes)
+        )?;
+        writeln!(out, "KIND                    SIZE        NAME / PATH")?;
+        for hog in &deep.advisory_hogs {
+            writeln!(
+                out,
+                "{:<23} {:>10}  {} ({})",
+                hog.kind.label(),
+                format_bytes(hog.size_bytes),
+                hog.name,
+                hog.path.display()
+            )?;
+            writeln!(out, "    guidance: {}", hog.guidance)?;
+        }
+    }
+
+    if !summary.entries.is_empty() {
         writeln!(out, "\nTop Entries:")?;
         writeln!(out, "RANK  TYPE  SIZE        SHARE   NAME")?;
         for (idx, entry) in summary.entries.iter().take(20).enumerate() {
@@ -1663,6 +1915,111 @@ mod tests {
 
         fn scan_clean_categories(&mut self) -> Vec<CleanCategory> {
             self.categories.clone()
+        }
+
+        fn inspect_category_items(
+            &mut self,
+            category: &CleanCategory,
+            limit: Option<usize>,
+        ) -> CategoryItemInspection {
+            use crate::types::CategoryItemDetail;
+
+            let all_items = vec![
+                CategoryItemDetail {
+                    name: "installer_bundle.tmp".into(),
+                    path: PathBuf::from(r"C:\Users\test\AppData\Local\Temp\installer_bundle.tmp"),
+                    size_bytes: 300 * 1024 * 1024,
+                    allocated_bytes: 300 * 1024 * 1024,
+                    file_count: 1,
+                    is_dir: false,
+                    modified_unix: 1_760_000_000,
+                    age_days: 14,
+                    safety_note: None,
+                },
+                CategoryItemDetail {
+                    name: "extract_dir".into(),
+                    path: PathBuf::from(r"C:\Users\test\AppData\Local\Temp\extract_dir"),
+                    size_bytes: 150 * 1024 * 1024,
+                    allocated_bytes: 152 * 1024 * 1024,
+                    file_count: 42,
+                    is_dir: true,
+                    modified_unix: 1_760_100_000,
+                    age_days: 7,
+                    safety_note: Some("Contains active lockfile".into()),
+                },
+            ];
+            let total_items = all_items.len();
+            let cap = limit.unwrap_or(total_items);
+            let truncated = total_items > cap;
+            let items: Vec<_> = all_items.into_iter().take(cap).collect();
+            CategoryItemInspection {
+                category_id: category.id.clone(),
+                category_name: category.name.clone(),
+                items,
+                total_items,
+                total_bytes: 450 * 1024 * 1024,
+                total_allocated_bytes: 452 * 1024 * 1024,
+                truncated,
+                cancelled: false,
+                duration_ms: 8,
+                note: None,
+            }
+        }
+
+        fn scan_advisory_space_hogs(&mut self) -> Vec<AdvisorySpaceHog> {
+            use crate::types::AdvisoryHogKind;
+
+            vec![
+                AdvisorySpaceHog {
+                    kind: AdvisoryHogKind::WindowsSystemFile,
+                    name: "hiberfil.sys".into(),
+                    path: PathBuf::from(r"C:\hiberfil.sys"),
+                    size_bytes: 12 * 1024u64.pow(3),
+                    is_dir: false,
+                    guidance: "Run `powercfg /h off` as Administrator to disable hibernation."
+                        .into(),
+                },
+                AdvisorySpaceHog {
+                    kind: AdvisoryHogKind::WslVirtualDisk,
+                    name: "Ubuntu (ext4.vhdx)".into(),
+                    path: PathBuf::from(r"C:\Users\test\AppData\Local\Packages\Ubuntu\ext4.vhdx"),
+                    size_bytes: 28 * 1024u64.pow(3),
+                    is_dir: false,
+                    guidance: "Compact with `wsl --shutdown` and `Optimize-VHD`.".into(),
+                },
+            ]
+        }
+
+        fn deep_analysis(
+            &mut self,
+            root: &Path,
+            scanned_bytes: u64,
+            scanned_allocated_bytes: u64,
+        ) -> DeepAnalysisSnapshot {
+            use crate::types::DiskSpaceAccounting;
+
+            let hogs = self.scan_advisory_space_hogs();
+            let total_advisory_bytes = hogs.iter().map(|h| h.size_bytes).sum();
+            let volume_used = 350 * 1024u64.pow(3);
+            let unaccounted = volume_used.saturating_sub(scanned_allocated_bytes.max(scanned_bytes));
+            DeepAnalysisSnapshot {
+                advisory_hogs: hogs,
+                total_advisory_bytes,
+                accounting: Some(DiskSpaceAccounting {
+                    volume_root: root.display().to_string(),
+                    volume_total_bytes: 500 * 1024u64.pow(3),
+                    volume_used_bytes: volume_used,
+                    volume_free_bytes: 150 * 1024u64.pow(3),
+                    scanned_bytes,
+                    scanned_allocated_bytes,
+                    unaccounted_system_bytes: unaccounted,
+                    elevated: false,
+                    explanation: "Includes protected System Volume Information / Shadow Copies."
+                        .into(),
+                }),
+                duration_ms: 19,
+                cancelled: false,
+            }
         }
 
         fn clean_categories(
@@ -2502,10 +2859,104 @@ mod tests {
         assert!(CliArgs::try_parse_from(["lumina-pro", "--drives", "--clean-scan"]).is_err());
         assert!(CliArgs::try_parse_from(["lumina-pro", "--drives", "--list"]).is_err());
         assert!(CliArgs::try_parse_from(["lumina-pro", "--analyze", "--file-types"]).is_err());
+        assert!(CliArgs::try_parse_from(["lumina-pro", "--deep-analyze", "--analyze"]).is_err());
+        assert!(
+            CliArgs::try_parse_from(["lumina-pro", "--deep-analyze", "--clean-scan"]).is_err()
+        );
+        assert!(CliArgs::try_parse_from(["lumina-pro", "--deep-analyze", "--list"]).is_err());
         assert!(
             CliArgs::try_parse_from(["lumina-pro", "--clean-scan", "--clean-details", "x"])
                 .is_err()
         );
+    }
+
+    #[test]
+    fn deep_analyze_and_clean_details_expose_space_accounting_advisory_hogs_and_item_limits() {
+        let mut brightness = MockBrightness::sample();
+        let mut audio = MockAudio::sample();
+        let mut cleaner = MockCleaner::sample();
+
+        // --clean-scan includes Deep Advisory Space Hogs
+        let args_scan = CliArgs::try_parse_from(["lumina-pro", "--clean-scan"]).unwrap();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        execute_cli(
+            &args_scan,
+            &mut brightness,
+            &mut audio,
+            &mut cleaner,
+            &mut out,
+            &mut err,
+        )
+        .unwrap();
+        let scan_text = String::from_utf8(out).unwrap();
+        assert!(scan_text.contains("Deep Advisory Space Hogs"));
+        assert!(scan_text.contains("hiberfil.sys"));
+        assert!(scan_text.contains("WSL2 Virtual Disk"));
+
+        // --clean-details with --limit 1 prints detailed item inspection & truncation notice
+        let args_details = CliArgs::try_parse_from([
+            "lumina-pro",
+            "--clean-details",
+            "user-temp",
+            "--limit",
+            "1",
+        ])
+        .unwrap();
+        let mut out = Vec::new();
+        execute_cli(
+            &args_details,
+            &mut brightness,
+            &mut audio,
+            &mut cleaner,
+            &mut out,
+            &mut err,
+        )
+        .unwrap();
+        let details_text = String::from_utf8(out).unwrap();
+        assert!(details_text.contains("Inspected:"));
+        assert!(details_text.contains("installer_bundle.tmp"));
+        assert!(details_text.contains("14d"));
+        assert!(details_text.contains("showing 1 of 2 total item(s)"));
+
+        // --deep-analyze defaults to C:\ and prints accounting + advisory hogs + top entries
+        let args_deep = CliArgs::try_parse_from(["lumina-pro", "--deep-analyze"]).unwrap();
+        assert_eq!(args_deep.deep_analyze.as_deref(), Some("C:\\"));
+        let mut out = Vec::new();
+        execute_cli(
+            &args_deep,
+            &mut brightness,
+            &mut audio,
+            &mut cleaner,
+            &mut out,
+            &mut err,
+        )
+        .unwrap();
+        let deep_text = String::from_utf8(out).unwrap();
+        assert!(deep_text.contains("Deep Disk Analysis for C:\\"));
+        assert!(deep_text.contains("Disk Space Accounting"));
+        assert!(deep_text.contains("Unaccounted:"));
+        assert!(deep_text.contains("Deep Advisory Space Hogs"));
+        assert!(deep_text.contains("hiberfil.sys"));
+        assert!(deep_text.contains("Ubuntu (ext4.vhdx)"));
+        assert!(deep_text.contains("Top Entries:"));
+    }
+
+    #[test]
+    fn background_flag_launches_gui_mode_and_conflicts_with_cli_actions() {
+        let bg = CliArgs::try_parse_from(["lumina-pro", "--background"]).unwrap();
+        assert!(bg.background);
+        assert!(!bg.has_cli_mode());
+
+        let min_with_tab =
+            CliArgs::try_parse_from(["lumina-pro", "--minimized", "--tab", "status"]).unwrap();
+        assert!(min_with_tab.background);
+        assert_eq!(min_with_tab.tab.as_deref(), Some("status"));
+        assert!(!min_with_tab.has_cli_mode());
+
+        assert!(CliArgs::try_parse_from(["lumina-pro", "--background", "--status"]).is_err());
+        assert!(CliArgs::try_parse_from(["lumina-pro", "--background", "--clean-scan"]).is_err());
+        assert!(CliArgs::try_parse_from(["lumina-pro", "--background", "--deep-analyze"]).is_err());
     }
 
     #[test]

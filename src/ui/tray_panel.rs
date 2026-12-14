@@ -28,6 +28,36 @@ pub(super) fn headroom(s: &StatusSnapshot) -> Option<u8> {
     Some((100.0 - (cpu + memory) * 0.5).clamp(0.0, 100.0).round() as u8)
 }
 
+fn compare_top_process(a: &ProcessStats, b: &ProcessStats) -> std::cmp::Ordering {
+    match (b.cpu_percent, a.cpu_percent) {
+        (Some(bc), Some(ac)) => {
+            let bc = if bc.is_finite() { bc } else { -1.0 };
+            let ac = if ac.is_finite() { ac } else { -1.0 };
+            bc.total_cmp(&ac)
+        }
+        (Some(_), None) => std::cmp::Ordering::Greater,
+        (None, Some(_)) => std::cmp::Ordering::Less,
+        (None, None) => std::cmp::Ordering::Equal,
+    }
+    .then_with(|| b.memory_bytes.cmp(&a.memory_bytes))
+    .then_with(|| a.pid.cmp(&b.pid))
+}
+
+fn top_n_process_indices(processes: &[ProcessStats], limit: usize) -> Vec<usize> {
+    if processes.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let mut indices: Vec<usize> = (0..processes.len()).collect();
+    if indices.len() > limit {
+        indices.select_nth_unstable_by(limit, |&a, &b| {
+            compare_top_process(&processes[a], &processes[b])
+        });
+        indices.truncate(limit);
+    }
+    indices.sort_unstable_by(|&a, &b| compare_top_process(&processes[a], &processes[b]));
+    indices
+}
+
 impl StatusTab {
     pub(super) fn tray_contents(
         &mut self,
@@ -268,19 +298,20 @@ impl StatusTab {
             });
         }
         let mut picked = None;
+        if let Some(sample) = self.snapshot.as_ref() {
+            if self.cached_top5_gen != self.snapshot_generation
+                || self.cached_top5_indices.len() > sample.processes.len()
+            {
+                self.cached_top5_indices = top_n_process_indices(&sample.processes, 5);
+                self.cached_top5_gen = self.snapshot_generation;
+            }
+        } else {
+            self.cached_top5_indices.clear();
+            self.cached_top5_gen = 0;
+        }
+        let snapshot = self.snapshot.as_ref();
         tile().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            let mut processes: Vec<_> = snapshot
-                .into_iter()
-                .flat_map(|s| s.processes.iter())
-                .collect();
-            processes.sort_unstable_by(|a, b| {
-                b.cpu_percent
-                    .partial_cmp(&a.cpu_percent)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .then(b.memory_bytes.cmp(&a.memory_bytes))
-                    .then(a.pid.cmp(&b.pid))
-            });
             let numeric_width = 63.0;
             let name_width = (ui.available_width()
                 - 2.0 * (numeric_width + ui.spacing().item_spacing.x))
@@ -297,36 +328,46 @@ impl StatusTab {
                     );
                 }
             });
-            for proc in processes.into_iter().take(5) {
-                ui.horizontal(|ui| {
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(name_width, 20.0),
-                        Layout::left_to_right(Align::Center),
-                        |ui| {
-                            let source = proc
-                                .executable
-                                .as_ref()
-                                .map(|p| crate::backend::apps::IconSource::File(p.clone(), 0));
-                            super::super::app_icons::show(ui, 16.0, &proc.name, source.as_ref());
-                            let name = ui.add_sized(
-                                [ui.available_width(), 20.0],
-                                egui::Button::new(&proc.name).frame(false).truncate(),
-                            );
-                            if name
-                                .on_hover_text(format!("{} · PID {}", proc.name, proc.pid))
-                                .clicked()
-                            {
-                                picked = Some(proc.clone());
-                            }
-                        },
-                    );
-                    for value in [format_bytes(proc.memory_bytes), percent(proc.cpu_percent)] {
-                        ui.add_sized(
-                            [numeric_width, 20.0],
-                            egui::Label::new(value).halign(Align::Max),
+            if let Some(sample) = snapshot {
+                for &idx in &self.cached_top5_indices {
+                    let Some(proc) = sample.processes.get(idx) else {
+                        continue;
+                    };
+                    ui.horizontal(|ui| {
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(name_width, 20.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                let source = proc
+                                    .executable
+                                    .as_ref()
+                                    .map(|p| crate::backend::apps::IconSource::File(p.clone(), 0));
+                                super::super::app_icons::show(
+                                    ui,
+                                    16.0,
+                                    &proc.name,
+                                    source.as_ref(),
+                                );
+                                let name = ui.add_sized(
+                                    [ui.available_width(), 20.0],
+                                    egui::Button::new(&proc.name).frame(false).truncate(),
+                                );
+                                if name
+                                    .on_hover_text(format!("{} · PID {}", proc.name, proc.pid))
+                                    .clicked()
+                                {
+                                    picked = Some(proc.clone());
+                                }
+                            },
                         );
-                    }
-                });
+                        for value in [format_bytes(proc.memory_bytes), percent(proc.cpu_percent)] {
+                            ui.add_sized(
+                                [numeric_width, 20.0],
+                                egui::Label::new(value).halign(Align::Max),
+                            );
+                        }
+                    });
+                }
             }
             if snapshot.map(|s| s.processes.is_empty()).unwrap_or(true) {
                 caption(ui, "Waiting for process data…");
@@ -340,7 +381,11 @@ impl StatusTab {
         ui.horizontal_wrapped(|ui| {
             *toggle = self.power_button(ui);
             *screen = ui.button("Clean Screen").clicked();
-            if ui.button("Open Status").clicked() {
+            if ui
+                .button("Open Lumina Pro")
+                .on_hover_text("Restore and focus the main Lumina Pro window")
+                .clicked()
+            {
                 self.show_charging = false;
                 *expand = true;
             }
@@ -387,5 +432,34 @@ mod tests {
         assert_eq!(headroom(&sample), Some(60));
         sample.memory_total = Some(0);
         assert_eq!(headroom(&sample), None);
+    }
+
+    #[test]
+    fn top_processes_order_is_total_and_nan_safe() {
+        let mk = |pid: u32, cpu: Option<f32>, mem: u64| ProcessStats {
+            pid,
+            name: format!("proc-{pid}"),
+            cpu_percent: cpu,
+            memory_bytes: mem,
+            executable: None,
+            parent_pid: None,
+            started_at: None,
+        };
+        let list = vec![
+            mk(1, Some(f32::NAN), 500),
+            mk(2, None, 900),
+            mk(3, Some(12.5), 100),
+            mk(4, Some(42.0), 200),
+            mk(5, Some(12.5), 300),
+            mk(6, Some(f32::INFINITY), 1_000),
+            mk(7, Some(3.0), 50),
+        ];
+        let top5 = top_n_process_indices(&list, 5);
+        assert_eq!(top5.len(), 5);
+        // 42.0% first, then 12.5% (300 MB before 100 MB), then 3.0%.
+        assert_eq!(list[top5[0]].pid, 4);
+        assert_eq!(list[top5[1]].pid, 5);
+        assert_eq!(list[top5[2]].pid, 3);
+        assert_eq!(list[top5[3]].pid, 7);
     }
 }

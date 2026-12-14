@@ -159,6 +159,7 @@ pub fn find_file_users(path: &Path) -> Result<Vec<String>, CleanerError> {
     struct Session(u32);
     impl Drop for Session {
         fn drop(&mut self) {
+            // SAFETY: `self.0` is a valid Restart Manager session handle created by `RmStartSession`.
             let _ = unsafe { RmEndSession(self.0) };
         }
     }
@@ -167,6 +168,7 @@ pub fn find_file_users(path: &Path) -> Result<Vec<String>, CleanerError> {
         |error: u32| CleanerError::Io(format!("Restart Manager reported Windows error {error}"));
     let mut handle = 0;
     let mut key = [0u16; CCH_RM_SESSION_KEY as usize + 1];
+    // SAFETY: `handle` and `key` are valid stack-allocated out-buffers sized to `CCH_RM_SESSION_KEY + 1`.
     let code = unsafe { RmStartSession(&mut handle, 0, PWSTR(key.as_mut_ptr())) };
     if code != ERROR_SUCCESS {
         return Err(fail(code.0));
@@ -174,6 +176,7 @@ pub fn find_file_users(path: &Path) -> Result<Vec<String>, CleanerError> {
     let session = Session(handle);
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
     let resources = [PCWSTR(wide.as_ptr())];
+    // SAFETY: `session.0` is a live Restart Manager handle and `resources` points to a NUL-terminated UTF-16 path.
     let code = unsafe { RmRegisterResources(session.0, Some(&resources), None, None) };
     if code != ERROR_SUCCESS {
         return Err(fail(code.0));
@@ -185,6 +188,7 @@ pub fn find_file_users(path: &Path) -> Result<Vec<String>, CleanerError> {
         let mut count = buffer.len() as u32;
         let mut reasons = 0;
         let data = (!buffer.is_empty()).then_some(buffer.as_mut_ptr());
+        // SAFETY: `session.0` is valid and `data` (when `Some`) has capacity for `count` `RM_PROCESS_INFO` elements.
         let code = unsafe { RmGetList(session.0, &mut needed, &mut count, data, &mut reasons) };
         if code == ERROR_MORE_DATA && needed <= 4096 {
             buffer.resize(needed as usize, RM_PROCESS_INFO::default());

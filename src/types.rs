@@ -313,7 +313,7 @@ pub struct CleanScanReport {
 
 impl CleanScanReport {
     /// Looks up rich per-target details for a category by ID.
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "Public lookup helper retained for cleaner report consumers and tests")]
     pub fn details_for(&self, id: &str) -> Option<&CleanCategoryDetails> {
         self.details.get(id)
     }
@@ -571,6 +571,105 @@ impl VolumeSpaceChange {
             std::cmp::Ordering::Equal => format_bytes(0),
         }
     }
+}
+
+/// Detailed file or folder entry returned by [`crate::cleaner::inspect_category_items`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CategoryItemDetail {
+    pub name: String,
+    pub path: PathBuf,
+    pub size_bytes: u64,
+    pub allocated_bytes: u64,
+    pub file_count: u64,
+    pub is_dir: bool,
+    pub modified_unix: u64,
+    pub age_days: u64,
+    pub safety_note: Option<String>,
+}
+
+/// Complete, cancellable item-level inspection of a cleanup category.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CategoryItemInspection {
+    pub category_id: String,
+    pub category_name: String,
+    /// Individual files and/or top-level subdirectories sorted descending by `size_bytes`.
+    pub items: Vec<CategoryItemDetail>,
+    pub total_items: usize,
+    pub total_bytes: u64,
+    pub total_allocated_bytes: u64,
+    pub truncated: bool,
+    pub cancelled: bool,
+    pub duration_ms: u64,
+    pub note: Option<String>,
+}
+
+/// Kind of major system, virtualization, or ML space hog reported in read-only Deep Analysis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AdvisoryHogKind {
+    WindowsSystemFile,
+    WindowsUpgradeBackup,
+    WslVirtualDisk,
+    DockerVirtualDisk,
+    AndroidEmulatorImage,
+    MlModelStore,
+}
+
+impl AdvisoryHogKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::WindowsSystemFile => "Windows System File",
+            Self::WindowsUpgradeBackup => "Windows Upgrade Backup",
+            Self::WslVirtualDisk => "WSL2 Virtual Disk",
+            Self::DockerVirtualDisk => "Docker Virtual Disk",
+            Self::AndroidEmulatorImage => "Android Emulator Image",
+            Self::MlModelStore => "AI / ML Model Store",
+        }
+    }
+}
+
+impl fmt::Display for AdvisoryHogKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+/// Read-only advisory entry for large system, virtual-disk, or model-store consumers that must
+/// never be auto-deleted by Clean, paired with concrete management guidance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdvisorySpaceHog {
+    pub kind: AdvisoryHogKind,
+    pub name: String,
+    pub path: PathBuf,
+    pub size_bytes: u64,
+    pub is_dir: bool,
+    pub guidance: String,
+}
+
+/// Reconciles volume-level used space against scanned visible bytes so users understand where
+/// unaccounted gigabytes live (hiberfil/pagefile, Shadow Copies / System Volume Information,
+/// NTFS metadata, or protected system folders skipped without Administrator MFT access).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DiskSpaceAccounting {
+    pub volume_root: String,
+    pub volume_total_bytes: u64,
+    pub volume_used_bytes: u64,
+    pub volume_free_bytes: u64,
+    pub scanned_bytes: u64,
+    pub scanned_allocated_bytes: u64,
+    /// `volume_used_bytes.saturating_sub(scanned_allocated_bytes.max(scanned_bytes))`
+    pub unaccounted_system_bytes: u64,
+    pub elevated: bool,
+    pub explanation: String,
+}
+
+/// Unified read-only Deep Analysis snapshot combining Advisory Space Hogs and Disk Space Accounting.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeepAnalysisSnapshot {
+    pub advisory_hogs: Vec<AdvisorySpaceHog>,
+    pub total_advisory_bytes: u64,
+    pub accounting: Option<DiskSpaceAccounting>,
+    pub duration_ms: u64,
+    pub cancelled: bool,
 }
 
 /// High-level file category used for WizTree-style color coding and extension breakdowns.

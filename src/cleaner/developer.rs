@@ -1,10 +1,14 @@
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use rayon::prelude::*;
 
 use super::cache_catalog::{
     child_directories, editor_cache_paths, is_plain_dir, is_plain_path, EDITOR_ROOTS,
 };
+use super::scanner::{enumerate_dir_fast, FastDirEntry};
 use super::targets::env_path;
 
 pub(super) struct DeveloperCache {
@@ -57,16 +61,23 @@ fn discover_caches(
         });
     };
 
+    let prog_data = env_path("PROGRAMDATA");
     add(
         "dev-caches",
         "General Developer Caches",
-        "npm, uv, Gradle, Deno, Composer, Scoop and other developer downloads.",
+        "npm, uv, ruff, Poetry, Cypress, Turbo, Gradle, Deno, Composer, Chocolatey, Scoop and other developer downloads.",
         &[
             (
                 local,
                 &[
                     "npm-cache",
                     r"uv\cache",
+                    r"ruff\cache",
+                    r"pypoetry\Cache",
+                    r"pdm\Cache",
+                    r"hatch\cache",
+                    r"Cypress\Cache",
+                    "Turbo",
                     r"deno\deps",
                     r"deno\npm",
                     r"deno\gen",
@@ -86,14 +97,35 @@ fn discover_caches(
                     r".gradle\wrapper\dists",
                     r".cache\puppeteer",
                     r".cache\ms-playwright",
+                    r".cache\ruff",
+                    r".cache\pre-commit",
+                    r".cache\mypy",
+                    r".cache\pytest",
                 ],
             ),
+            (prog_data.as_deref(), &[r"chocolatey\cache", r"chocolatey\logs"]),
             (
                 env_path("GRADLE_USER_HOME")
                     .or_else(|| home.map(|p| p.join(".gradle")))
                     .as_deref(),
                 &["caches"],
             ),
+        ],
+    );
+    add(
+        "dev-ml-caches",
+        "PyTorch & Triton Compiler Caches",
+        "JIT-compiled PyTorch Inductor kernels, Triton compiler caches, and HuggingFace transfer chunk caches. Downloaded ML model weights are never touched.",
+        &[
+            (
+                home,
+                &[
+                    r".triton\cache",
+                    r".cache\torch\inductor",
+                    r".cache\huggingface\xet",
+                ],
+            ),
+            (local, &[r"torch\inductor"]),
         ],
     );
     add("dev-pnpm", "pnpm Package Store & Cache", "Downloaded package content, store indexes and metadata. Offline installs may need to download packages again.",
@@ -300,44 +332,22 @@ fn discover_caches(
         append("dev-conda", conda_roots);
         append("dev-maven", maven_root.into_iter().collect());
     } else {
-        append("dev-conda", conda_roots.iter().filter_map(|path| std::fs::read_dir(path).ok())
-            .flatten().flatten()
-            .filter_map(|entry| {
-                let path = entry.path();
-                let metadata = std::fs::symlink_metadata(&path).ok()?;
-                is_old_conda_archive(&path, &metadata).then_some(path)
-            }).collect());
+        let now_unix = unix_now_secs();
+        let conda_files: Vec<PathBuf> = conda_roots
+            .iter()
+            .flat_map(|root| {
+                enumerate_dir_fast(root, cancel)
+                    .into_iter()
+                    .filter(|entry| is_old_conda_fast(entry, now_unix))
+                    .map(|entry| root.join(entry.name))
+            })
+            .collect();
+        append("dev-conda", conda_files);
         if let Some(root) = maven_root {
             if !cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                 append(
                     "dev-maven",
-                    walkdir::WalkDir::new(root)
-                        .follow_links(false)
-                        .max_depth(32)
-                        .into_iter()
-                        .filter_entry(|entry| {
-                            !cancel.is_some_and(|c| c.load(Ordering::Relaxed))
-                                && (!entry.file_type().is_dir()
-                                    || entry
-                                        .metadata()
-                                        .is_ok_and(|meta| !super::is_reparse(&meta)))
-                        })
-                        .take(100_000)
-                        .flatten()
-                        .filter_map(|entry| {
-                            if cancel.is_some_and(|c| c.load(Ordering::Relaxed))
-                                || !entry.file_type().is_file()
-                            {
-                                return None;
-                            }
-                            let metadata = entry.metadata().ok()?;
-                            if super::is_reparse(&metadata) {
-                                return None;
-                            }
-                            is_old_maven_remnant(entry.path(), &metadata)
-                                .then(|| entry.into_path())
-                        })
-                        .collect(),
+                    collect_old_maven_remnants_fast(&root, now_unix, cancel),
                 );
             }
         }
@@ -411,22 +421,108 @@ pub(super) fn is_old_maven_remnant(path: &Path, meta: &std::fs::Metadata) -> boo
         || old_file_metadata(path, meta, "part", 30)
 }
 
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn is_old_fast_entry(entry: &FastDirEntry, extension: &str, days: u64, now_unix: u64) -> bool {
+    !entry.is_dir
+        && !entry.is_reparse
+        && entry.modified_unix > 0
+        && now_unix.saturating_sub(entry.modified_unix) >= days.saturating_mul(86_400)
+        && Path::new(&entry.name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case(extension))
+}
+
+fn is_old_conda_fast(entry: &FastDirEntry, now_unix: u64) -> bool {
+    if is_old_fast_entry(entry, "conda", 30, now_unix) {
+        return true;
+    }
+    entry.name.to_ascii_lowercase().ends_with(".tar.bz2")
+        && is_old_fast_entry(entry, "bz2", 30, now_unix)
+}
+
+fn is_old_maven_fast(entry: &FastDirEntry, now_unix: u64) -> bool {
+    is_old_fast_entry(entry, "lastUpdated", 30, now_unix)
+        || is_old_fast_entry(entry, "part", 30, now_unix)
+}
+
+/// Parallel Win32 `FindFirstFileExW` Maven remnant collector (replaces single-threaded `walkdir`).
+fn collect_old_maven_remnants_fast(
+    root: &Path,
+    now_unix: u64,
+    cancel: Option<&AtomicBool>,
+) -> Vec<PathBuf> {
+    const MAX_MAVEN_ENTRIES: usize = 100_000;
+    const MAX_MAVEN_DEPTH: usize = 32;
+
+    fn walk(
+        dir: &Path,
+        depth: usize,
+        now_unix: u64,
+        cancel: Option<&AtomicBool>,
+        seen: &AtomicUsize,
+        out: &Mutex<Vec<PathBuf>>,
+    ) {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+            || depth > MAX_MAVEN_DEPTH
+            || seen.load(Ordering::Relaxed) >= MAX_MAVEN_ENTRIES
+        {
+            return;
+        }
+        let entries = enumerate_dir_fast(dir, cancel);
+        let prev = seen.fetch_add(entries.len(), Ordering::Relaxed);
+        if prev >= MAX_MAVEN_ENTRIES {
+            return;
+        }
+        let mut local_matches = Vec::new();
+        let mut subdirs = Vec::new();
+        for entry in entries {
+            if entry.is_reparse {
+                continue;
+            }
+            if entry.is_dir {
+                if depth < MAX_MAVEN_DEPTH {
+                    subdirs.push(dir.join(entry.name));
+                }
+            } else if is_old_maven_fast(&entry, now_unix) {
+                local_matches.push(dir.join(entry.name));
+            }
+        }
+        if !local_matches.is_empty() {
+            if let Ok(mut guard) = out.lock() {
+                guard.extend(local_matches);
+            }
+        }
+        if subdirs.len() > 1 {
+            subdirs.par_iter().for_each(|sub| {
+                walk(sub, depth + 1, now_unix, cancel, seen, out);
+            });
+        } else if let Some(sub) = subdirs.first() {
+            walk(sub, depth + 1, now_unix, cancel, seen, out);
+        }
+    }
+
+    let seen = AtomicUsize::new(0);
+    let out = Mutex::new(Vec::new());
+    walk(root, 0, now_unix, cancel, &seen, &out);
+    out.into_inner().unwrap_or_else(|e| e.into_inner())
+}
+
 /// JVM fatal-error reports written to the working directory. Keep recent ones for diagnosis.
 fn old_jvm_crash_logs(home: &Path) -> Vec<PathBuf> {
-    std::fs::read_dir(home)
+    let now_unix = unix_now_secs();
+    enumerate_dir_fast(home, None)
         .into_iter()
-        .flatten()
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| {
-                    (name.starts_with("hs_err_pid") || name.starts_with("replay_pid"))
-                        && name.ends_with(".log")
-                })
+        .filter(|entry| {
+            (entry.name.starts_with("hs_err_pid") || entry.name.starts_with("replay_pid"))
+                && is_old_fast_entry(entry, "log", 30, now_unix)
         })
-        .filter(|path| still_old(path, "log", 30))
+        .map(|entry| home.join(entry.name))
         .collect()
 }
 
@@ -471,6 +567,7 @@ pub(super) fn old_matching_files(
     days: u64,
     dated_folders: bool,
 ) -> Vec<PathBuf> {
+    let now_unix = unix_now_secs();
     let folders = dated_folders
         .then(|| {
             child_directories(root).filter(|path| {
@@ -493,18 +590,13 @@ pub(super) fn old_matching_files(
     std::iter::once(root.to_path_buf())
         .chain(folders)
         .filter(|path| is_plain_path(path))
-        .filter_map(|path| std::fs::read_dir(path).ok())
-        .flatten()
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| still_old(path, extension, days))
+        .flat_map(|folder| {
+            enumerate_dir_fast(&folder, None)
+                .into_iter()
+                .filter(|entry| is_old_fast_entry(entry, extension, days, now_unix))
+                .map(move |entry| folder.join(entry.name))
+        })
         .collect()
-}
-
-pub(super) fn still_old(path: &Path, extension: &str, days: u64) -> bool {
-    is_plain_path(path)
-        && std::fs::symlink_metadata(path)
-            .is_ok_and(|meta| old_file_metadata(path, &meta, extension, days))
 }
 
 pub(super) fn old_file_metadata(

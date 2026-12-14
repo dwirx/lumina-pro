@@ -11,6 +11,7 @@ pub mod sensors;
 mod app_size;
 pub mod apps;
 pub mod audio;
+pub mod background;
 pub(crate) mod charging;
 pub mod ddcci;
 pub mod gamma;
@@ -160,30 +161,7 @@ impl BrightnessManager {
         monitor_id: &str,
         percent: u8,
     ) -> Result<u8, BrightnessError> {
-        if percent > 100 {
-            return Err(BrightnessError::InvalidValue(percent));
-        }
-
-        let binding = self
-            .bindings
-            .get(monitor_id)
-            .cloned()
-            .ok_or_else(|| BrightnessError::NotFound(monitor_id.to_string()))?;
-
-        let applied = match binding {
-            MonitorBinding::Wmi { instance_name } => {
-                wmi::set_brightness(&instance_name, percent)?
-            }
-            MonitorBinding::DdcCi {
-                device_name,
-                physical_index,
-                raw_min,
-                raw_max,
-            } => ddcci::set_brightness(&device_name, physical_index, raw_min, raw_max, percent)?,
-            MonitorBinding::SoftwareGamma { device_name } => {
-                gamma::set_brightness(&device_name, percent)?
-            }
-        };
+        let applied = apply_monitor_brightness(&self.bindings, monitor_id, percent)?;
 
         if let Some(info) = self.monitors.iter_mut().find(|m| m.id == monitor_id) {
             info.brightness = applied;
@@ -194,13 +172,15 @@ impl BrightnessManager {
 
     /// Sets brightness (`0..=100`) on every detected monitor and returns per-monitor results.
     pub fn set_all_brightness(&mut self, percent: u8) -> Vec<(String, Result<u8, BrightnessError>)> {
-        let ids: Vec<String> = self.monitors.iter().map(|m| m.id.clone()).collect();
-        ids.into_iter()
-            .map(|id| {
-                let res = self.set_brightness(&id, percent);
-                (id, res)
-            })
-            .collect()
+        let mut results = Vec::with_capacity(self.monitors.len());
+        for info in &mut self.monitors {
+            let res = apply_monitor_brightness(&self.bindings, &info.id, percent);
+            if let Ok(applied) = res {
+                info.brightness = applied;
+            }
+            results.push((info.id.clone(), res));
+        }
+        results
     }
 
     /// Adjusts a monitor's brightness by a signed `delta` (clamped to `0..=100`).
@@ -247,6 +227,31 @@ impl BrightnessManager {
         } else {
             Err(BrightnessError::Backend(errors.join("; ")))
         }
+    }
+}
+
+fn apply_monitor_brightness(
+    bindings: &HashMap<String, MonitorBinding>,
+    monitor_id: &str,
+    percent: u8,
+) -> Result<u8, BrightnessError> {
+    if percent > 100 {
+        return Err(BrightnessError::InvalidValue(percent));
+    }
+
+    let binding = bindings
+        .get(monitor_id)
+        .ok_or_else(|| BrightnessError::NotFound(monitor_id.to_string()))?;
+
+    match binding {
+        MonitorBinding::Wmi { instance_name } => wmi::set_brightness(instance_name, percent),
+        MonitorBinding::DdcCi {
+            device_name,
+            physical_index,
+            raw_min,
+            raw_max,
+        } => ddcci::set_brightness(device_name, *physical_index, *raw_min, *raw_max, percent),
+        MonitorBinding::SoftwareGamma { device_name } => gamma::set_brightness(device_name, percent),
     }
 }
 

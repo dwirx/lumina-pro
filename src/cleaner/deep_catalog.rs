@@ -1,17 +1,21 @@
-use std::fs::{self, Metadata};
+use std::fs::Metadata;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::cache_catalog::{child_directories, is_plain_dir};
 use super::developer::old_file_metadata;
+use super::scanner::{enumerate_dir_fast, FastDirEntry};
 
 /// Chromium/CEF cache leaves shared by every Electron and webview product below.
 const WEB_LEAVES: &[&str] = &[
     "Cache",
     "Code Cache",
     "GPUCache",
+    "DawnCache",
     "DawnGraphiteCache",
     "DawnWebGPUCache",
+    "GrShaderCache",
 ];
 const AI_ROAMING: &[&str] = &["Codex", "OpenAI Codex", "Claude Code", "Gemini"];
 const AI_LOCAL: &[&str] = &[
@@ -162,7 +166,7 @@ pub(super) fn discover(
                 .chain(child_directories(&root))
                 .take(512)
             {
-                installers.extend(filtered_files(&stage, old_installer));
+                installers.extend(filtered_fast_files(&stage, is_old_installer_fast, cancel));
             }
         }
     }
@@ -182,7 +186,7 @@ pub(super) fn discover(
     let mut logs = Vec::new();
     for (base, roots) in [(local, LOG_LOCAL), (roaming, LOG_ROAMING)] {
         for folder in directories(base, roots) {
-            logs.extend(filtered_files(&folder, old_large_log));
+            logs.extend(filtered_fast_files(&folder, is_old_large_log_fast, cancel));
         }
     }
     [
@@ -255,23 +259,51 @@ fn web_caches(base: Option<&Path>, roots: &[&str]) -> Vec<PathBuf> {
         .collect()
 }
 
-fn filtered_files(folder: &Path, rule: fn(&Path, &Metadata) -> bool) -> Vec<PathBuf> {
-    fs::read_dir(folder)
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn is_old_entry_fast(entry: &FastDirEntry, extension: &str, days: u64, now_unix: u64) -> bool {
+    !entry.is_dir
+        && !entry.is_reparse
+        && entry.modified_unix > 0
+        && now_unix.saturating_sub(entry.modified_unix) >= days.saturating_mul(86_400)
+        && Path::new(&entry.name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case(extension))
+}
+
+fn is_old_installer_fast(entry: &FastDirEntry, now_unix: u64) -> bool {
+    ["msix", "msixbundle", "appx", "appxbundle", "exe", "msi"]
         .into_iter()
-        .flatten()
-        .filter_map(Result::ok)
+        .any(|ext| is_old_entry_fast(entry, ext, 45, now_unix))
+}
+
+fn is_old_large_log_fast(entry: &FastDirEntry, now_unix: u64) -> bool {
+    entry.size_bytes >= 10 * 1024 * 1024 && is_old_entry_fast(entry, "log", 30, now_unix)
+}
+
+fn filtered_fast_files(
+    folder: &Path,
+    rule: fn(&FastDirEntry, u64) -> bool,
+    cancel: Option<&AtomicBool>,
+) -> Vec<PathBuf> {
+    let now_unix = now_unix_secs();
+    enumerate_dir_fast(folder, cancel)
+        .into_iter()
         .take(10_000)
-        .filter_map(|entry| {
-            let path = entry.path();
-            let metadata = fs::symlink_metadata(&path).ok()?;
-            rule(&path, &metadata).then_some(path)
-        })
+        .filter(|entry| rule(entry, now_unix))
+        .map(|entry| folder.join(entry.name))
         .collect()
 }
 
 #[cfg(all(windows, test))]
 mod tests {
     use super::*;
+    use std::fs;
     use std::time::{Duration, SystemTime};
 
     #[test]

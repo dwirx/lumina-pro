@@ -4,6 +4,40 @@ All notable changes to **Lumina Pro (`lumina-pro`)** are documented in this file
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0-beta.16] - 2026-12-15
+
+### Added
+
+- **Run in Background & System Tray Experience**:
+  - Added full **Run in Background** support with synced ON/OFF toggles across the **System Tray right-click menu**, **Brand Menu** dropdown, and **Settings → Background & Startup** (persisted in SQLite `Preferences::{run_in_background, start_minimized}` with backward-compatible schema migration).
+  - Added **Start with Windows** (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run\LuminaPro`, no Admin required) with automatic `--background` argument sync when **Start minimized in system tray** is enabled.
+  - Added `--background` (`--minimized`) CLI flag to launch Lumina Pro silently into the system tray while keeping pure CLI commands (`--drives`, `--clean-scan`, `--deep-analyze`, `--get`, etc.) completely independent of the GUI lock.
+  - Added a **Single-Instance GUI Guard** (`Local\LuminaPro.SingleInstance.v1`) that restores and focuses the already-running instance via `WM_TRAY_ACTIVATE_MAIN` (preserving `--tab` navigation) with a fallback Win32 main-window restore and non-trapping recovery path.
+  - Upgraded the System Tray menu (**Open Lumina Pro** default item, `Clean`, `Status`, `Power Cost`, `Network`, `Run in Background`, `Keep Screen On`, `Clean Screen`, `Quit Lumina Pro`), added one-time native tray balloon notifications on close-to-tray, added global **`Ctrl+Q`** clean exit, and reduced idle hidden-window CPU/GPU usage to near-zero while keeping Power Cost, Network, and Status tray telemetry active.
+- **Deep Analysis & Zero-Miss Clean Details**:
+  - Added cancelable **Category Item Drill-Down** (`inspect_category_items`, up to 2,000 items) across Clean categories and CLI (`--clean-details`, enhanced `--clean-scan`).
+  - Added read-only **Deep Advisory Space Hogs** (`hiberfil.sys`, `pagefile.sys`, `Windows.old`, WSL2/Docker `.vhdx` including custom-drive distros with `\\?\` normalization, Android AVD, and ML model stores) plus transparent **Disk Space Accounting** and CLI `--deep-analyze [PATH]`.
+  - Expanded cache catalog coverage across GPU, WebView2, Electron, developer, and AI/ML caches (`dev-ml-caches` safely tiered `Moderate`).
+
+### Changed
+
+- **Instant Cold Startup & Frame-Loop Smoothness**:
+  - Deferred display and audio hardware probing (`ui::run_gui_deferred` + `ControlWorker::spawn_deferred`) off the main startup path for **~1.5–2.5s faster** perceived GUI startup, displaying a crisp `"Detecting displays & audio…"` state instead of flashing empty displays.
+  - Replaced legacy directory scans with parallel Win32 `FindFirstFileExW` across cleaner, storage inventory, app sizing, and AI tool cleanup.
+  - Added zero-allocation WizTree search/filtering, `OnceLock` caching for `is_elevated()` and protected roots, single-pass `<= 192 KiB` TOCTOU fast path + parallel `rayon` Phase 2 BLAKE3 verification in Duplicate Finder, cached top-5 Compact Tray Panel process selection (`select_nth_unstable_by(5)`), and zero-alloc `AppsTab` query filtering.
+  - Hardened all SQLite connections (`local_storage` & `charging`) with `busy_timeout = 3000ms`, `PRAGMA journal_mode = WAL`, and `synchronous = NORMAL`.
+
+### Fixed
+
+- **Win32 Reopen Deadlock & `--background` Startup Visibility**:
+  - Fixed a live Frame-1 deadlock where `wgpu`'s hidden background `wgpu Device Class` dummy window (`style = 0x04C00000`, no message loop) passed an imprecise `WS_OVERLAPPEDWINDOW` bitmask check and deadlocked same-process `GetWindowTextLengthW`. Now uses `EnumThreadWindows(main_tid)`, exact all-bits `WS_OVERLAPPEDWINDOW`, kernel-only `GetClassNameW` filtering, and 50ms `SendMessageTimeoutW(WM_GETTEXT, SMTO_ABORTIFHUNG | SMTO_BLOCK)`.
+  - Fixed `eframe 0.29`'s post-Frame-1 auto-show overriding `--background` startup hide, and added self-healing visibility recovery + async Win32 foreground restoration (`ShowWindowAsync`, `AttachThreadInput`, z-order nudge, `WM_NULL` wake).
+- **Reliability, Timeout & Safety Hardening**:
+  - Fixed Compact Tray Panel strict-weak-ordering `NaN` panic risk with finite total-order sorting (`compare_top_process`).
+  - Fixed Shelly Wall Meter UI flickering on single dropped Wi-Fi polls so the 8-second staleness window bridges transient drops smoothly.
+  - Hardened WinHTTP timeouts (`>= 1ms` clamp preventing infinite `0ms` timeouts + bounded local DNS resolve), WMI EDID `SAFEARRAY` bounds (`i64` checked length capped at 4,096), bounded 3s `nvidia-smi.exe` timeout, bounded 2 MiB pipes + timeout kill/reap for `dism.exe`, and UTF-8 BOM stripping on PowerShell JSON output.
+  - Completed full `rust-best-practices` & `ohmyrust` audit compliance across the entire codebase (0 production `unwrap()`/`expect()`/`unreachable!`, every `unsafe` block documented with `// SAFETY:`, every lint attribute justified with `reason`).
+
 ## [0.2.0-beta.15] - 2026-12-07
 
 ### Added

@@ -79,6 +79,7 @@ impl Handle {
     }
 
     fn option(&self, option: u32, value: u32) -> Result<(), Failure> {
+        // SAFETY: `self.raw()` is a live WinHTTP handle and `value` bytes stay valid for the call.
         unsafe { WinHttpSetOption(Some(self.raw()), option, Some(&value.to_ne_bytes())) }
             .map_err(Failure::from_windows)
     }
@@ -86,6 +87,7 @@ impl Handle {
     fn header_number(&self, header: u32) -> Result<Option<u32>, Failure> {
         let mut result = 0u32;
         let mut size = std::mem::size_of::<u32>() as u32;
+        // SAFETY: `self.raw()` is a live request handle and `result`/`size` are valid out-pointers.
         let query = unsafe {
             WinHttpQueryHeaders(
                 self.raw(),
@@ -111,6 +113,7 @@ impl Handle {
     fn content_type(&self) -> Result<Option<String>, Failure> {
         let mut buf = [0u16; 256];
         let mut size = std::mem::size_of_val(&buf) as u32;
+        // SAFETY: `buf` is a writable stack buffer whose byte capacity is passed in `size`.
         let query = unsafe {
             WinHttpQueryHeaders(
                 self.raw(),
@@ -140,6 +143,7 @@ impl Handle {
 
 impl Drop for Handle {
     fn drop(&mut self) {
+        // SAFETY: `self.0` is an exclusively owned WinHTTP handle closed exactly once on drop.
         let _ = unsafe { WinHttpCloseHandle(self.raw()) };
     }
 }
@@ -176,6 +180,7 @@ impl Client {
 
     fn with_proxy(proxy: WINHTTP_ACCESS_TYPE) -> Result<Self, Failure> {
         let agent = HSTRING::from(format!("LuminaPro/{APP_VERSION}"));
+        // SAFETY: `agent` is a valid NUL-terminated UTF-16 `HSTRING`; null proxy strings are permitted.
         let session = Handle::new(unsafe {
             WinHttpOpen(
                 &agent,
@@ -289,9 +294,11 @@ impl Client {
         let host = HSTRING::from(request.host);
         let local = local_port.is_some();
         let port = local_port.unwrap_or(443);
+        // SAFETY: `self.0` is a valid WinHTTP session handle and `host` is a valid `HSTRING`.
         let connection = Handle::new(unsafe { WinHttpConnect(self.0.raw(), &host, port, 0) })?;
         let path = HSTRING::from(request.path);
         let flags = if local { WINHTTP_FLAG_REFRESH } else { WINHTTP_FLAG_SECURE | WINHTTP_FLAG_REFRESH };
+        // SAFETY: `connection` is a live connect handle; `verb` and `path` are valid UTF-16 strings.
         let handle = Handle::new(unsafe {
             WinHttpOpenRequest(
                 connection.raw(),
@@ -309,12 +316,11 @@ impl Client {
             WINHTTP_OPTION_DISABLE_FEATURE,
             disabled,
         )?;
-        let timeout = request.timeout.as_millis().min(i32::MAX as u128) as i32;
-        let connect = if local { timeout.min(4000) } else { 4000 };
-        let receive = if local { timeout.min(3500) } else { 3500 };
-        unsafe { WinHttpSetTimeouts(handle.raw(), 3000, connect, timeout, receive) }
+        let (resolve, connect, send, receive) = winhttp_timeouts_ms(request.timeout, local);
+        // SAFETY: `handle` is a live WinHTTP request handle.
+        unsafe { WinHttpSetTimeouts(handle.raw(), resolve, connect, send, receive) }
             .map_err(Failure::from_windows)?;
-        handle.option(WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT, timeout as u32)?;
+        handle.option(WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT, send as u32)?;
 
         let mut header_text = String::from(if local && request.upload.is_some() {
             "Cache-Control: no-cache, no-store\r\nContent-Type: application/json\r\n"
@@ -331,12 +337,14 @@ impl Client {
         let sent = u32::try_from(upload.len()).map_err(|_| Failure::InvalidResponse)?;
         let pointer = (!upload.is_empty()).then(|| upload.as_ptr().cast());
         let start = Instant::now();
+        // SAFETY: `handle` is live and both `headers` and `upload` (length `sent`) stay alive for the call.
         unsafe { WinHttpSendRequest(handle.raw(), Some(&headers), pointer, sent, sent, 0) }
             .map_err(|error| cancel_or(cancel, Failure::from_windows(error)))?;
         check_cancel(cancel)?;
         if start.elapsed() >= request.timeout {
             return Err(Failure::Timeout);
         }
+        // SAFETY: `handle` is live and `WinHttpSendRequest` succeeded; reserved pointer must be null.
         unsafe { WinHttpReceiveResponse(handle.raw(), null_mut()) }
             .map_err(|error| cancel_or(cancel, Failure::from_windows(error)))?;
         let headers_at = start.elapsed();
@@ -355,7 +363,12 @@ impl Client {
             return Err(Failure::InvalidResponse);
         }
         let content_type = handle.content_type()?;
-        let mut body = Vec::new();
+        let initial_cap = if request.collect {
+            content_length.map_or(0, |len| len.min(request.limit).min(64 * 1024))
+        } else {
+            0
+        };
+        let mut body = Vec::with_capacity(initial_cap);
         let mut bytes = 0usize;
         let mut buf = [0u8; 16 * 1024];
         let timed_out = loop {
@@ -367,6 +380,7 @@ impl Client {
                 .len()
                 .min(request.limit.saturating_sub(bytes).saturating_add(1));
             let mut count = 0;
+            // SAFETY: `size <= buf.len()` so `buf` has sufficient writable capacity for `WinHttpReadData`.
             let read = unsafe {
                 WinHttpReadData(
                     handle.raw(),
@@ -418,4 +432,32 @@ fn check_cancel(cancel: &AtomicBool) -> Result<(), Failure> {
 
 fn cancel_or(cancel: &AtomicBool, error: Failure) -> Failure {
     check_cancel(cancel).err().unwrap_or(error)
+}
+
+/// Computes `(resolve_ms, connect_ms, send_ms, receive_ms)` for `WinHttpSetTimeouts`,
+/// clamping every value to at least `1` ms so WinHTTP never interprets `0` as infinite.
+fn winhttp_timeouts_ms(timeout: Duration, local: bool) -> (i32, i32, i32, i32) {
+    let total = timeout.as_millis().clamp(1, i32::MAX as u128) as i32;
+    let resolve = if local { total.min(3000) } else { 3000 };
+    let connect = if local { total.min(4000) } else { 4000 };
+    let receive = if local { total.min(3500) } else { 3500 };
+    (resolve, connect, total, receive)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn winhttp_timeouts_never_pass_zero_and_bound_local_resolve() {
+        assert_eq!(winhttp_timeouts_ms(Duration::ZERO, true), (1, 1, 1, 1));
+        assert_eq!(
+            winhttp_timeouts_ms(Duration::from_millis(850), true),
+            (850, 850, 850, 850)
+        );
+        assert_eq!(
+            winhttp_timeouts_ms(Duration::from_secs(12), false),
+            (3000, 4000, 12_000, 3500)
+        );
+    }
 }

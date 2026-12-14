@@ -13,8 +13,9 @@ use egui::{
 
 use crate::cleaner;
 use crate::types::{
-    format_bytes, CategoryCleanStatus, CleanCategory, CleanCategoryDetails, CleanExecutionResult,
-    CleanGroup, CleanPhase, CleanRunProgress, CleanSafetyTier, CleanScanProgress, CleanScanReport,
+    format_bytes, AdvisoryHogKind, AdvisorySpaceHog, CategoryCleanStatus, CategoryItemDetail,
+    CategoryItemInspection, CleanCategory, CleanCategoryDetails, CleanExecutionResult, CleanGroup,
+    CleanPhase, CleanRunProgress, CleanSafetyTier, CleanScanProgress, CleanScanReport,
     CleanerError, DetailedCleanResult, DriveInfo, OneClickCleanResult, OneClickOptions,
     SkippedItemReason,
 };
@@ -90,6 +91,17 @@ struct RecycleSampleJob {
     rx: Receiver<Result<(), CleanerError>>,
 }
 
+struct CategoryInspectJob {
+    category_id: String,
+    cancel: Arc<AtomicBool>,
+    rx: Receiver<CategoryItemInspection>,
+}
+
+struct AdvisoryHogsJob {
+    cancel: Arc<AtomicBool>,
+    rx: Receiver<Vec<AdvisorySpaceHog>>,
+}
+
 struct CleanReportBanner {
     result: CleanExecutionResult,
     detailed: Option<DetailedCleanResult>,
@@ -126,6 +138,14 @@ impl AutoSelectMode {
         (Self::TemporaryFiles, "Temporary files", "Select available user and Windows temporary-file categories after Analyze."),
         (Self::AllAvailable, "All available", "Select all available categories after Analyze, including offline content and the Recycle Bin."),
     ];
+
+    fn display(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Manual => (Self::ALL[0].1, Self::ALL[0].2),
+            Self::TemporaryFiles => (Self::ALL[1].1, Self::ALL[1].2),
+            Self::AllAvailable => (Self::ALL[2].1, Self::ALL[2].2),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -192,6 +212,15 @@ pub struct CleanerTab {
     junk_scan_job: Option<JunkScanJob>,
     clean_job: Option<CleanRunJob>,
     recycle_sample_job: Option<RecycleSampleJob>,
+    item_inspect_job: Option<CategoryInspectJob>,
+    inspected_items: HashMap<String, CategoryItemInspection>,
+    inspect_generation: u64,
+    inspect_search: HashMap<String, String>,
+    inspect_sort_by_age: bool,
+    inspect_filter_cache: HashMap<String, (u64, String, bool, Vec<usize>)>,
+    advisory_job: Option<AdvisoryHogsJob>,
+    advisory_hogs: Vec<AdvisorySpaceHog>,
+    advisory_expanded: bool,
     next_auto_clean: Option<Instant>,
     confirming_clean: bool,
     confirm_single_clean_id: Option<String>,
@@ -205,14 +234,8 @@ pub struct CleanerTab {
     // Frame-loop caches (avoid per-frame Vec<CleanCategory> cloning and volume recomputation)
     categories_generation: u64,
     selection_generation: u64,
-    cached_filter_key: (
-        u64,
-        usize,
-        CleanupScope,
-        Option<CleanSafetyTier>,
-        String,
-        bool,
-    ),
+    cached_filter_key: (u64, usize, CleanupScope, Option<CleanSafetyTier>, bool),
+    cached_filter_query: String,
     cached_filtered_indices: Vec<usize>,
     cached_grouped_indices: Vec<(CleanGroup, Vec<usize>)>,
     cached_volume_key: (u64, usize, CleanupScope, u64, usize),
@@ -255,6 +278,15 @@ impl CleanerTab {
             junk_scan_job: None,
             clean_job: None,
             recycle_sample_job: None,
+            item_inspect_job: None,
+            inspected_items: HashMap::new(),
+            inspect_generation: 0,
+            inspect_search: HashMap::new(),
+            inspect_sort_by_age: false,
+            inspect_filter_cache: HashMap::new(),
+            advisory_job: None,
+            advisory_hogs: Vec::new(),
+            advisory_expanded: false,
             next_auto_clean: None,
             confirming_clean: false,
             confirm_single_clean_id: None,
@@ -266,7 +298,8 @@ impl CleanerTab {
             system_volume: cleaner::system_volume(),
             categories_generation: 0,
             selection_generation: 0,
-            cached_filter_key: (0, 0, CleanupScope::All, None, String::new(), false),
+            cached_filter_key: (0, 0, CleanupScope::All, None, false),
+            cached_filter_query: String::new(),
             cached_filtered_indices: Vec::new(),
             cached_grouped_indices: Vec::new(),
             cached_volume_key: (0, 0, CleanupScope::All, 0, 0),
@@ -352,6 +385,7 @@ impl CleanerTab {
             || self.junk_scan_job.is_some()
             || self.clean_job.is_some()
             || self.recycle_sample_job.is_some()
+            || self.item_inspect_job.is_some()
             || self.system_cleanup.busy()
             || (self.project_purge_open && self.project_purge.is_busy())
             || self.wiztree.is_scanning()
@@ -366,6 +400,7 @@ impl CleanerTab {
             CleanerSubView::JunkCleaner if !self.clean_opened && !self.system_cleanup_open => {
                 self.clean_opened = true;
                 self.start_junk_scan(ctx);
+                self.start_advisory_scan(ctx);
             }
             CleanerSubView::DiskExplorer if !self.analysis_opened => {
                 self.analysis_opened = true;
@@ -389,6 +424,7 @@ impl CleanerTab {
             CleanerSubView::JunkCleaner => {
                 if self.clean_job.is_none() && self.junk_scan_job.is_none() {
                     self.start_junk_scan(ctx);
+                    self.start_advisory_scan(ctx);
                 }
             }
             CleanerSubView::DiskExplorer if self.choosing_drive => {}
@@ -667,6 +703,57 @@ impl CleanerTab {
         )))
     }
 
+    fn start_advisory_scan(&mut self, ctx: &Context) {
+        if let Some(prev) = self.advisory_job.take() {
+            prev.cancel.store(true, Ordering::Relaxed);
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancel);
+        let (tx, rx) = mpsc::channel();
+        let repaint_ctx = ctx.clone();
+        if thread::Builder::new()
+            .name("lumina-advisory-hogs".to_owned())
+            .spawn(move || {
+                let hogs = cleaner::scan_advisory_space_hogs(Some(worker_cancel.as_ref()));
+                let _ = tx.send(hogs);
+                repaint_ctx.request_repaint();
+            })
+            .is_ok()
+        {
+            self.advisory_job = Some(AdvisoryHogsJob { cancel, rx });
+        }
+    }
+
+    fn start_category_inspect(&mut self, ctx: &Context, category: CleanCategory) {
+        if let Some(prev) = self.item_inspect_job.take() {
+            prev.cancel.store(true, Ordering::Relaxed);
+        }
+        let category_id = category.id.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancel);
+        let (tx, rx) = mpsc::channel();
+        let repaint_ctx = ctx.clone();
+        if thread::Builder::new()
+            .name("lumina-cat-inspect".to_owned())
+            .spawn(move || {
+                let inspection = cleaner::inspect_category_items(
+                    &category,
+                    Some(2000),
+                    Some(worker_cancel.as_ref()),
+                );
+                let _ = tx.send(inspection);
+                repaint_ctx.request_repaint();
+            })
+            .is_ok()
+        {
+            self.item_inspect_job = Some(CategoryInspectJob {
+                category_id,
+                cancel,
+                rx,
+            });
+        }
+    }
+
     fn selection_edited(&mut self) {
         self.auto_select_mode = AutoSelectMode::Manual;
         self.confirming_clean = false;
@@ -680,10 +767,9 @@ impl CleanerTab {
             self.categories.len(),
             self.cleanup_scope,
             self.safety_tier_filter,
-            self.category_filter.clone(),
             self.hide_empty,
         );
-        if self.cached_filter_key != key {
+        if self.cached_filter_key != key || self.cached_filter_query != self.category_filter {
             let query = self.category_filter.trim().to_ascii_lowercase();
             let filtered: Vec<usize> = self
                 .categories
@@ -711,6 +797,7 @@ impl CleanerTab {
             self.cached_filtered_indices = filtered;
             self.cached_grouped_indices = groups;
             self.cached_filter_key = key;
+            self.cached_filter_query.clone_from(&self.category_filter);
         }
     }
 
@@ -916,6 +1003,8 @@ impl CleanerTab {
                             .fold(0u64, |acc, c| acc.saturating_add(c.size_bytes));
                         self.categories = cats;
                         self.category_details = report.details;
+                        self.inspected_items.clear();
+                        self.inspect_filter_cache.clear();
                         self.categories_generation = self.categories_generation.wrapping_add(1);
                         self.selection_generation = self.selection_generation.wrapping_add(1);
                         if purpose != ScanPurpose::AfterClean {
@@ -1110,6 +1199,44 @@ impl CleanerTab {
                     feedback = Some(CleanerFeedback::Error(
                         "Recycle operation stopped unexpectedly.".into(),
                     ));
+                }
+            }
+        }
+
+        // 3c. Category complete item drill-down inspection
+        if let Some(job) = &self.item_inspect_job {
+            match job.rx.try_recv() {
+                Ok(inspection) => {
+                    let was_cancelled =
+                        inspection.cancelled || job.cancel.load(Ordering::Relaxed);
+                    self.item_inspect_job = None;
+                    if !was_cancelled {
+                        let cat_id = inspection.category_id.clone();
+                        self.inspected_items.insert(cat_id.clone(), inspection);
+                        self.inspect_filter_cache.remove(&cat_id);
+                        self.inspect_generation = self.inspect_generation.wrapping_add(1);
+                    }
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    self.item_inspect_job = None;
+                }
+            }
+        }
+
+        // 3d. Deep Advisory Space Hogs (read-only) discovery
+        if let Some(job) = &self.advisory_job {
+            match job.rx.try_recv() {
+                Ok(hogs) => {
+                    let was_cancelled = job.cancel.load(Ordering::Relaxed);
+                    self.advisory_job = None;
+                    if !was_cancelled {
+                        self.advisory_hogs = hogs;
+                    }
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    self.advisory_job = None;
                 }
             }
         }
@@ -1913,10 +2040,7 @@ impl CleanerTab {
                     }
                 });
 
-                let (_, mode_label, description) = AutoSelectMode::ALL
-                    .iter()
-                    .find(|(mode, _, _)| *mode == self.auto_select_mode)
-                    .expect("each selection mode has a display label");
+                let (mode_label, description) = self.auto_select_mode.display();
                 ui.menu_button(format!("Selection · {mode_label}"), |ui| {
                     for (mode, label, tip) in AutoSelectMode::ALL {
                         if ui
@@ -1951,7 +2075,7 @@ impl CleanerTab {
                     }
                 })
                 .response
-                .on_hover_text(*description);
+                .on_hover_text(description);
             });
         });
     }
@@ -2597,6 +2721,221 @@ impl CleanerTab {
         }
     }
 
+    fn render_advisory_hogs_banner(
+        &mut self,
+        ui: &mut Ui,
+        ctx: &Context,
+    ) -> Option<CleanerFeedback> {
+        if self.advisory_hogs.is_empty() {
+            return None;
+        }
+        let mut feedback: Option<CleanerFeedback> = None;
+        let total_bytes: u64 = self
+            .advisory_hogs
+            .iter()
+            .fold(0u64, |acc, hog| acc.saturating_add(hog.size_bytes));
+        let count = self.advisory_hogs.len();
+        let mut trigger_refresh = false;
+        let mut open_path: Option<PathBuf> = None;
+        let mut copy_path: Option<PathBuf> = None;
+
+        ui.add_space(4.0);
+        Frame::none()
+            .fill(Color32::from_rgba_unmultiplied(
+                theme::ACCENT.r(),
+                theme::ACCENT.g(),
+                theme::ACCENT.b(),
+                18,
+            ))
+            .stroke(Stroke::new(
+                1.0_f32,
+                Color32::from_rgba_unmultiplied(
+                    theme::ACCENT.r(),
+                    theme::ACCENT.g(),
+                    theme::ACCENT.b(),
+                    65,
+                ),
+            ))
+            .rounding(Rounding::same(6.0))
+            .inner_margin(Margin::symmetric(10.0, 6.0))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let chevron = if self.advisory_expanded { "▾" } else { "▸" };
+                    if ui
+                        .selectable_label(
+                            self.advisory_expanded,
+                            RichText::new(format!(
+                                "{chevron} Deep Advisory Space Hogs (Read-Only)"
+                            ))
+                            .size(11.0)
+                            .strong()
+                            .color(theme::ACCENT_LIGHT),
+                        )
+                        .on_hover_text(
+                            "Large Windows system, virtualization, and ML model stores. Strictly read-only — never auto-cleaned.",
+                        )
+                        .clicked()
+                    {
+                        self.advisory_expanded = !self.advisory_expanded;
+                    }
+                    ui.label(
+                        RichText::new(format!(
+                            "{count} {} · {} · Never auto-cleaned",
+                            if count == 1 { "item" } else { "items" },
+                            format_bytes(total_bytes)
+                        ))
+                        .size(10.5)
+                        .color(theme::TEXT_SECONDARY),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let toggle_label = if self.advisory_expanded { "Hide" } else { "Inspect" };
+                        if theme::action_button(
+                            ui,
+                            toggle_label,
+                            Vec2::new(56.0, 19.0),
+                            ActionStyle::AmberSubtle,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            self.advisory_expanded = !self.advisory_expanded;
+                        }
+                        if self.advisory_expanded {
+                            let refreshing = self.advisory_job.is_some();
+                            if theme::action_button(
+                                ui,
+                                if refreshing { "Scanning..." } else { "Refresh" },
+                                Vec2::new(66.0, 19.0),
+                                ActionStyle::Neutral,
+                                !refreshing,
+                            )
+                            .clicked()
+                            {
+                                trigger_refresh = true;
+                            }
+                        }
+                    });
+                });
+
+                if self.advisory_expanded {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(
+                            "Advisory only — these files are managed by Windows, WSL/Docker, or ML runtimes and are never deleted by Lumina.",
+                        )
+                        .size(10.0)
+                        .color(theme::TEXT_MUTED),
+                    );
+                    ui.add_space(4.0);
+                    ScrollArea::vertical()
+                        .id_salt("cleaner-advisory-hogs-scroll")
+                        .max_height(148.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            for hog in &self.advisory_hogs {
+                                Frame::none()
+                                    .fill(theme::SURFACE_ALT)
+                                    .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+                                    .rounding(Rounding::same(5.0))
+                                    .inner_margin(Margin::symmetric(8.0, 5.0))
+                                    .show(ui, |ui| {
+                                        let kind_color = advisory_kind_color(hog.kind);
+                                        let path_text = hog.path.display().to_string();
+                                        let tooltip = format!(
+                                            "{}\n{}\n\n{}",
+                                            hog.name, path_text, hog.guidance
+                                        );
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label(
+                                                RichText::new(hog.kind.label())
+                                                    .size(9.5)
+                                                    .strong()
+                                                    .color(kind_color),
+                                            );
+                                            ui.label(
+                                                RichText::new("· Read-only")
+                                                    .size(9.5)
+                                                    .color(theme::TEXT_MUTED),
+                                            );
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&hog.name)
+                                                        .size(11.0)
+                                                        .strong()
+                                                        .color(theme::TEXT_PRIMARY),
+                                                )
+                                                .truncate(),
+                                            )
+                                            .on_hover_text(&tooltip);
+
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    if theme::action_button(
+                                                        ui,
+                                                        "Open",
+                                                        Vec2::new(40.0, 18.0),
+                                                        ActionStyle::Neutral,
+                                                        true,
+                                                    )
+                                                    .on_hover_text(format!(
+                                                        "Reveal {} in Explorer",
+                                                        path_text
+                                                    ))
+                                                    .clicked()
+                                                    {
+                                                        open_path = Some(hog.path.clone());
+                                                    }
+                                                    if theme::action_button(
+                                                        ui,
+                                                        "Copy",
+                                                        Vec2::new(40.0, 18.0),
+                                                        ActionStyle::Neutral,
+                                                        true,
+                                                    )
+                                                    .on_hover_text(format!(
+                                                        "Copy path: {path_text}"
+                                                    ))
+                                                    .clicked()
+                                                    {
+                                                        copy_path = Some(hog.path.clone());
+                                                    }
+                                                    ui.add_space(4.0);
+                                                    ui.label(
+                                                        RichText::new(format_bytes(hog.size_bytes))
+                                                            .size(11.0)
+                                                            .strong()
+                                                            .color(theme::TEXT_PRIMARY),
+                                                    );
+                                                },
+                                            );
+                                        });
+                                        ui.label(
+                                            RichText::new(&hog.guidance)
+                                                .size(10.0)
+                                                .color(theme::TEXT_SECONDARY),
+                                        );
+                                    });
+                                ui.add_space(3.0);
+                            }
+                        });
+                }
+            });
+
+        if trigger_refresh {
+            self.start_advisory_scan(ctx);
+        }
+        if let Some(path) = open_path {
+            feedback = Some(open_path_feedback(&path));
+        }
+        if let Some(path) = copy_path {
+            let text = path.display().to_string();
+            ctx.copy_text(text.clone());
+            feedback = Some(CleanerFeedback::Info(format!("Copied path: {text}")));
+        }
+        feedback
+    }
+
     fn render_ccleaner_view(&mut self, ui: &mut Ui, ctx: &Context) -> Option<CleanerFeedback> {
         const DETAILS_WIDTH: f32 = 24.0;
         const SIZE_WIDTH: f32 = 75.0;
@@ -2633,6 +2972,9 @@ impl CleanerTab {
                     self.render_clean_filters(ui, busy);
                 }
                 self.render_clean_report(ui);
+                if let Some(adv_fb) = self.render_advisory_hogs_banner(ui, ctx) {
+                    feedback = Some(adv_fb);
+                }
                 ui.separator();
 
                 self.ensure_filter_cache();
@@ -2671,6 +3013,10 @@ impl CleanerTab {
 
                 let list_height = (ui.available_height() - 56.0).max(60.0);
                 let mut open_target: Option<(bool, PathBuf)> = None;
+                let mut copy_item_path: Option<PathBuf> = None;
+                let mut inspect_request: Option<CleanCategory> = None;
+                let mut cancel_inspect = false;
+                let mut hide_inspect_id: Option<String> = None;
                 let mut selection_changed = false;
 
                 ScrollArea::vertical()
@@ -3114,12 +3460,82 @@ impl CleanerTab {
                                                             });
                                                         });
                                                     }
+                                                    let inspecting_this = self
+                                                        .item_inspect_job
+                                                        .as_ref()
+                                                        .is_some_and(|job| job.category_id == cat.id);
+                                                    let has_inspection =
+                                                        self.inspected_items.contains_key(&cat.id);
+
                                                     ui.horizontal_wrapped(|ui| {
-                                                        ui.small(if cat.top_items.is_empty() {
+                                                        ui.small(if has_inspection {
+                                                            "Complete item breakdown".to_owned()
+                                                        } else if cat.top_items.is_empty() {
                                                             "No file preview available".to_owned()
                                                         } else {
                                                             format!("Largest items ({})", cat.top_items.len())
                                                         });
+                                                        if inspecting_this {
+                                                            ui.spinner();
+                                                            if theme::action_button(
+                                                                ui,
+                                                                "Stop",
+                                                                Vec2::new(42.0, 19.0),
+                                                                ActionStyle::Neutral,
+                                                                true,
+                                                            )
+                                                            .clicked()
+                                                            {
+                                                                cancel_inspect = true;
+                                                            }
+                                                        } else if has_inspection {
+                                                            if theme::action_button(
+                                                                ui,
+                                                                "Refresh items",
+                                                                Vec2::new(82.0, 19.0),
+                                                                ActionStyle::Neutral,
+                                                                !busy,
+                                                            )
+                                                            .on_hover_text(
+                                                                "Re-inspect complete item list for this category",
+                                                            )
+                                                            .clicked()
+                                                            {
+                                                                inspect_request = Some(cat.clone());
+                                                            }
+                                                            if theme::action_button(
+                                                                ui,
+                                                                "Summary",
+                                                                Vec2::new(58.0, 19.0),
+                                                                ActionStyle::Neutral,
+                                                                true,
+                                                            )
+                                                            .on_hover_text(
+                                                                "Return to compact top-items preview",
+                                                            )
+                                                            .clicked()
+                                                            {
+                                                                hide_inspect_id =
+                                                                    Some(cat.id.clone());
+                                                            }
+                                                        } else if theme::action_button(
+                                                            ui,
+                                                            "Inspect all items",
+                                                            Vec2::new(98.0, 19.0),
+                                                            ActionStyle::Neutral,
+                                                            !busy
+                                                                && (cat.size_bytes > 0
+                                                                    || cat.file_count > 0
+                                                                    || !cat.paths.is_empty()),
+                                                        )
+                                                        .on_hover_text(format!(
+                                                            "Load complete item breakdown for {} (up to 2,000 items, non-blocking)",
+                                                            cat.name
+                                                        ))
+                                                        .clicked()
+                                                        {
+                                                            inspect_request = Some(cat.clone());
+                                                        }
                                                         // Single-category quick clean with 2-step confirmation
                                                         ui.with_layout(
                                                             Layout::right_to_left(Align::Center),
@@ -3178,131 +3594,265 @@ impl CleanerTab {
                                                         );
                                                     });
 
-                                                    for sample in &cat.top_items {
-                                                        let can_recycle = !cat.is_recycle_bin
-                                                            && !busy
-                                                            && is_safe_to_recycle(&sample.path);
-                                                        ui.allocate_ui_with_layout(
-                                                            Vec2::new(ui.available_width(), 20.0),
-                                                            Layout::left_to_right(Align::Center),
-                                                            |ui| {
-                                                                let (ic_rect, _) = ui
-                                                                    .allocate_exact_size(
-                                                                        Vec2::new(15.0, 15.0),
-                                                                        Sense::hover(),
-                                                                    );
-                                                                if sample.is_dir {
-                                                                    theme::draw_folder_icon(
-                                                                        ui.painter(),
-                                                                        ic_rect.center(),
-                                                                        13.0,
-                                                                        theme::ACCENT_LIGHT,
-                                                                    );
-                                                                } else {
-                                                                    theme::draw_file_icon(
-                                                                        ui.painter(),
-                                                                        ic_rect.center(),
-                                                                        13.0,
-                                                                        theme::AUDIO_ACCENT,
-                                                                    );
-                                                                }
+                                                    if inspecting_this && !has_inspection {
+                                                        ui.label(
+                                                            RichText::new(
+                                                                "Inspecting category items in background…",
+                                                            )
+                                                            .size(10.5)
+                                                            .color(theme::TEXT_MUTED),
+                                                        );
+                                                    }
 
-                                                                let name_w = (ui.available_width() - 198.0).max(0.0);
-                                                                ui.allocate_ui_with_layout(
-                                                                    Vec2::new(name_w, 18.0),
-                                                                    Layout::left_to_right(
-                                                                        Align::Center,
-                                                                    ),
-                                                                    |ui| {
-                                                                        ui.add(
-                                                                            egui::Label::new(
-                                                                                RichText::new(
-                                                                                    &sample.name,
-                                                                                )
-                                                                                .size(11.0)
-                                                                                .color(
-                                                                                    theme::TEXT_SECONDARY,
-                                                                                ),
-                                                                            )
-                                                                            .truncate(),
-                                                                        )
-                                                                        .on_hover_text(
-                                                                            sample
-                                                                                .path
-                                                                                .display()
-                                                                                .to_string(),
-                                                                        );
+                                                    if let Some(insp) =
+                                                        self.inspected_items.get(&cat.id)
+                                                    {
+                                                        let query = self
+                                                            .inspect_search
+                                                            .entry(cat.id.clone())
+                                                            .or_default();
+                                                        ui.horizontal_wrapped(|ui| {
+                                                            let cap_note = if insp.truncated {
+                                                                " · capped"
+                                                            } else {
+                                                                ""
+                                                            };
+                                                            ui.label(
+                                                                RichText::new(format!(
+                                                                    "{} of {} items · {} logical · {} on disk · {} ms{cap_note}",
+                                                                    format_count(insp.items.len() as u64),
+                                                                    format_count(insp.total_items as u64),
+                                                                    format_bytes(insp.total_bytes),
+                                                                    format_bytes(insp.total_allocated_bytes),
+                                                                    insp.duration_ms
+                                                                ))
+                                                                .size(10.0)
+                                                                .color(theme::TEXT_MUTED),
+                                                            );
+                                                            ui.add(
+                                                                TextEdit::singleline(query)
+                                                                    .hint_text("Filter items…")
+                                                                    .desired_width(126.0),
+                                                            );
+                                                            if !query.is_empty()
+                                                                && ui.small_button("×").clicked()
+                                                            {
+                                                                query.clear();
+                                                            }
+                                                            let sort_label =
+                                                                if self.inspect_sort_by_age {
+                                                                    "Sort: Oldest"
+                                                                } else {
+                                                                    "Sort: Largest"
+                                                                };
+                                                            if theme::action_button(
+                                                                ui,
+                                                                sort_label,
+                                                                Vec2::new(78.0, 18.0),
+                                                                ActionStyle::Neutral,
+                                                                true,
+                                                            )
+                                                            .on_hover_text(
+                                                                "Toggle item ordering between largest size and oldest age",
+                                                            )
+                                                            .clicked()
+                                                            {
+                                                                self.inspect_sort_by_age =
+                                                                    !self.inspect_sort_by_age;
+                                                            }
+                                                        });
+                                                        if let Some(note) = &insp.note {
+                                                            ui.label(
+                                                                RichText::new(note)
+                                                                    .size(10.0)
+                                                                    .color(theme::TEXT_SECONDARY),
+                                                            );
+                                                        }
+
+                                                        let indices = ensure_inspect_indices(
+                                                            &mut self.inspect_filter_cache,
+                                                            &cat.id,
+                                                            self.inspect_generation,
+                                                            query.as_str(),
+                                                            self.inspect_sort_by_age,
+                                                            &insp.items,
+                                                        );
+
+                                                        if indices.is_empty() {
+                                                            ui.label(
+                                                                RichText::new(if query.trim().is_empty() {
+                                                                    "No files or folders found in this category."
+                                                                } else {
+                                                                    "No inspected items match your filter."
+                                                                })
+                                                                .size(10.5)
+                                                                .color(theme::TEXT_MUTED),
+                                                            );
+                                                        } else {
+                                                            ScrollArea::vertical()
+                                                                .id_salt((
+                                                                    "cat_inspect_rows",
+                                                                    &cat.id,
+                                                                ))
+                                                                .max_height(176.0)
+                                                                .auto_shrink([false, true])
+                                                                .show_rows(
+                                                                    ui,
+                                                                    20.0,
+                                                                    indices.len(),
+                                                                    |ui, row_range| {
+                                                                        for row_idx in row_range {
+                                                                            let Some(&item_idx) =
+                                                                                indices.get(row_idx)
+                                                                            else {
+                                                                                continue;
+                                                                            };
+                                                                            let Some(item) =
+                                                                                insp.items
+                                                                                    .get(item_idx)
+                                                                            else {
+                                                                                continue;
+                                                                            };
+                                                                            render_inspected_item_row(
+                                                                                ui,
+                                                                                item,
+                                                                                cat.is_recycle_bin,
+                                                                                busy,
+                                                                                &mut recycle_sample_path,
+                                                                                &mut open_target,
+                                                                                &mut copy_item_path,
+                                                                            );
+                                                                        }
                                                                     },
                                                                 );
+                                                        }
+                                                    } else {
+                                                        for sample in &cat.top_items {
+                                                            let can_recycle = !cat.is_recycle_bin
+                                                                && !busy
+                                                                && is_safe_to_recycle(&sample.path);
+                                                            ui.allocate_ui_with_layout(
+                                                                Vec2::new(ui.available_width(), 20.0),
+                                                                Layout::left_to_right(Align::Center),
+                                                                |ui| {
+                                                                    let (ic_rect, _) = ui
+                                                                        .allocate_exact_size(
+                                                                            Vec2::new(15.0, 15.0),
+                                                                            Sense::hover(),
+                                                                        );
+                                                                    if sample.is_dir {
+                                                                        theme::draw_folder_icon(
+                                                                            ui.painter(),
+                                                                            ic_rect.center(),
+                                                                            13.0,
+                                                                            theme::ACCENT_LIGHT,
+                                                                        );
+                                                                    } else {
+                                                                        theme::draw_file_icon(
+                                                                            ui.painter(),
+                                                                            ic_rect.center(),
+                                                                            13.0,
+                                                                            theme::AUDIO_ACCENT,
+                                                                        );
+                                                                    }
 
-                                                                ui.with_layout(
-                                                                    Layout::right_to_left(
-                                                                        Align::Center,
-                                                                    ),
-                                                                    |ui| {
-                                                                        if can_recycle {
+                                                                    let name_w = (ui.available_width() - 198.0).max(0.0);
+                                                                    ui.allocate_ui_with_layout(
+                                                                        Vec2::new(name_w, 18.0),
+                                                                        Layout::left_to_right(
+                                                                            Align::Center,
+                                                                        ),
+                                                                        |ui| {
+                                                                            ui.add(
+                                                                                egui::Label::new(
+                                                                                    RichText::new(
+                                                                                        &sample.name,
+                                                                                    )
+                                                                                    .size(11.0)
+                                                                                    .color(
+                                                                                        theme::TEXT_SECONDARY,
+                                                                                    ),
+                                                                                )
+                                                                                .truncate(),
+                                                                            )
+                                                                            .on_hover_text(
+                                                                                sample
+                                                                                    .path
+                                                                                    .display()
+                                                                                    .to_string(),
+                                                                            );
+                                                                        },
+                                                                    );
+
+                                                                    ui.with_layout(
+                                                                        Layout::right_to_left(
+                                                                            Align::Center,
+                                                                        ),
+                                                                        |ui| {
+                                                                            if can_recycle {
+                                                                                if theme::action_button(
+                                                                                    ui,
+                                                                                    "Recycle",
+                                                                                    Vec2::new(
+                                                                                        52.0, 18.0,
+                                                                                    ),
+                                                                                    ActionStyle::AmberSubtle,
+                                                                                    true,
+                                                                                )
+                                                                                .on_hover_text(format!(
+                                                                                    "Move {} to Windows Recycle Bin",
+                                                                                    sample.path.display()
+                                                                                ))
+                                                                                .clicked()
+                                                                                {
+                                                                                    recycle_sample_path =
+                                                                                        Some(
+                                                                                            sample
+                                                                                                .path
+                                                                                                .clone(),
+                                                                                        );
+                                                                                }
+                                                                            } else {
+                                                                                ui.allocate_space(Vec2::new(52.0, 18.0));
+                                                                            }
+
                                                                             if theme::action_button(
                                                                                 ui,
-                                                                                "Recycle",
-                                                                                Vec2::new(
-                                                                                    52.0, 18.0,
-                                                                                ),
-                                                                                ActionStyle::AmberSubtle,
+                                                                                "Open",
+                                                                                Vec2::new(40.0, 18.0),
+                                                                                ActionStyle::Neutral,
                                                                                 true,
                                                                             )
                                                                             .on_hover_text(format!(
-                                                                                "Move {} to Windows Recycle Bin",
+                                                                                "Reveal {} in Explorer",
                                                                                 sample.path.display()
                                                                             ))
                                                                             .clicked()
                                                                             {
-                                                                                recycle_sample_path =
-                                                                                    Some(
-                                                                                        sample
-                                                                                            .path
-                                                                                            .clone(),
-                                                                                    );
+                                                                                open_target = Some((
+                                                                                    cat.is_recycle_bin,
+                                                                                    sample.path.clone(),
+                                                                                ));
                                                                             }
-                                                                        } else {
-                                                                            ui.allocate_space(Vec2::new(52.0, 18.0));
-                                                                        }
 
-                                                                        if theme::action_button(
-                                                                            ui,
-                                                                            "Open",
-                                                                            Vec2::new(40.0, 18.0),
-                                                                            ActionStyle::Neutral,
-                                                                            true,
-                                                                        )
-                                                                        .on_hover_text(format!(
-                                                                            "Reveal {} in Explorer",
-                                                                            sample.path.display()
-                                                                        ))
-                                                                        .clicked()
-                                                                        {
-                                                                            open_target = Some((
-                                                                                cat.is_recycle_bin,
-                                                                                sample.path.clone(),
-                                                                            ));
-                                                                        }
-
-                                                                        ui.add_space(6.0);
-                                                                        ui.label(
-                                                                            RichText::new(
-                                                                                format_bytes(
-                                                                                    sample
-                                                                                        .size_bytes,
+                                                                            ui.add_space(6.0);
+                                                                            ui.label(
+                                                                                RichText::new(
+                                                                                    format_bytes(
+                                                                                        sample
+                                                                                            .size_bytes,
+                                                                                    ),
+                                                                                )
+                                                                                .size(11.0)
+                                                                                .color(
+                                                                                    theme::TEXT_PRIMARY,
                                                                                 ),
-                                                                            )
-                                                                            .size(11.0)
-                                                                            .color(
-                                                                                theme::TEXT_PRIMARY,
-                                                                            ),
-                                                                        );
-                                                                    },
-                                                                );
-                                                            },
-                                                        );
+                                                                            );
+                                                                        },
+                                                                    );
+                                                                },
+                                                            );
+                                                        }
                                                     }
                                                 });
                                         }
@@ -3313,6 +3863,24 @@ impl CleanerTab {
 
                 if selection_changed {
                     self.selection_edited();
+                }
+
+                if cancel_inspect {
+                    if let Some(prev) = self.item_inspect_job.take() {
+                        prev.cancel.store(true, Ordering::Relaxed);
+                    }
+                }
+                if let Some(cat_id) = hide_inspect_id {
+                    self.inspected_items.remove(&cat_id);
+                    self.inspect_filter_cache.remove(&cat_id);
+                }
+                if let Some(cat) = inspect_request {
+                    self.start_category_inspect(ctx, cat);
+                }
+                if let Some(path) = copy_item_path {
+                    let text = path.display().to_string();
+                    ctx.copy_text(text.clone());
+                    feedback = Some(CleanerFeedback::Info(format!("Copied path: {text}")));
                 }
 
                 if let Some((is_recycle, path)) = open_target {
@@ -3701,6 +4269,216 @@ fn format_count(n: u64) -> String {
         out.push(b as char);
     }
     out
+}
+
+fn advisory_kind_color(kind: AdvisoryHogKind) -> Color32 {
+    match kind {
+        AdvisoryHogKind::WindowsSystemFile | AdvisoryHogKind::WindowsUpgradeBackup => {
+            theme::ACCENT_LIGHT
+        }
+        AdvisoryHogKind::WslVirtualDisk
+        | AdvisoryHogKind::DockerVirtualDisk
+        | AdvisoryHogKind::AndroidEmulatorImage => theme::AUDIO_ACCENT_LIGHT,
+        AdvisoryHogKind::MlModelStore => theme::CLEANER_ACCENT_LIGHT,
+    }
+}
+
+fn format_age_short(days: u64) -> String {
+    if days == 0 {
+        "<1d".to_owned()
+    } else if days >= 365 {
+        format!("{}y", days / 365)
+    } else {
+        format!("{days}d")
+    }
+}
+
+fn ensure_inspect_indices<'a>(
+    cache: &'a mut HashMap<String, (u64, String, bool, Vec<usize>)>,
+    cat_id: &str,
+    generation: u64,
+    query: &str,
+    sort_by_age: bool,
+    items: &[CategoryItemDetail],
+) -> &'a [usize] {
+    let needs_rebuild = cache.get(cat_id).is_none_or(
+        |(cached_gen, cached_q, cached_sort, _)| {
+            *cached_gen != generation || cached_q != query || *cached_sort != sort_by_age
+        },
+    );
+    if needs_rebuild {
+        let needle = query.trim().to_ascii_lowercase();
+        let mut indices: Vec<usize> = items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| {
+                needle.is_empty()
+                    || item.name.to_ascii_lowercase().contains(&needle)
+                    || item
+                        .path
+                        .to_string_lossy()
+                        .to_ascii_lowercase()
+                        .contains(&needle)
+            })
+            .map(|(idx, _)| idx)
+            .collect();
+        if sort_by_age {
+            indices.sort_by(|&a, &b| {
+                items[b]
+                    .age_days
+                    .cmp(&items[a].age_days)
+                    .then_with(|| items[b].size_bytes.cmp(&items[a].size_bytes))
+            });
+        } else {
+            indices.sort_by(|&a, &b| {
+                items[b]
+                    .size_bytes
+                    .cmp(&items[a].size_bytes)
+                    .then_with(|| items[a].name.cmp(&items[b].name))
+            });
+        }
+        cache.insert(
+            cat_id.to_owned(),
+            (generation, query.to_owned(), sort_by_age, indices),
+        );
+    }
+    cache
+        .get(cat_id)
+        .map(|entry| entry.3.as_slice())
+        .unwrap_or(&[])
+}
+
+fn render_inspected_item_row(
+    ui: &mut Ui,
+    item: &CategoryItemDetail,
+    is_recycle_bin: bool,
+    busy: bool,
+    recycle_sample_path: &mut Option<PathBuf>,
+    open_target: &mut Option<(bool, PathBuf)>,
+    copy_item_path: &mut Option<PathBuf>,
+) {
+    let can_recycle = !is_recycle_bin && !busy && is_safe_to_recycle(&item.path);
+    ui.allocate_ui_with_layout(
+        Vec2::new(ui.available_width(), 20.0),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            let (ic_rect, _) = ui.allocate_exact_size(Vec2::new(15.0, 15.0), Sense::hover());
+            if item.is_dir {
+                theme::draw_folder_icon(
+                    ui.painter(),
+                    ic_rect.center(),
+                    13.0,
+                    theme::ACCENT_LIGHT,
+                );
+            } else {
+                theme::draw_file_icon(
+                    ui.painter(),
+                    ic_rect.center(),
+                    13.0,
+                    theme::AUDIO_ACCENT,
+                );
+            }
+
+            let name_w = (ui.available_width() - 270.0).max(40.0);
+            let mut tooltip = format!(
+                "{}\nLogical: {} · On disk: {} · Age: {}d",
+                item.path.display(),
+                format_bytes(item.size_bytes),
+                format_bytes(item.allocated_bytes),
+                item.age_days,
+            );
+            if item.is_dir && item.file_count > 0 {
+                tooltip.push_str(&format!(" · {} files", format_count(item.file_count)));
+            }
+            if let Some(note) = &item.safety_note {
+                tooltip.push_str(&format!("\nNote: {note}"));
+            }
+            ui.allocate_ui_with_layout(
+                Vec2::new(name_w, 18.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&item.name)
+                                .size(11.0)
+                                .color(theme::TEXT_SECONDARY),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(&tooltip);
+                },
+            );
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if can_recycle {
+                    if theme::action_button(
+                        ui,
+                        "Recycle",
+                        Vec2::new(50.0, 18.0),
+                        ActionStyle::AmberSubtle,
+                        true,
+                    )
+                    .on_hover_text(format!(
+                        "Move {} to Windows Recycle Bin",
+                        item.path.display()
+                    ))
+                    .clicked()
+                    {
+                        *recycle_sample_path = Some(item.path.clone());
+                    }
+                } else {
+                    ui.allocate_space(Vec2::new(50.0, 18.0));
+                }
+
+                if theme::action_button(
+                    ui,
+                    "Open",
+                    Vec2::new(38.0, 18.0),
+                    ActionStyle::Neutral,
+                    true,
+                )
+                .on_hover_text(format!("Reveal {} in Explorer", item.path.display()))
+                .clicked()
+                {
+                    *open_target = Some((is_recycle_bin, item.path.clone()));
+                }
+
+                if theme::action_button(
+                    ui,
+                    "Copy",
+                    Vec2::new(38.0, 18.0),
+                    ActionStyle::Neutral,
+                    true,
+                )
+                .on_hover_text(format!("Copy path: {}", item.path.display()))
+                .clicked()
+                {
+                    *copy_item_path = Some(item.path.clone());
+                }
+
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format_age_short(item.age_days))
+                        .size(10.0)
+                        .color(theme::TEXT_MUTED),
+                )
+                .on_hover_text(format!("Modified {} days ago", item.age_days));
+
+                ui.add_space(4.0);
+                let size_lbl = ui.label(
+                    RichText::new(format_bytes(item.size_bytes))
+                        .size(11.0)
+                        .color(theme::TEXT_PRIMARY),
+                );
+                if item.allocated_bytes != item.size_bytes && item.allocated_bytes > 0 {
+                    size_lbl.on_hover_text(format!(
+                        "On disk: {}",
+                        format_bytes(item.allocated_bytes)
+                    ));
+                }
+            });
+        },
+    );
 }
 
 fn safety_tier_colors(tier: CleanSafetyTier) -> (Color32, Color32, Color32) {
@@ -4466,6 +5244,121 @@ mod tests {
                     .iter()
                     .any(|t| t.contains("Chrome · Default · Cache")),
                 "missing expanded target detail at {width}"
+            );
+        }
+    }
+
+    #[test]
+    fn category_drill_down_and_advisory_hogs_render_without_overflow() {
+        let mut tab = CleanerTab::new();
+        tab.has_scanned_once = true;
+        let mut cat = sample_cat("browser-cache", CleanGroup::BrowsersApps, 20_480, 45, false);
+        cat.name = "Browser Caches".to_owned();
+        tab.categories = vec![cat];
+        tab.expanded_categories.insert("browser-cache".to_owned());
+        tab.inspected_items.insert(
+            "browser-cache".to_owned(),
+            CategoryItemInspection {
+                category_id: "browser-cache".to_owned(),
+                category_name: "Browser Caches".to_owned(),
+                items: vec![
+                    CategoryItemDetail {
+                        name: "f_0001a2_large_cache_blob.bin".to_owned(),
+                        path: PathBuf::from(r"C:\Users\Demo\Chrome\Cache\f_0001a2_large_cache_blob.bin"),
+                        size_bytes: 12_288,
+                        allocated_bytes: 16_384,
+                        file_count: 1,
+                        is_dir: false,
+                        modified_unix: 1_700_000_000,
+                        age_days: 14,
+                        safety_note: Some("Safe to delete; rebuilt automatically".to_owned()),
+                    },
+                    CategoryItemDetail {
+                        name: "ShaderCache".to_owned(),
+                        path: PathBuf::from(r"C:\Users\Demo\Chrome\Cache\ShaderCache"),
+                        size_bytes: 8_192,
+                        allocated_bytes: 8_192,
+                        file_count: 12,
+                        is_dir: true,
+                        modified_unix: 1_695_000_000,
+                        age_days: 45,
+                        safety_note: None,
+                    },
+                ],
+                total_items: 2,
+                total_bytes: 20_480,
+                total_allocated_bytes: 24_576,
+                truncated: false,
+                cancelled: false,
+                duration_ms: 9,
+                note: None,
+            },
+        );
+        tab.advisory_hogs = vec![
+            AdvisorySpaceHog {
+                kind: AdvisoryHogKind::WindowsSystemFile,
+                name: "hiberfil.sys".to_owned(),
+                path: PathBuf::from(r"C:\hiberfil.sys"),
+                size_bytes: 12 * 1024 * 1024 * 1024,
+                is_dir: false,
+                guidance: "Windows hibernation file. Disable via `powercfg /h off` in an elevated prompt if unused.".to_owned(),
+            },
+            AdvisorySpaceHog {
+                kind: AdvisoryHogKind::WslVirtualDisk,
+                name: "ext4.vhdx (Ubuntu)".to_owned(),
+                path: PathBuf::from(r"C:\Users\Demo\AppData\Local\Packages\Ubuntu\LocalState\ext4.vhdx"),
+                size_bytes: 18 * 1024 * 1024 * 1024,
+                is_dir: false,
+                guidance: "WSL2 virtual disk. Compact with `wsl --shutdown` and `Optimize-VHD`.".to_owned(),
+            },
+        ];
+        tab.advisory_expanded = true;
+
+        let ctx = Context::default();
+        theme::apply_theme(&ctx);
+        for (width, height) in [(720.0, 720.0), (960.0, 760.0)] {
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        Pos2::ZERO,
+                        Vec2::new(width, height),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let available = ui.available_width();
+                        tab.render_ccleaner_view(ui, ctx);
+                        assert!(
+                            ui.min_rect().width() <= available + 1.0,
+                            "drill-down/advisory cleaner overflowed at {width}"
+                        );
+                    });
+                },
+            );
+            let texts: Vec<&str> = output
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text()),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                texts.iter().any(|t| t.contains("Deep Advisory Space Hogs")),
+                "missing Deep Advisory banner at {width}"
+            );
+            assert!(
+                texts.iter().any(|t| t.contains("hiberfil.sys")),
+                "missing advisory hog entry at {width}"
+            );
+            assert!(
+                texts.iter().any(|t| t.contains("Complete item breakdown")),
+                "missing complete item breakdown heading at {width}"
+            );
+            assert!(
+                texts.iter().any(|t| t.contains("f_0001a2_large_cache_blob.bin")),
+                "missing inspected item row at {width}"
             );
         }
     }

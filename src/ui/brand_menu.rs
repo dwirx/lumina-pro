@@ -22,6 +22,7 @@ use egui::{
     Vec2,
 };
 
+use crate::backend::background;
 use crate::backend::tools::{
     self, AiCleanSummary, AiToolTarget, CheckSeverity, DoctorAction, DoctorReport, UpdateCheckResult,
     APP_VERSION, RELEASES_URL,
@@ -38,6 +39,10 @@ pub enum BrandMenuEvent {
     StartCleanScreen,
     ToggleFloatingBar,
     OpenNetwork,
+    MinimizeToTray,
+    QuitApp,
+    SetRunInBackground(bool),
+    SetStartMinimized(bool),
     DoctorAction(DoctorAction),
     ToastInfo(String),
     ToastSuccess(String),
@@ -67,16 +72,20 @@ enum MenuIcon {
     Updates,
     WhatsNew,
     About,
+    Background,
+    MinimizeToTray,
+    Quit,
 }
 
 pub struct BrandMenuState {
     pub menu_open: bool,
     active_modal: Option<ActiveModal>,
 
-    // Live system toggles
+    // Live system toggles (refreshed lazily on menu/Settings open to keep cold startup instant)
     pub desktop_icons_hidden: bool,
     pub launch_at_startup: bool,
     pub external_sync_enabled: bool,
+    is_elevated: bool,
 
     // AI Tool Cleanup state
     ai_targets: Vec<AiToolTarget>,
@@ -113,9 +122,10 @@ impl BrandMenuState {
         Self {
             menu_open: false,
             active_modal: None,
-            desktop_icons_hidden: tools::is_desktop_icons_hidden(),
-            launch_at_startup: tools::is_launch_at_startup(),
+            desktop_icons_hidden: false,
+            launch_at_startup: false,
             external_sync_enabled: true,
+            is_elevated: crate::cleaner::is_elevated(),
             ai_targets: Vec::new(),
             ai_selected: HashSet::new(),
             ai_expanded: HashSet::new(),
@@ -286,12 +296,18 @@ impl BrandMenuState {
     }
 
     /// Renders the floating brand dropdown menu (if open) and any active utility modal.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "top-level menu renderer forwards live system toggles and background settings"
+    )]
     pub fn show(
         &mut self,
         ctx: &Context,
         brand_rect: Rect,
         keep_screen_on: bool,
         floating_bar_open: bool,
+        run_in_background: bool,
+        start_minimized: bool,
         monitors: &[MonitorInfo],
         audio: Option<&AudioInfo>,
     ) -> Vec<BrandMenuEvent> {
@@ -304,6 +320,7 @@ impl BrandMenuState {
                 brand_rect,
                 keep_screen_on,
                 floating_bar_open,
+                run_in_background,
                 monitors,
                 audio,
                 &mut events,
@@ -316,6 +333,8 @@ impl BrandMenuState {
                 modal,
                 keep_screen_on,
                 floating_bar_open,
+                run_in_background,
+                start_minimized,
                 monitors,
                 audio,
                 &mut events,
@@ -325,13 +344,17 @@ impl BrandMenuState {
         events
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "dropdown renderer receives current monitor, audio, and toggle snapshots directly"
+    )]
     fn render_dropdown(
         &mut self,
         ctx: &Context,
         brand_rect: Rect,
         keep_screen_on: bool,
         floating_bar_open: bool,
+        run_in_background: bool,
         monitors: &[MonitorInfo],
         audio: Option<&AudioInfo>,
         events: &mut Vec<BrandMenuEvent>,
@@ -366,7 +389,7 @@ impl BrandMenuState {
 
                         // 1. Settings
                         if menu_row(ui, MenuIcon::Settings, "Settings", false, None) {
-                            self.launch_at_startup = tools::is_launch_at_startup();
+                            self.launch_at_startup = background::is_auto_start_enabled();
                             self.desktop_icons_hidden = tools::is_desktop_icons_hidden();
                             self.active_modal = Some(ActiveModal::Settings);
                             close_menu = true;
@@ -477,6 +500,34 @@ impl BrandMenuState {
                             self.active_modal = Some(ActiveModal::About);
                             close_menu = true;
                         }
+
+                        ui.add_space(2.0);
+                        ui.separator();
+                        ui.add_space(2.0);
+
+                        // 12. Run in Background quick toggle (ON / OFF)
+                        if menu_row(
+                            ui,
+                            MenuIcon::Background,
+                            "Run in Background",
+                            run_in_background,
+                            Some(if run_in_background { "ON" } else { "OFF" }),
+                        ) {
+                            events.push(BrandMenuEvent::SetRunInBackground(!run_in_background));
+                            close_menu = true;
+                        }
+
+                        // 13. Minimize to Tray
+                        if menu_row(ui, MenuIcon::MinimizeToTray, "Minimize to Tray", false, None) {
+                            events.push(BrandMenuEvent::MinimizeToTray);
+                            close_menu = true;
+                        }
+
+                        // 14. Quit Lumina Pro
+                        if menu_row(ui, MenuIcon::Quit, "Quit Lumina Pro", false, None) {
+                            events.push(BrandMenuEvent::QuitApp);
+                            close_menu = true;
+                        }
                     });
             });
 
@@ -493,13 +544,18 @@ impl BrandMenuState {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "modal renderer receives active modal state, background preferences, and live hardware snapshots directly"
+    )]
     fn render_modal(
         &mut self,
         ctx: &Context,
         modal: ActiveModal,
         keep_screen_on: bool,
         floating_bar_open: bool,
+        run_in_background: bool,
+        start_minimized: bool,
         monitors: &[MonitorInfo],
         audio: Option<&AudioInfo>,
         events: &mut Vec<BrandMenuEvent>,
@@ -510,7 +566,7 @@ impl BrandMenuState {
         }
 
         let (title, width) = match modal {
-            ActiveModal::Settings => ("Settings", 460.0),
+            ActiveModal::Settings => ("Settings", 480.0),
             ActiveModal::AiToolCleanup => ("AI Tool Cleanup", 680.0),
             ActiveModal::Doctor => ("System Doctor", 540.0),
             ActiveModal::CheckUpdates => ("Check for Updates", 450.0),
@@ -541,7 +597,14 @@ impl BrandMenuState {
             )
             .show(ctx, |ui| match modal {
                 ActiveModal::Settings => {
-                    self.render_settings_modal(ui, keep_screen_on, floating_bar_open, events);
+                    self.render_settings_modal(
+                        ui,
+                        keep_screen_on,
+                        floating_bar_open,
+                        run_in_background,
+                        start_minimized,
+                        events,
+                    );
                 }
                 ActiveModal::AiToolCleanup => {
                     self.render_ai_cleanup_modal(ui, ctx, events);
@@ -574,41 +637,100 @@ impl BrandMenuState {
         ui: &mut Ui,
         keep_screen_on: bool,
         floating_bar_open: bool,
+        run_in_background: bool,
+        start_minimized: bool,
         events: &mut Vec<BrandMenuEvent>,
     ) {
-        ui.spacing_mut().item_spacing.y = 10.0;
+        ui.spacing_mut().item_spacing.y = 8.0;
         ui.label(
-            RichText::new("Configure Lumina Pro behavior and quick system toggles.")
+            RichText::new("Configure background behavior, startup, and quick system toggles.")
                 .size(12.0)
                 .color(theme::TEXT_SECONDARY),
         );
 
-        setting_row(
-            ui,
-            "Launch at Windows Startup",
-            "Automatically start Lumina Pro when you sign in to Windows",
-            |ui| {
-                let mut val = self.launch_at_startup;
-                if theme::toggle_switch(ui, &mut val) {
-                    match tools::set_launch_at_startup(val) {
-                        Ok(()) => {
-                            self.launch_at_startup = val;
-                            events.push(BrandMenuEvent::ToastSuccess(if val {
-                                "Lumina Pro will launch at Windows startup".into()
-                            } else {
-                                "Removed Lumina Pro from Windows startup".into()
-                            }));
+        Frame::none()
+            .fill(theme::SURFACE_ALT)
+            .stroke(Stroke::new(1.0_f32, theme::CLEANER_BORDER))
+            .rounding(Rounding::same(10.0))
+            .inner_margin(Margin::symmetric(10.0, 8.0))
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("BACKGROUND & STARTUP")
+                            .size(10.5)
+                            .strong()
+                            .color(theme::CLEANER_ACCENT_LIGHT),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new("Power Cost · Network · Tray")
+                                .size(10.0)
+                                .color(theme::TEXT_MUTED),
+                        );
+                    });
+                });
+
+                setting_row(
+                    ui,
+                    "Run in background (hide to tray on close)",
+                    "Keep Power Cost, Network, and Status monitoring when closing the window",
+                    |ui| {
+                        let mut val = run_in_background;
+                        if theme::toggle_switch(ui, &mut val) {
+                            events.push(BrandMenuEvent::SetRunInBackground(val));
                         }
-                        Err(e) => events.push(BrandMenuEvent::ToastError(e)),
-                    }
-                }
-            },
-        );
+                    },
+                );
+
+                setting_row(
+                    ui,
+                    "Start with Windows",
+                    "Automatically launch Lumina Pro when you sign in to Windows",
+                    |ui| {
+                        let mut val = self.launch_at_startup;
+                        if theme::toggle_switch(ui, &mut val) {
+                            match background::set_auto_start(val, start_minimized) {
+                                Ok(()) => {
+                                    self.launch_at_startup = val;
+                                    events.push(BrandMenuEvent::ToastSuccess(if val {
+                                        if start_minimized {
+                                            "Lumina Pro will start minimized in the system tray at sign-in".into()
+                                        } else {
+                                            "Lumina Pro will start with Windows".into()
+                                        }
+                                    } else {
+                                        "Removed Lumina Pro from Windows startup".into()
+                                    }));
+                                }
+                                Err(e) => events.push(BrandMenuEvent::ToastError(e.to_string())),
+                            }
+                        }
+                    },
+                );
+
+                setting_row(
+                    ui,
+                    "Start minimized in system tray",
+                    "Launch silently in the tray with --background at Windows sign-in",
+                    |ui| {
+                        let mut val = start_minimized;
+                        if theme::toggle_switch(ui, &mut val) {
+                            events.push(BrandMenuEvent::SetStartMinimized(val));
+                            if self.launch_at_startup {
+                                if let Err(e) = background::sync_auto_start_args(val) {
+                                    events.push(BrandMenuEvent::ToastError(e.to_string()));
+                                }
+                            }
+                        }
+                    },
+                );
+            });
 
         setting_row(
             ui,
             "Background Display & Audio Sync",
-            "Automatically sync brightness & volume changes made outside Lumina",
+            "Sync brightness & volume changes made outside Lumina while visible",
             |ui| {
                 let mut val = self.external_sync_enabled;
                 if theme::toggle_switch(ui, &mut val) {
@@ -663,8 +785,7 @@ impl BrandMenuState {
 
         ui.separator();
         ui.horizontal(|ui| {
-            let elevated = crate::cleaner::is_elevated();
-            if elevated {
+            if self.is_elevated {
                 theme::draw_pill_badge(
                     ui,
                     "Administrator Mode",
@@ -1581,7 +1702,7 @@ impl BrandMenuState {
                         kv_row(
                             ui,
                             "Privilege",
-                            if crate::cleaner::is_elevated() {
+                            if self.is_elevated {
                                 "Administrator"
                             } else {
                                 "Standard User"
@@ -1873,6 +1994,170 @@ fn draw_menu_icon(painter: &Painter, icon: MenuIcon, c: Pos2, color: Color32) {
             painter.line_segment(
                 [Pos2::new(c.x, c.y - 0.3), Pos2::new(c.x, c.y + 3.5)],
                 Stroke::new(1.5_f32, color),
+            );
+        }
+        MenuIcon::Background => {
+            // Layered background/foreground windows icon
+            let back = Rect::from_min_max(
+                Pos2::new(c.x - 5.5, c.y - 5.5),
+                Pos2::new(c.x + 2.5, c.y + 1.5),
+            );
+            let front = Rect::from_min_max(
+                Pos2::new(c.x - 2.0, c.y - 1.5),
+                Pos2::new(c.x + 5.8, c.y + 5.5),
+            );
+            painter.rect_stroke(back, Rounding::same(1.5), Stroke::new(1.1_f32, color));
+            painter.rect_stroke(front, Rounding::same(1.5), stroke);
+        }
+        MenuIcon::MinimizeToTray => {
+            // Downward arrow into tray bar
+            painter.line_segment(
+                [Pos2::new(c.x, c.y - 5.5), Pos2::new(c.x, c.y + 2.2)],
+                stroke,
+            );
+            painter.line_segment(
+                [Pos2::new(c.x - 3.0, c.y - 0.8), Pos2::new(c.x, c.y + 2.2)],
+                stroke,
+            );
+            painter.line_segment(
+                [Pos2::new(c.x + 3.0, c.y - 0.8), Pos2::new(c.x, c.y + 2.2)],
+                stroke,
+            );
+            painter.line_segment(
+                [Pos2::new(c.x - 5.5, c.y + 5.2), Pos2::new(c.x + 5.5, c.y + 5.2)],
+                Stroke::new(1.6_f32, color),
+            );
+        }
+        MenuIcon::Quit => {
+            // Power symbol
+            let pts: Vec<Pos2> = (0..=14)
+                .map(|i| {
+                    let a = -0.25 * PI + (i as f32 / 14.0) * 1.5 * PI;
+                    Pos2::new(c.x + a.cos() * 5.6, c.y + 0.6 + a.sin() * 5.6)
+                })
+                .collect();
+            painter.add(Shape::line(pts, stroke));
+            painter.line_segment(
+                [Pos2::new(c.x, c.y - 6.0), Pos2::new(c.x, c.y - 0.4)],
+                Stroke::new(1.5_f32, color),
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_modal_background_and_startup_render_without_overflow() {
+        let mut menu = BrandMenuState::new();
+        menu.active_modal = Some(ActiveModal::Settings);
+        let ctx = Context::default();
+        theme::apply_theme(&ctx);
+
+        for width in [720.0_f32, 960.0, 1200.0] {
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 680.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let available = ui.available_width();
+                        let mut events = Vec::new();
+                        menu.render_settings_modal(ui, false, false, true, true, &mut events);
+                        assert!(
+                            ui.min_rect().width() <= available + 1.0,
+                            "settings modal overflowed at {width}"
+                        );
+                    });
+                },
+            );
+            let texts: Vec<&str> = output
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    Shape::Text(t) => Some(t.galley.text()),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                texts.iter().any(|t| t.contains("BACKGROUND & STARTUP")),
+                "missing Background & Startup heading at {width}"
+            );
+            assert!(
+                texts.iter().any(|t| t.contains("Run in background")),
+                "missing Run in background toggle at {width}"
+            );
+            assert!(
+                texts.iter().any(|t| t.contains("Start with Windows")),
+                "missing Start with Windows toggle at {width}"
+            );
+            assert!(
+                texts.iter().any(|t| t.contains("Start minimized in system tray")),
+                "missing Start minimized toggle at {width}"
+            );
+        }
+    }
+
+    fn collect_shape_texts<'a>(shape: &'a Shape, out: &mut Vec<&'a str>) {
+        match shape {
+            Shape::Text(t) => out.push(t.galley.text()),
+            Shape::Vec(children) => {
+                for child in children {
+                    collect_shape_texts(child, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn brand_dropdown_shows_run_in_background_toggle_state() {
+        let ctx = Context::default();
+        theme::apply_theme(&ctx);
+        for (enabled, expected_badge) in [(true, "ON"), (false, "OFF")] {
+            let mut menu = BrandMenuState::new();
+            menu.menu_open = true;
+            let mut last_output = None;
+            for _ in 0..2 {
+                last_output = Some(ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 720.0))),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        let _ = menu.show(
+                            ctx,
+                            Rect::from_min_size(Pos2::new(16.0, 10.0), Vec2::splat(32.0)),
+                            false,
+                            false,
+                            enabled,
+                            false,
+                            &[],
+                            None,
+                        );
+                    },
+                ));
+            }
+            let mut texts = Vec::new();
+            if let Some(output) = &last_output {
+                for clipped in &output.shapes {
+                    collect_shape_texts(&clipped.shape, &mut texts);
+                }
+            }
+            assert!(
+                texts.iter().any(|t| t.contains("Run in Background")),
+                "missing Run in Background dropdown item (enabled={enabled})"
+            );
+            assert!(
+                texts.contains(&expected_badge),
+                "missing expected {expected_badge} badge for Run in Background"
+            );
+            assert!(
+                texts.iter().any(|t| t.contains("Quit Lumina Pro")),
+                "missing Quit Lumina Pro dropdown item"
             );
         }
     }

@@ -68,6 +68,7 @@ impl Properties {
 impl ProcessTraffic {
     pub fn start() -> Result<Self, String> {
         let mut properties = Properties::new();
+        // SAFETY: `CoCreateGuid` has no preconditions and returns a fresh GUID value.
         let guid = unsafe { CoCreateGuid() }.map_err(|error| error.to_string())?;
         let mut name: Vec<u16> = format!("Lumina Network {guid:?}")
             .encode_utf16()
@@ -81,6 +82,7 @@ impl ProcessTraffic {
         properties.trace.EnableFlags = EVENT_TRACE_FLAG_NETWORK_TCPIP;
 
         let mut handle = CONTROLTRACE_HANDLE { Value: 0 };
+        // SAFETY: `name` is NUL-terminated UTF-16 and `properties.trace.Wnode.BufferSize` matches `Properties`.
         let status =
             unsafe { StartTraceW(&mut handle, PCWSTR(name.as_ptr()), &mut properties.trace) };
         if status == ERROR_ACCESS_DENIED {
@@ -107,8 +109,10 @@ impl ProcessTraffic {
             Context: Arc::as_ptr(&data).cast_mut().cast(),
             ..Default::default()
         };
+        // SAFETY: `trace` points to NUL-terminated `name` and `data` remains alive until `worker` joins.
         let consumer = unsafe { OpenTraceW(&mut trace) };
         if consumer.Value == u64::MAX {
+            // SAFETY: `GetLastError` reads the calling thread's last Win32 error code.
             let error = unsafe { windows::Win32::Foundation::GetLastError() };
             stop_session(handle);
             return Err(format!(
@@ -121,11 +125,13 @@ impl ProcessTraffic {
         let worker = thread::Builder::new()
             .name("network-etw".into())
             .spawn(move || {
+                // SAFETY: `consumer` is an open ETW handle and `context` keeps `TraceData` alive during processing.
                 let _ = unsafe { ProcessTrace(&[consumer], None, None) };
                 context.closed.store(true, Ordering::Release);
             })
             .map_err(|error| {
                 stop_session(handle);
+                // SAFETY: `consumer` was opened by `OpenTraceW` and is closed once on spawn failure.
                 let _ = unsafe { CloseTrace(consumer) };
                 error.to_string()
             })?;
@@ -222,6 +228,7 @@ impl ProcessTraffic {
 impl Drop for ProcessTraffic {
     fn drop(&mut self) {
         stop_session(self.handle);
+        // SAFETY: `self.consumer` was opened by `OpenTraceW` and is closed once before joining `worker`.
         let _ = unsafe { CloseTrace(self.consumer) };
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
@@ -231,6 +238,7 @@ impl Drop for ProcessTraffic {
 
 fn stop_session(handle: CONTROLTRACE_HANDLE) {
     let mut properties = Properties::new();
+    // SAFETY: `handle` is an active ETW session handle and `properties` has a valid `BufferSize`.
     let _ = unsafe {
         ControlTraceW(
             handle,
@@ -241,7 +249,9 @@ fn stop_session(handle: CONTROLTRACE_HANDLE) {
     };
 }
 
+// SAFETY: Invoked by ETW on `ProcessTrace` with a valid `EVENT_RECORD` pointer and our `TraceData` context.
 unsafe extern "system" fn network_event(record: *mut EVENT_RECORD) {
+    // SAFETY: `record` is checked for null via `as_ref` and remains valid for the duration of the callback.
     let Some(record) = (unsafe { record.as_ref() }) else {
         return;
     };
@@ -260,11 +270,13 @@ unsafe extern "system" fn network_event(record: *mut EVENT_RECORD) {
     };
     // For classic v2 network events, the payload's PID is the originating process.
     // The event header can identify a worker thread on a different process.
+    // SAFETY: Checked `UserDataLength >= 8` and `!UserData.is_null()` above.
     let payload = unsafe { std::slice::from_raw_parts(record.UserData.cast::<u8>(), 8) };
     let pid = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
     let bytes = u64::from(u32::from_le_bytes([
         payload[4], payload[5], payload[6], payload[7],
     ]));
+    // SAFETY: `UserContext` was set to `Arc::as_ptr(&data)` which outlives `ProcessTrace`.
     let Some(data) = (unsafe { record.UserContext.cast::<TraceData>().as_ref() }) else {
         return;
     };
@@ -298,15 +310,18 @@ mod tests {
         event.EventHeader.EventDescriptor.Version = 2;
         event.EventHeader.ProviderId = TcpIpGuid;
         event.EventHeader.EventDescriptor.Opcode = 10;
+        // SAFETY: `event` points to live stack `payload` (8 bytes) and `data` for the test callback.
         unsafe {
             network_event(&mut event);
         }
         event.EventHeader.ProviderId = UdpIpGuid;
         event.EventHeader.EventDescriptor.Opcode = 27;
+        // SAFETY: Same live stack `event` and `data` as above.
         unsafe {
             network_event(&mut event);
         }
         event.EventHeader.EventDescriptor.Opcode = 17;
+        // SAFETY: Same live stack `event` and `data` as above.
         unsafe {
             network_event(&mut event);
         }

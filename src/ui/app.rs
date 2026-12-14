@@ -228,6 +228,10 @@ impl PendingCommands {
 }
 
 enum WorkerEvent {
+    InitialReady {
+        monitors: Vec<MonitorInfo>,
+        audio: Option<AudioInfo>,
+    },
     RefreshedAll {
         monitors: Result<Vec<MonitorInfo>, String>,
         audio: Result<AudioInfo, AudioError>,
@@ -256,112 +260,45 @@ struct ControlWorker {
 }
 
 impl ControlWorker {
-    fn spawn(mut brightness: BrightnessManager, mut audio: AudioManager, ctx: Context) -> Self {
+    fn spawn(brightness: BrightnessManager, audio: AudioManager, ctx: Context) -> Self {
         let pending = Arc::new((Mutex::new(PendingCommands::default()), Condvar::new()));
         let worker_pending = Arc::clone(&pending);
         let (events_tx, events_rx) = mpsc::channel();
 
         let handle = thread::Builder::new()
             .name("control-worker".to_owned())
-            .spawn(move || loop {
-                let batch = {
-                    let (lock, cvar) = &*worker_pending;
-                    let mut guard = match lock.lock() {
-                        Ok(g) => g,
-                        Err(poisoned) => poisoned.into_inner(),
-                    };
+            .spawn(move || {
+                run_control_loop(brightness, audio, worker_pending, events_tx, ctx);
+            })
+            .ok();
 
-                    while !guard.has_work() {
-                        guard = match cvar.wait(guard) {
-                            Ok(g) => g,
-                            Err(poisoned) => poisoned.into_inner(),
-                        };
-                    }
+        Self {
+            pending,
+            events_rx,
+            handle,
+        }
+    }
 
-                    if guard.shutdown {
-                        break;
-                    }
+    fn spawn_deferred(ctx: Context) -> Self {
+        let pending = Arc::new((Mutex::new(PendingCommands::default()), Condvar::new()));
+        let worker_pending = Arc::clone(&pending);
+        let (events_tx, events_rx) = mpsc::channel();
 
-                    guard.take_batch()
-                };
-
-                if batch.refresh_all {
-                    let monitors = brightness.refresh().map_err(|e| e.to_string());
-                    let audio_res = audio.refresh();
-                    let _ = events_tx.send(WorkerEvent::RefreshedAll {
-                        monitors,
-                        audio: audio_res,
-                        silent_sync_rev: None,
-                    });
-                    ctx.request_repaint();
-                    continue;
-                }
-
-                let mut handled_user_action = false;
-
-                if batch.reset_gamma {
-                    handled_user_action = true;
-                    let res = brightness
-                        .reset_software_gamma()
-                        .map(|()| brightness.monitors().to_vec())
-                        .map_err(|e| e.to_string());
-                    let _ = events_tx.send(WorkerEvent::GammaReset(res));
-                    ctx.request_repaint();
-                }
-
-                if let Some((percent, revision)) = batch.set_all {
-                    handled_user_action = true;
-                    let results = brightness
-                        .set_all_brightness(percent)
-                        .into_iter()
-                        .map(|(id, r)| (id, r.map_err(|e| e.to_string())))
-                        .collect();
-                    let _ = events_tx.send(WorkerEvent::AllSet { revision, results });
-                    ctx.request_repaint();
-                }
-
-                for (monitor_id, percent, revision) in batch.per_monitor {
-                    handled_user_action = true;
-                    let result = brightness
-                        .set_brightness(&monitor_id, percent)
-                        .map_err(|e| e.to_string());
-                    let _ = events_tx.send(WorkerEvent::MonitorSet {
-                        monitor_id,
-                        revision,
-                        result,
-                    });
-                    ctx.request_repaint();
-                }
-
-                if let Some((percent, auto_unmute, revision)) = batch.set_volume {
-                    handled_user_action = true;
-                    let result = match audio.set_volume(percent) {
-                        Ok(info) if auto_unmute && info.muted => audio.set_muted(false),
-                        other => other,
-                    };
-                    let _ = events_tx.send(WorkerEvent::AudioUpdated { revision, result });
-                    ctx.request_repaint();
-                }
-
-                if let Some((muted, revision)) = batch.set_muted {
-                    handled_user_action = true;
-                    let result = audio.set_muted(muted);
-                    let _ = events_tx.send(WorkerEvent::AudioUpdated { revision, result });
-                    ctx.request_repaint();
-                }
-
-                if !handled_user_action {
-                    if let Some(sync_rev) = batch.silent_sync {
-                        let monitors = brightness.refresh().map_err(|e| e.to_string());
-                        let audio_res = audio.refresh();
-                        let _ = events_tx.send(WorkerEvent::RefreshedAll {
-                            monitors,
-                            audio: audio_res,
-                            silent_sync_rev: Some(sync_rev),
-                        });
-                        ctx.request_repaint();
-                    }
-                }
+        let handle = thread::Builder::new()
+            .name("control-worker".to_owned())
+            .spawn(move || {
+                let (brightness, audio) = thread::scope(|s| {
+                    let audio_handle = s.spawn(AudioManager::new);
+                    let brightness = BrightnessManager::new();
+                    let audio = audio_handle.join().unwrap_or_else(|_| AudioManager::new());
+                    (brightness, audio)
+                });
+                let _ = events_tx.send(WorkerEvent::InitialReady {
+                    monitors: brightness.monitors().to_vec(),
+                    audio: audio.info().cloned(),
+                });
+                ctx.request_repaint();
+                run_control_loop(brightness, audio, worker_pending, events_tx, ctx);
             })
             .ok();
 
@@ -420,6 +357,115 @@ impl Drop for ControlWorker {
     }
 }
 
+fn run_control_loop(
+    mut brightness: BrightnessManager,
+    mut audio: AudioManager,
+    worker_pending: Arc<(Mutex<PendingCommands>, Condvar)>,
+    events_tx: mpsc::Sender<WorkerEvent>,
+    ctx: Context,
+) {
+    loop {
+        let batch = {
+            let (lock, cvar) = &*worker_pending;
+            let mut guard = match lock.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+
+            while !guard.has_work() {
+                guard = match cvar.wait(guard) {
+                    Ok(g) => g,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+            }
+
+            if guard.shutdown {
+                break;
+            }
+
+            guard.take_batch()
+        };
+
+        if batch.refresh_all {
+            let monitors = brightness.refresh().map_err(|e| e.to_string());
+            let audio_res = audio.refresh();
+            let _ = events_tx.send(WorkerEvent::RefreshedAll {
+                monitors,
+                audio: audio_res,
+                silent_sync_rev: None,
+            });
+            ctx.request_repaint();
+            continue;
+        }
+
+        let mut handled_user_action = false;
+
+        if batch.reset_gamma {
+            handled_user_action = true;
+            let res = brightness
+                .reset_software_gamma()
+                .map(|()| brightness.monitors().to_vec())
+                .map_err(|e| e.to_string());
+            let _ = events_tx.send(WorkerEvent::GammaReset(res));
+            ctx.request_repaint();
+        }
+
+        if let Some((percent, revision)) = batch.set_all {
+            handled_user_action = true;
+            let results = brightness
+                .set_all_brightness(percent)
+                .into_iter()
+                .map(|(id, r)| (id, r.map_err(|e| e.to_string())))
+                .collect();
+            let _ = events_tx.send(WorkerEvent::AllSet { revision, results });
+            ctx.request_repaint();
+        }
+
+        for (monitor_id, percent, revision) in batch.per_monitor {
+            handled_user_action = true;
+            let result = brightness
+                .set_brightness(&monitor_id, percent)
+                .map_err(|e| e.to_string());
+            let _ = events_tx.send(WorkerEvent::MonitorSet {
+                monitor_id,
+                revision,
+                result,
+            });
+            ctx.request_repaint();
+        }
+
+        if let Some((percent, auto_unmute, revision)) = batch.set_volume {
+            handled_user_action = true;
+            let result = match audio.set_volume(percent) {
+                Ok(info) if auto_unmute && info.muted => audio.set_muted(false),
+                other => other,
+            };
+            let _ = events_tx.send(WorkerEvent::AudioUpdated { revision, result });
+            ctx.request_repaint();
+        }
+
+        if let Some((muted, revision)) = batch.set_muted {
+            handled_user_action = true;
+            let result = audio.set_muted(muted);
+            let _ = events_tx.send(WorkerEvent::AudioUpdated { revision, result });
+            ctx.request_repaint();
+        }
+
+        if !handled_user_action {
+            if let Some(sync_rev) = batch.silent_sync {
+                let monitors = brightness.refresh().map_err(|e| e.to_string());
+                let audio_res = audio.refresh();
+                let _ = events_tx.send(WorkerEvent::RefreshedAll {
+                    monitors,
+                    audio: audio_res,
+                    silent_sync_rev: Some(sync_rev),
+                });
+                ctx.request_repaint();
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Toast State
 // ---------------------------------------------------------------------------
@@ -450,6 +496,17 @@ pub struct BrightnessApp {
     status_tab: StatusTab,
     network_tab: super::network_tab::NetworkTab,
     storage_tab: StorageTab,
+    storage: Option<LocalStorage>,
+    run_in_background: bool,
+    start_minimized: bool,
+    hidden_in_background: bool,
+    startup_hide_pending: bool,
+    startup_hide_frames: u8,
+    hide_pending_since: Option<Instant>,
+    allow_exit: bool,
+    background_balloon_shown: bool,
+    main_hwnd_synced: bool,
+    pref_save_rx: Option<Receiver<Result<Preferences, String>>>,
     monitors: Vec<MonitorInfo>,
     audio: Option<AudioInfo>,
     monitor_revisions: HashMap<String, u64>,
@@ -458,6 +515,7 @@ pub struct BrightnessApp {
     sync_all: bool,
     master_brightness: u8,
     selected_monitor_id: Option<String>,
+    is_initial_loading: bool,
     is_refreshing: bool,
     refresh_started_at: Option<Instant>,
     sync_in_flight: bool,
@@ -470,30 +528,82 @@ pub struct BrightnessApp {
 }
 
 impl BrightnessApp {
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "convenience constructor kept alongside new_with_options for callers without an initial tab"
+    )]
     pub fn new(brightness: BrightnessManager, audio_mgr: AudioManager, ctx: Context) -> Self {
-        Self::new_with_tab(brightness, audio_mgr, ctx, None)
+        Self::new_with_options(
+            brightness,
+            audio_mgr,
+            ctx,
+            super::GuiLaunchOptions::default(),
+        )
     }
 
+    #[expect(
+        dead_code,
+        reason = "backward-compatible constructor delegating to new_with_options"
+    )]
     pub fn new_with_tab(
         brightness: BrightnessManager,
         audio_mgr: AudioManager,
         ctx: Context,
         initial_tab_arg: Option<&str>,
     ) -> Self {
+        Self::new_with_options(
+            brightness,
+            audio_mgr,
+            ctx,
+            super::GuiLaunchOptions {
+                initial_tab: initial_tab_arg.map(str::to_owned),
+                start_hidden: false,
+            },
+        )
+    }
+
+    pub fn new_with_options(
+        brightness: BrightnessManager,
+        audio_mgr: AudioManager,
+        ctx: Context,
+        launch: super::GuiLaunchOptions,
+    ) -> Self {
         let monitors = brightness.monitors().to_vec();
         let audio = audio_mgr.info().cloned();
+        let worker = ControlWorker::spawn(brightness, audio_mgr, ctx.clone());
+        Self::build(monitors, audio, worker, false, ctx, launch)
+    }
+
+    /// Creates the app immediately while display & audio hardware enumerate in the background.
+    pub fn new_deferred(ctx: Context, launch: super::GuiLaunchOptions) -> Self {
+        let worker = ControlWorker::spawn_deferred(ctx.clone());
+        Self::build(Vec::new(), None, worker, true, ctx, launch)
+    }
+
+    fn build(
+        monitors: Vec<MonitorInfo>,
+        audio: Option<AudioInfo>,
+        worker: ControlWorker,
+        is_initial_loading: bool,
+        ctx: Context,
+        launch: super::GuiLaunchOptions,
+    ) -> Self {
         let master_brightness = compute_average_brightness(&monitors);
         let selected_monitor_id = default_selected_id(&monitors);
         let sync_all = initial_sync_all(&monitors);
 
-        let worker = ControlWorker::spawn(brightness, audio_mgr, ctx.clone());
         let (storage, preferences, storage_error) = match LocalStorage::open() {
             Ok((storage, preferences)) => (Some(storage), preferences, None),
             Err(error) => (None, Preferences::default(), Some(format!("{error:#}"))),
         };
+        let run_in_background = preferences.run_in_background;
+        let start_minimized = preferences.start_minimized;
         let initial_env = std::env::var("LUMINA_INITIAL_TAB").ok();
-        let chosen_tab = initial_tab_arg.or(initial_env.as_deref()).or(Some(&preferences.start_page));
+        let chosen_tab = launch
+            .initial_tab
+            .as_deref()
+            .or(initial_env.as_deref())
+            .or(Some(&preferences.start_page));
         let (active_tab, initial_sub_view, initial_scan_path) = parse_initial_tab(chosen_tab);
         let mut apps_tab = AppsTab::default();
         if chosen_tab.is_some_and(|s| s.trim().eq_ignore_ascii_case("startup")) {
@@ -515,6 +625,13 @@ impl BrightnessApp {
             value.trim().eq_ignore_ascii_case(super::status_tab::CHARGING_TAB_ARG)
         });
         let charging_database = storage.as_ref().map(|storage| storage.path().to_owned());
+        let status_tab = StatusTab::new(ctx.clone(), charging_database, show_charging);
+        status_tab.set_run_in_background(run_in_background);
+        let hidden_in_background = launch.start_hidden && status_tab.has_tray();
+        if hidden_in_background {
+            status_tab.sync_main_hwnd();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
 
         Self {
             active_tab,
@@ -522,9 +639,20 @@ impl BrightnessApp {
             cleaner_tab,
             apps_tab,
             optimize_tab: OptimizeTab::new(storage.clone()),
-            network_tab: super::network_tab::NetworkTab::new(ctx.clone(), network_applications),
-            storage_tab: StorageTab::new(storage, preferences, storage_error),
-            status_tab: StatusTab::new(ctx, charging_database, show_charging),
+            network_tab: super::network_tab::NetworkTab::new(ctx, network_applications),
+            storage_tab: StorageTab::new(storage.clone(), preferences, storage_error),
+            storage,
+            run_in_background,
+            start_minimized,
+            hidden_in_background,
+            startup_hide_pending: hidden_in_background,
+            startup_hide_frames: 0,
+            hide_pending_since: hidden_in_background.then(Instant::now),
+            allow_exit: false,
+            background_balloon_shown: false,
+            main_hwnd_synced: false,
+            pref_save_rx: None,
+            status_tab,
             monitors,
             audio,
             monitor_revisions: HashMap::new(),
@@ -533,6 +661,7 @@ impl BrightnessApp {
             sync_all,
             master_brightness,
             selected_monitor_id,
+            is_initial_loading,
             is_refreshing: false,
             refresh_started_at: None,
             sync_in_flight: false,
@@ -578,6 +707,13 @@ impl BrightnessApp {
     fn poll_worker_events(&mut self) {
         while let Ok(event) = self.worker.events_rx.try_recv() {
             match event {
+                WorkerEvent::InitialReady { monitors, audio } => {
+                    self.is_initial_loading = false;
+                    self.last_sync_at = Instant::now();
+                    self.apply_refreshed_monitors(monitors);
+                    self.sync_all = initial_sync_all(&self.monitors);
+                    self.audio = audio;
+                }
                 WorkerEvent::RefreshedAll {
                     monitors,
                     audio,
@@ -740,8 +876,12 @@ impl BrightnessApp {
         }
     }
 
-    fn maybe_schedule_external_sync(&mut self, ctx: &Context) {
-        if self.active_tab != ActiveTab::Controls || !self.brand_menu.external_sync_enabled {
+    fn maybe_schedule_external_sync(&mut self, ctx: &Context, window_visible: bool) {
+        if !should_run_external_sync(
+            window_visible,
+            self.active_tab == ActiveTab::Controls,
+            self.brand_menu.external_sync_enabled,
+        ) {
             return;
         }
 
@@ -750,7 +890,8 @@ impl BrightnessApp {
             .last_user_write_at
             .is_some_and(|t| now.duration_since(t) < WRITE_COOLDOWN_BEFORE_SYNC);
 
-        if !self.is_refreshing
+        if !self.is_initial_loading
+            && !self.is_refreshing
             && !self.sync_in_flight
             && !self.any_slider_dragging
             && !recently_wrote
@@ -879,6 +1020,105 @@ impl BrightnessApp {
         self.active_tab = tab;
     }
 
+    fn navigate_to_named_tab(&mut self, tab_name: &str) {
+        let (tab, sub_view, _scan_path) = parse_initial_tab(Some(tab_name));
+        if tab_name.trim().eq_ignore_ascii_case("system-cleanup") {
+            self.cleaner_tab.open_system_cleanup();
+        } else if tab == ActiveTab::Status {
+            let show_charging = tab_name
+                .trim()
+                .eq_ignore_ascii_case(super::status_tab::CHARGING_TAB_ARG);
+            self.status_tab.open_charging_view(show_charging);
+        } else if tab == ActiveTab::Network {
+            self.network_tab.open_overview();
+        } else if matches!(tab, ActiveTab::DiskCleaner | ActiveTab::Analyze) {
+            self.cleaner_tab.set_view(sub_view);
+        }
+        self.activate_tab(tab);
+    }
+
+    fn hide_to_tray(&mut self, ctx: &Context, notify_if_first: bool) {
+        self.status_tab.sync_main_hwnd();
+        self.hidden_in_background = true;
+        self.hide_pending_since = Some(Instant::now());
+        self.brand_menu.menu_open = false;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        if notify_if_first && !self.background_balloon_shown {
+            self.background_balloon_shown = true;
+            self.status_tab.show_background_balloon(
+                "Lumina Pro is running in the background",
+                "Power Cost, Network, and Status continue monitoring in the system tray.",
+            );
+        }
+    }
+
+    fn restore_from_tray(&mut self, ctx: &Context, target_tab: Option<&str>) {
+        self.hidden_in_background = false;
+        self.startup_hide_pending = false;
+        self.hide_pending_since = None;
+        if let Some(tab_name) = target_tab {
+            self.navigate_to_named_tab(tab_name);
+        }
+        self.status_tab.restore_main_window();
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        ctx.request_repaint();
+    }
+
+    fn set_run_in_background(&mut self, ctx: &Context, enabled: bool, restore_if_hidden: bool) {
+        self.run_in_background = enabled;
+        self.status_tab.set_run_in_background(enabled);
+        self.persist_background_preferences();
+        if restore_if_hidden && !enabled && self.hidden_in_background {
+            self.restore_from_tray(ctx, None);
+        }
+        self.show_toast(
+            if enabled {
+                "Run in Background ON — closing window hides to system tray"
+            } else {
+                "Run in Background OFF — closing window exits Lumina Pro"
+            },
+            ToastKind::Info,
+        );
+    }
+
+    fn request_clean_exit(&mut self, ctx: &Context) {
+        self.allow_exit = true;
+        self.hidden_in_background = false;
+        self.startup_hide_pending = false;
+        self.hide_pending_since = None;
+        self.status_tab.shutdown_for_exit(ctx);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    fn persist_background_preferences(&mut self) {
+        self.storage_tab
+            .sync_background_preferences(self.run_in_background, self.start_minimized);
+        if let Some(store) = &self.storage {
+            let prefs = self.storage_tab.current_preferences();
+            self.pref_save_rx = Some(store.save_preferences(prefs));
+        }
+    }
+
+    fn poll_preference_save(&mut self) {
+        if let Some(rx) = &self.pref_save_rx {
+            match rx.try_recv() {
+                Ok(Ok(_)) => {
+                    self.pref_save_rx = None;
+                }
+                Ok(Err(err)) => {
+                    self.pref_save_rx = None;
+                    self.show_toast(format!("Could not save preference: {err}"), ToastKind::Error);
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.pref_save_rx = None;
+                }
+            }
+        }
+    }
+
     fn trigger_refresh(&mut self, ctx: &Context) {
         match self.active_tab {
             ActiveTab::Controls => {
@@ -911,7 +1151,8 @@ impl BrightnessApp {
         self.worker.request_reset_gamma();
     }
 
-    fn handle_shortcuts(&mut self, ctx: &Context) {
+    /// Handles global keyboard shortcuts. Returns `true` when `Ctrl+Q` requested a clean exit.
+    fn handle_shortcuts(&mut self, ctx: &Context) -> bool {
         let mut switch_tab: Option<ActiveTab> = None;
         let mut bright_delta: i16 = 0;
         let mut vol_delta: i16 = 0;
@@ -919,6 +1160,7 @@ impl BrightnessApp {
         let mut do_mute = false;
         let mut do_refresh = false;
         let mut do_up_folder = false;
+        let mut do_quit = false;
 
         let active_tab = self.active_tab;
         let typing = ctx.wants_keyboard_input();
@@ -926,7 +1168,9 @@ impl BrightnessApp {
         ctx.input(|i| {
             // On Windows/Linux egui sets `command == ctrl`.
             if (i.modifiers.ctrl || i.modifiers.command) && !i.modifiers.alt {
-                if i.key_pressed(Key::Num1) {
+                if i.key_pressed(Key::Q) {
+                    do_quit = true;
+                } else if i.key_pressed(Key::Num1) {
                     switch_tab = Some(ActiveTab::Controls);
                 } else if i.key_pressed(Key::Num2) {
                     switch_tab = Some(ActiveTab::DiskCleaner);
@@ -1001,6 +1245,10 @@ impl BrightnessApp {
             }
         });
 
+        if do_quit {
+            self.request_clean_exit(ctx);
+            return true;
+        }
         if let Some(tab) = switch_tab {
             self.activate_tab(tab);
         } else if do_refresh {
@@ -1016,6 +1264,7 @@ impl BrightnessApp {
         } else if bright_delta != 0 {
             self.nudge_brightness(bright_delta);
         }
+        false
     }
 
     fn has_software_gamma(&self) -> bool {
@@ -1213,9 +1462,13 @@ impl BrightnessApp {
                                         .color(theme::TEXT_PRIMARY),
                                 );
                                 ui.label(
-                                    RichText::new("No audio output device detected")
-                                        .size(11.5)
-                                        .color(theme::TEXT_MUTED),
+                                    RichText::new(if self.is_initial_loading {
+                                        "Detecting audio output device…"
+                                    } else {
+                                        "No audio output device detected"
+                                    })
+                                    .size(11.5)
+                                    .color(theme::TEXT_MUTED),
                                 );
                             });
                         },
@@ -1719,6 +1972,26 @@ impl BrightnessApp {
                     );
 
                     ui.add_space(8.0);
+                    if self.is_initial_loading {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(
+                                RichText::new("Detecting displays & audio…")
+                                    .size(14.5)
+                                    .strong()
+                                    .color(theme::TEXT_PRIMARY),
+                            );
+                        });
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(
+                                "Reading WMI and DDC/CI display capabilities in the background.",
+                            )
+                            .size(12.0)
+                            .color(theme::TEXT_SECONDARY),
+                        );
+                        return;
+                    }
                     ui.label(
                         RichText::new("No controllable displays detected")
                             .size(14.5)
@@ -1901,25 +2174,116 @@ impl BrightnessApp {
 
 impl eframe::App for BrightnessApp {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        if !self.main_hwnd_synced {
+            self.status_tab.sync_main_hwnd();
+            self.main_hwnd_synced = true;
+        }
+        self.poll_preference_save();
+
+        // 1. Poll native system tray events FIRST so explicit Tray Quit sets `allow_exit`
+        //    before we evaluate `close_requested()`.
+        let tray_outcome = self.status_tab.poll_tray(ctx);
+        if tray_outcome.quit_requested {
+            self.request_clean_exit(ctx);
+            return;
+        }
+        if tray_outcome.toggle_run_in_background {
+            self.set_run_in_background(ctx, !self.run_in_background, true);
+        }
+        if tray_outcome.show_main {
+            self.restore_from_tray(ctx, tray_outcome.target_tab);
+        }
+
+        // 1b. Enforce `--background` startup hide (suppresses eframe 0.29's post-Frame-1 auto-show)
+        //     and self-heal visibility if the Win32 main window was restored externally afterwards.
+        if self.hidden_in_background {
+            let win32_visible = self.status_tab.is_main_window_visible();
+            if self.startup_hide_pending {
+                self.startup_hide_frames = self.startup_hide_frames.saturating_add(1);
+                if win32_visible == Some(true) || self.startup_hide_frames <= 2 {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                    self.status_tab.hide_main_window_async();
+                    self.hide_pending_since = Some(Instant::now());
+                    if self.startup_hide_frames <= 6 {
+                        ctx.request_repaint_after(Duration::from_millis(120));
+                    }
+                }
+                if (self.startup_hide_frames >= 2 && win32_visible == Some(false))
+                    || self.startup_hide_frames > 6
+                {
+                    self.startup_hide_pending = false;
+                    self.hide_pending_since = None;
+                }
+            } else {
+                if self.hide_pending_since.is_some() && win32_visible == Some(false) {
+                    self.hide_pending_since = None;
+                }
+                if should_self_heal_visibility(
+                    self.hidden_in_background,
+                    self.startup_hide_pending,
+                    win32_visible,
+                    self.hide_pending_since.map(|started| started.elapsed()),
+                ) {
+                    self.hidden_in_background = false;
+                    self.hide_pending_since = None;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    ctx.request_repaint();
+                }
+            }
+        }
+
+        // 2. Intercept window close (`X` / Alt+F4) when Run in Background is enabled.
+        if ctx.input(|input| input.viewport().close_requested()) {
+            match resolve_close_action(
+                self.allow_exit,
+                self.run_in_background,
+                self.status_tab.has_tray(),
+            ) {
+                CloseAction::Exit => {
+                    self.status_tab.shutdown_for_exit(ctx);
+                    return;
+                }
+                CloseAction::HideToTray => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                    self.hide_to_tray(ctx, true);
+                }
+            }
+        }
+
         self.poll_worker_events();
         self.apps_tab.poll(ctx);
         self.optimize_tab.poll(ctx);
         self.storage_tab.poll(ctx);
-        self.handle_shortcuts(ctx);
         if let Some(feedback) = self.cleaner_tab.poll_jobs(ctx) {
             self.apply_cleaner_feedback(ctx, feedback);
         }
-        if self.status_tab.poll_tray(ctx) {
-            self.active_tab = ActiveTab::Status;
-        }
-        let window_visible = ctx.input(|input| input.viewport().minimized != Some(true));
+
+        let main_visible = !self.hidden_in_background
+            && ctx.input(|input| input.viewport().minimized != Some(true));
         let brightness_pct = (!self.monitors.is_empty()).then_some(self.master_brightness);
+        // StatusWorker (tray CPU), Power Cost (charging::Monitor), and NetworkMonitor stay active
+        // in low-CPU background mode while the main window is hidden.
         self.status_tab.update(
-            self.active_tab == ActiveTab::Status && window_visible,
+            self.active_tab == ActiveTab::Status && main_visible,
             brightness_pct,
         );
         self.network_tab
-            .set_visible(self.active_tab == ActiveTab::Network && window_visible);
+            .set_visible(self.active_tab == ActiveTab::Network && main_visible);
+
+        // Always service auxiliary overlays (Compact Tray Panel, Floating Bar, Clean Screen)
+        // even when the main window is hidden in the system tray.
+        if self.hidden_in_background {
+            if self.status_tab.render_auxiliary(ctx) {
+                self.restore_from_tray(ctx, Some("status"));
+            }
+            return;
+        }
+
+        if self.handle_shortcuts(ctx) {
+            return;
+        }
         self.any_slider_dragging = false;
 
         self.render_header(ctx);
@@ -2084,8 +2448,7 @@ impl eframe::App for BrightnessApp {
             });
 
         if self.status_tab.render_auxiliary(ctx) {
-            self.active_tab = ActiveTab::Status;
-            ctx.request_repaint();
+            self.restore_from_tray(ctx, Some("status"));
         }
 
         let menu_events = self.brand_menu.show(
@@ -2093,6 +2456,8 @@ impl eframe::App for BrightnessApp {
             self.brand_button_rect,
             self.status_tab.is_keep_screen_on(),
             self.status_tab.is_floating_bar_open(),
+            self.run_in_background,
+            self.start_minimized,
             &self.monitors,
             self.audio.as_ref(),
         );
@@ -2120,6 +2485,32 @@ impl eframe::App for BrightnessApp {
                     self.network_tab.open_overview();
                     self.activate_tab(ActiveTab::Network);
                 }
+                BrandMenuEvent::MinimizeToTray => {
+                    if self.status_tab.has_tray() {
+                        self.hide_to_tray(ctx, true);
+                    } else {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                    }
+                }
+                BrandMenuEvent::QuitApp => {
+                    self.request_clean_exit(ctx);
+                    return;
+                }
+                BrandMenuEvent::SetRunInBackground(enabled) => {
+                    self.set_run_in_background(ctx, enabled, true);
+                }
+                BrandMenuEvent::SetStartMinimized(enabled) => {
+                    self.start_minimized = enabled;
+                    self.persist_background_preferences();
+                    self.show_toast(
+                        if enabled {
+                            "Windows startup will launch minimized in the system tray"
+                        } else {
+                            "Windows startup will open the Lumina Pro window"
+                        },
+                        ToastKind::Info,
+                    );
+                }
                 BrandMenuEvent::DoctorAction(action) => match action {
                     DoctorAction::OpenClean => self.activate_tab(ActiveTab::DiskCleaner),
                     DoctorAction::OpenOptimize => self.activate_tab(ActiveTab::Optimize),
@@ -2140,7 +2531,7 @@ impl eframe::App for BrightnessApp {
                             ActiveTab::Storage => "storage",
                         };
                         match crate::cleaner::relaunch_as_admin_for_tab(Some(tab_arg)) {
-                            Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                            Ok(()) => self.request_clean_exit(ctx),
                             Err(err) => self.show_toast(err.to_string(), ToastKind::Error),
                         }
                     }
@@ -2158,9 +2549,48 @@ impl eframe::App for BrightnessApp {
                 let remaining = toast.expires_at.saturating_duration_since(Instant::now());
                 ctx.request_repaint_after(remaining.max(Duration::from_millis(50)));
             }
-            self.maybe_schedule_external_sync(ctx);
+            self.maybe_schedule_external_sync(ctx, main_visible);
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CloseAction {
+    HideToTray,
+    Exit,
+}
+
+fn resolve_close_action(allow_exit: bool, run_in_background: bool, has_tray: bool) -> CloseAction {
+    if !allow_exit && run_in_background && has_tray {
+        CloseAction::HideToTray
+    } else {
+        CloseAction::Exit
+    }
+}
+
+const HIDE_SETTLE_GRACE: Duration = Duration::from_millis(400);
+
+fn should_self_heal_visibility(
+    hidden_in_background: bool,
+    startup_hide_pending: bool,
+    win32_visible: Option<bool>,
+    hide_pending_elapsed: Option<Duration>,
+) -> bool {
+    if !hidden_in_background || startup_hide_pending || win32_visible != Some(true) {
+        return false;
+    }
+    match hide_pending_elapsed {
+        None => true,
+        Some(elapsed) => elapsed >= HIDE_SETTLE_GRACE,
+    }
+}
+
+fn should_run_external_sync(
+    window_visible: bool,
+    on_controls_tab: bool,
+    external_sync_enabled: bool,
+) -> bool {
+    window_visible && on_controls_tab && external_sync_enabled
 }
 
 // ---------------------------------------------------------------------------
@@ -2452,5 +2882,60 @@ mod tests {
         assert_eq!(icon.height, 32);
         assert_eq!(icon.rgba.len(), 32 * 32 * 4);
         assert!(icon.rgba.as_chunks::<4>().0.iter().any(|px| px[3] > 200));
+    }
+
+    #[test]
+    fn close_action_intercepts_to_tray_only_when_allowed_and_tray_available() {
+        assert_eq!(
+            resolve_close_action(false, true, true),
+            CloseAction::HideToTray
+        );
+        // Explicit quit always exits even when run_in_background is true.
+        assert_eq!(resolve_close_action(true, true, true), CloseAction::Exit);
+        // User disabled run_in_background -> exits on X.
+        assert_eq!(resolve_close_action(false, false, true), CloseAction::Exit);
+        // Safety rail: never hide invisibly if native tray failed to initialize.
+        assert_eq!(resolve_close_action(false, true, false), CloseAction::Exit);
+    }
+
+    #[test]
+    fn hidden_background_mode_pauses_external_display_sync() {
+        assert!(should_run_external_sync(true, true, true));
+        assert!(!should_run_external_sync(false, true, true));
+        assert!(!should_run_external_sync(true, false, true));
+        assert!(!should_run_external_sync(true, true, false));
+    }
+
+    #[test]
+    fn self_heal_visibility_recovers_externally_shown_window() {
+        // Startup `--background` hide pending: must NEVER self-heal open prematurely, even if
+        // eframe's Frame 1 took longer than HIDE_SETTLE_GRACE before auto-showing.
+        assert!(!should_self_heal_visibility(
+            true,
+            true,
+            Some(true),
+            Some(Duration::from_secs(3))
+        ));
+        assert!(!should_self_heal_visibility(true, true, Some(true), None));
+        // Still settling right after hide_to_tray was issued: do not bounce back immediately.
+        assert!(!should_self_heal_visibility(
+            true,
+            false,
+            Some(true),
+            Some(Duration::from_millis(50))
+        ));
+        // Once hide settled (None) and Win32 reports visible again: must self-heal immediately.
+        assert!(should_self_heal_visibility(true, false, Some(true), None));
+        // If hide failed to hide after grace period: self-heal so UI never stays blank.
+        assert!(should_self_heal_visibility(
+            true,
+            false,
+            Some(true),
+            Some(Duration::from_millis(500))
+        ));
+        // Properly hidden on Win32 or already visible in app state: no self-heal needed.
+        assert!(!should_self_heal_visibility(true, false, Some(false), None));
+        assert!(!should_self_heal_visibility(true, false, None, None));
+        assert!(!should_self_heal_visibility(false, false, Some(true), None));
     }
 }

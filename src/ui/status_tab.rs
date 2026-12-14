@@ -72,8 +72,14 @@ impl StatusWorker {
         let output = Arc::clone(&latest);
         let update_tray = tray.map(StatusTray::cpu_sink);
 
+        let initial_mode = if tray.is_some() {
+            SamplingMode::Tray
+        } else {
+            SamplingMode::Idle
+        };
+
         thread::spawn(move || {
-            let mut mode = SamplingMode::Idle;
+            let mut mode = initial_mode;
             let mut sampler = None;
             let mut next_sample = Instant::now();
 
@@ -127,7 +133,7 @@ impl StatusWorker {
         });
 
         Self {
-            mode: SamplingMode::Idle,
+            mode: initial_mode,
             command,
             latest,
         }
@@ -162,6 +168,19 @@ impl ProcessColumn {
     ];
 }
 
+/// Result of polling native Windows tray events in [`StatusTab::poll_tray`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct TrayPollOutcome {
+    /// Whether the user requested showing/restoring the main window.
+    pub show_main: bool,
+    /// Optional tab name to open when restoring (e.g. `"clean"`, `"status"`, `"charging"`, `"network"`).
+    pub target_tab: Option<&'static str>,
+    /// Whether the user toggled `Run in Background` from the tray right-click menu.
+    pub toggle_run_in_background: bool,
+    /// Whether the user explicitly chose Quit from the tray menu.
+    pub quit_requested: bool,
+}
+
 pub struct StatusTab {
     worker: StatusWorker,
     charging: ChargingPanel,
@@ -182,6 +201,8 @@ pub struct StatusTab {
     cached_process_key: (u64, usize, usize, ProcessColumn, bool, u64),
     cached_process_query: String,
     cached_process_indices: Vec<usize>,
+    cached_top5_gen: u64,
+    cached_top5_indices: Vec<usize>,
     compact: Option<ViewportBuilder>,
     compact_move: PanelMove,
     floating_bar: bool,
@@ -224,6 +245,8 @@ impl StatusTab {
             cached_process_key: (0, 0, 0, ProcessColumn::Cpu, true, 0),
             cached_process_query: String::new(),
             cached_process_indices: Vec::new(),
+            cached_top5_gen: 0,
+            cached_top5_indices: Vec::new(),
             compact: None,
             compact_move: PanelMove::default(),
             floating_bar: false,
@@ -248,6 +271,67 @@ impl StatusTab {
         self.floating_bar
     }
 
+    pub fn has_tray(&self) -> bool {
+        self.tray.is_some()
+    }
+
+    pub fn open_charging_view(&mut self, show_charging: bool) {
+        self.show_charging = show_charging;
+    }
+
+    pub fn sync_main_hwnd(&self) {
+        if let Some(tray) = &self.tray {
+            tray.sync_main_hwnd();
+        }
+    }
+
+    pub fn set_run_in_background(&self, enabled: bool) {
+        if let Some(tray) = &self.tray {
+            let _ = tray.set_run_in_background(enabled);
+        }
+    }
+
+    pub fn is_main_window_visible(&self) -> Option<bool> {
+        self.tray.as_ref().and_then(StatusTray::is_main_window_visible)
+    }
+
+    pub fn restore_main_window(&self) {
+        if let Some(tray) = &self.tray {
+            tray.restore_main_window();
+        }
+    }
+
+    pub fn hide_main_window_async(&self) {
+        if let Some(tray) = &self.tray {
+            tray.hide_main_window_async();
+        }
+    }
+
+    pub fn show_background_balloon(&self, title: &str, body: &str) {
+        if let Some(tray) = &self.tray {
+            tray.show_balloon(title, body);
+        }
+    }
+
+    /// Closes all auxiliary overlay viewports (compact tray panel, floating bar, clean screen)
+    /// and tears down the native tray icon cleanly prior to exiting so zero ghost icons remain.
+    pub fn shutdown_for_exit(&mut self, ctx: &Context) {
+        if self.compact.take().is_some() {
+            ctx.send_viewport_cmd_to(compact_id(), ViewportCommand::Close);
+        }
+        if self.floating_bar {
+            self.floating_bar = false;
+            ctx.send_viewport_cmd_to(floating_bar_id(), ViewportCommand::Close);
+        }
+        if self.clean_screen.take().is_some() {
+            ctx.send_viewport_cmd_to(
+                ViewportId::from_hash_of("clean_screen"),
+                ViewportCommand::Close,
+            );
+        }
+        self.tray = None;
+    }
+
     pub fn toggle_floating_bar(&mut self, ctx: &Context) {
         self.floating_bar = !self.floating_bar;
         if self.floating_bar {
@@ -259,29 +343,37 @@ impl StatusTab {
         ctx.request_repaint();
     }
 
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "accessor kept for external callers inspecting the latest status snapshot"
+    )]
     pub fn latest_snapshot(&self) -> Option<&StatusSnapshot> {
         self.snapshot.as_ref()
     }
 
-    pub fn poll_tray(&mut self, ctx: &Context) -> bool {
+    pub fn poll_tray(&mut self, ctx: &Context) -> TrayPollOutcome {
         let actions = self
             .tray
             .as_ref()
             .map(|tray| tray.events().collect::<Vec<_>>())
             .unwrap_or_default();
-        let mut open_status = false;
+        let mut outcome = TrayPollOutcome::default();
 
         for action in actions {
             match action {
                 TrayAction::OpenCompact(location) => {
                     self.open_panel(ctx, location);
                 }
-                TrayAction::OpenStatus | TrayAction::OpenCharging => {
+                TrayAction::ShowMain(tab) => {
                     self.compact = None;
-                    self.show_charging = matches!(action, TrayAction::OpenCharging);
-                    open_status = true;
+                    outcome.show_main = true;
+                    if let Some(tab_name) = tab {
+                        outcome.target_tab = Some(tab_name);
+                    }
                     focus_main_window(ctx);
+                }
+                TrayAction::ToggleRunInBackground => {
+                    outcome.toggle_run_in_background = true;
                 }
                 TrayAction::ToggleKeepScreenOn => {
                     let _ = self.toggle_keep_screen_on();
@@ -292,11 +384,13 @@ impl StatusTab {
                     self.power_error = !succeeded;
                 }
                 TrayAction::CleanScreen => self.start_clean_screen(),
-                TrayAction::Quit => ctx.send_viewport_cmd(ViewportCommand::Close),
+                TrayAction::Quit => {
+                    outcome.quit_requested = true;
+                }
             }
         }
 
-        open_status
+        outcome
     }
 
     fn open_panel(&mut self, ctx: &Context, anchor: Option<[i32; 2]>) {
@@ -1277,6 +1371,7 @@ impl StatusTab {
             let _ = self.toggle_keep_screen_on();
         }
         if expand {
+            self.restore_main_window();
             focus_main_window(ctx);
             open_status = true;
         }
@@ -1423,6 +1518,7 @@ impl StatusTab {
             ctx.request_repaint();
         }
         if expand {
+            self.restore_main_window();
             focus_main_window(ctx);
         }
         expand
@@ -1576,6 +1672,7 @@ fn move_panel_with_pointer(ui: &Ui, grip: egui::Rect, id: egui::Id) {
     if let Some(mut drag) = drag {
         if down || released || press.is_some() {
             let mut pointer = POINT::default();
+            // SAFETY: `pointer` is a valid stack-allocated `POINT` out-parameter.
             if unsafe { GetCursorPos(&mut pointer) }.is_ok() {
                 let scale = ui.ctx().pixels_per_point();
                 let position = Pos2::new(pointer.x as f32 / scale, pointer.y as f32 / scale) - drag.offset;
@@ -1712,11 +1809,13 @@ fn monitor_work_area(ctx: &Context, [x, y]: [i32; 2]) -> Option<egui::Rect> {
         GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     };
 
+    // SAFETY: `MonitorFromPoint` takes a value `POINT` and returns a monitor handle (or null).
     let monitor = unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) };
     let mut info = MONITORINFO {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
         ..Default::default()
     };
+    // SAFETY: `info.cbSize` is initialized to `size_of::<MONITORINFO>()` and `GetMonitorInfoW` handles invalid/null handles safely.
     if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
         return None;
     }
@@ -1760,6 +1859,7 @@ fn compact_position(
     let scale = ctx.pixels_per_point();
     let [x, y] = saved.map(|[x, y]| [(x * scale) as i32, (y * scale) as i32]).or(anchor).unwrap_or_else(|| {
         let mut pt = POINT::default();
+        // SAFETY: `pt` is a valid stack-allocated `POINT` out-parameter.
         let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt) };
         [pt.x, pt.y]
     });
@@ -1789,6 +1889,7 @@ fn compact_position(_: &Context, _: Option<[i32; 2]>, _: Option<[f32; 2]>) -> Op
 }
 
 fn focus_main_window(ctx: &Context) {
+    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
     ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
     ctx.send_viewport_cmd(ViewportCommand::Focus);
 }
@@ -2217,14 +2318,10 @@ mod layout_tests {
                 CentralPanel::default().show(ctx, |ui| tab.show(ui));
             },
         );
-        let labels: Vec<&str> = out
-            .shapes
-            .iter()
-            .filter_map(|s| match &s.shape {
-                egui::Shape::Text(t) => Some(t.galley.text()),
-                _ => None,
-            })
-            .collect();
-        assert!(labels.contains(&"Power Cost"), "missing Power Cost strip on Status");
+        let has_power_cost = out.shapes.iter().any(|s| match &s.shape {
+            egui::Shape::Text(t) => t.galley.text() == "Power Cost",
+            _ => false,
+        });
+        assert!(has_power_cost, "missing Power Cost strip on Status");
     }
 }

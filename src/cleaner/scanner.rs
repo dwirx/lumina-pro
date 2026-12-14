@@ -236,8 +236,7 @@ impl DiskTree {
                 continue;
             }
             if let Some(ref want_ext) = clean_ext {
-                let actual_ext = extract_extension(&file.name);
-                if &actual_ext != want_ext {
+                if !extension_matches_filter(&file.name, want_ext) {
                     continue;
                 }
             }
@@ -247,23 +246,20 @@ impl DiskTree {
             if has_query {
                 let matched = if match_full_path {
                     let full = self.reconstruct_file_path(file);
-                    let full_lower = full.to_string_lossy().to_ascii_lowercase();
+                    let full_str = full.to_string_lossy();
                     let ok = if is_wildcard {
-                        wildcard_match(clean_query.as_bytes(), full_lower.as_bytes())
+                        wildcard_match_ignore_case(clean_query.as_bytes(), full_str.as_bytes())
                     } else {
-                        full_lower.contains(&clean_query)
+                        contains_ascii_ignore_case(&full_str, &clean_query)
                     };
                     if ok {
                         cached_path = Some(full);
                     }
                     ok
+                } else if is_wildcard {
+                    wildcard_match_ignore_case(clean_query.as_bytes(), file.name.as_bytes())
                 } else {
-                    let name_lower = file.name.to_ascii_lowercase();
-                    if is_wildcard {
-                        wildcard_match(clean_query.as_bytes(), name_lower.as_bytes())
-                    } else {
-                        name_lower.contains(&clean_query)
-                    }
+                    contains_ascii_ignore_case(&file.name, &clean_query)
                 };
 
                 if !matched {
@@ -410,17 +406,56 @@ pub(crate) fn cmp_ascii_ignore_case(a: &str, b: &str) -> CmpOrdering {
     a.len().cmp(&b.len())
 }
 
-/// Allocation-free wildcard glob matcher supporting `*` (0+ chars) and `?` (single char).
-fn wildcard_match(pattern: &[u8], text: &[u8]) -> bool {
+/// Zero-allocation check comparing a filename's extension against a pre-lowercased filter
+/// (including `"(no ext)"` for extensionless files).
+#[inline]
+fn extension_matches_filter(name: &str, want_ext_lower: &str) -> bool {
+    match extension_slice(name) {
+        Some(ext) => ext.eq_ignore_ascii_case(want_ext_lower),
+        None => want_ext_lower == "(no ext)",
+    }
+}
+
+/// Zero-allocation ASCII case-insensitive substring check where `needle_lower` is pre-lowercased.
+#[inline]
+fn contains_ascii_ignore_case(haystack: &str, needle_lower: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let nb = needle_lower.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    if nb.len() > hb.len() {
+        return false;
+    }
+    let first = nb[0];
+    let limit = hb.len() - nb.len();
+    for start in 0..=limit {
+        if hb[start].to_ascii_lowercase() == first
+            && hb[start + 1..start + nb.len()]
+                .iter()
+                .zip(&nb[1..])
+                .all(|(&h, &n)| h.to_ascii_lowercase() == n)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Allocation-free ASCII case-insensitive wildcard glob matcher supporting `*` (0+ chars) and `?`
+/// (single char), where `pattern_lower` is pre-lowercased.
+fn wildcard_match_ignore_case(pattern_lower: &[u8], text: &[u8]) -> bool {
     let (mut pi, mut ti) = (0usize, 0usize);
     let mut star_idx: Option<usize> = None;
     let mut match_idx = 0usize;
 
     while ti < text.len() {
-        if pi < pattern.len() && (pattern[pi] == b'?' || pattern[pi] == text[ti]) {
+        if pi < pattern_lower.len()
+            && (pattern_lower[pi] == b'?' || pattern_lower[pi] == text[ti].to_ascii_lowercase())
+        {
             pi += 1;
             ti += 1;
-        } else if pi < pattern.len() && pattern[pi] == b'*' {
+        } else if pi < pattern_lower.len() && pattern_lower[pi] == b'*' {
             star_idx = Some(pi);
             match_idx = ti;
             pi += 1;
@@ -433,11 +468,11 @@ fn wildcard_match(pattern: &[u8], text: &[u8]) -> bool {
         }
     }
 
-    while pi < pattern.len() && pattern[pi] == b'*' {
+    while pi < pattern_lower.len() && pattern_lower[pi] == b'*' {
         pi += 1;
     }
 
-    pi == pattern.len()
+    pi == pattern_lower.len()
 }
 
 fn compare_disk_entries(a: &DiskEntry, b: &DiskEntry) -> CmpOrdering {
@@ -547,7 +582,7 @@ pub(crate) fn normalize_display_path(path: &Path) -> PathBuf {
 
     let bytes = s.as_bytes();
     if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        // Safe: byte 0 is ASCII alphabetic, so uppercasing keeps valid UTF-8.
+        // SAFETY: byte 0 is ASCII alphabetic, so uppercasing keeps valid UTF-8.
         unsafe {
             s.as_bytes_mut()[0].make_ascii_uppercase();
         }
@@ -1179,6 +1214,7 @@ pub(crate) fn scan_path_stats_with_samples(
 
         let wide = to_extended_wide(path, None);
         let mut data = WIN32_FILE_ATTRIBUTE_DATA::default();
+        // SAFETY: `wide` is NUL-terminated UTF-16 and `data` is a valid `WIN32_FILE_ATTRIBUTE_DATA` out-struct.
         let ok = unsafe {
             GetFileAttributesExW(
                 PCWSTR(wide.as_ptr()),
@@ -1269,41 +1305,13 @@ fn scan_dir_stats_parallel(
     if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
         return (0, 0, Vec::new());
     }
+    if sample_limit == 0 {
+        let (bytes, files) = measure_dir_tree_fast(dir, cancel);
+        return (bytes, files, Vec::new());
+    }
 
-    let (mut files, subdirs, direct_bytes) = enumerate_dir_entries(dir, cancel);
-    let direct_files = files.len() as u64;
-
-    // Select only the top `sample_limit` non-empty files BEFORE allocating `dir.join(&f.name)`.
-    let mut local_samples: Vec<CleanFileSample> = if sample_limit > 0 {
-        files.retain(|f| f.size_bytes > 0);
-        if files.len() > sample_limit {
-            files.select_nth_unstable_by(sample_limit, |a, b| {
-                b.size_bytes
-                    .cmp(&a.size_bytes)
-                    .then_with(|| cmp_ascii_ignore_case(&a.name, &b.name))
-            });
-            files.truncate(sample_limit);
-        }
-        files.sort_unstable_by(|a, b| {
-            b.size_bytes
-                .cmp(&a.size_bytes)
-                .then_with(|| cmp_ascii_ignore_case(&a.name, &b.name))
-        });
-        files
-            .into_iter()
-            .map(|f| {
-                let p = dir.join(&f.name);
-                CleanFileSample {
-                    name: f.name,
-                    path: p,
-                    size_bytes: f.size_bytes,
-                    is_dir: false,
-                }
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let (direct_bytes, direct_files, mut local_samples, subdirs) =
+        enumerate_dir_top_samples(dir, sample_limit, cancel);
 
     if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
         return (direct_bytes, direct_files, local_samples);
@@ -1312,7 +1320,7 @@ fn scan_dir_stats_parallel(
     let (sub_bytes, sub_files, sub_samples) = if subdirs.len() > 1 {
         subdirs
             .par_iter()
-            .map(|(sub, _)| scan_dir_stats_parallel(&dir.join(sub), sample_limit, cancel))
+            .map(|sub| scan_dir_stats_parallel(sub, sample_limit, cancel))
             .reduce(
                 || (0, 0, Vec::new()),
                 |(b1, f1, s1), (b2, f2, s2)| {
@@ -1323,17 +1331,10 @@ fn scan_dir_stats_parallel(
                     )
                 },
             )
+    } else if let Some(sub) = subdirs.first() {
+        scan_dir_stats_parallel(sub, sample_limit, cancel)
     } else {
-        let mut b = 0u64;
-        let mut f = 0u64;
-        let mut s = Vec::new();
-        for (sub, _) in &subdirs {
-            let (sb, sf, ss) = scan_dir_stats_parallel(&dir.join(sub), sample_limit, cancel);
-            b = b.saturating_add(sb);
-            f = f.saturating_add(sf);
-            s = merge_top_samples(s, ss, sample_limit);
-        }
-        (b, f, s)
+        (0, 0, Vec::new())
     };
 
     local_samples = merge_top_samples(local_samples, sub_samples, sample_limit);
@@ -1342,6 +1343,403 @@ fn scan_dir_stats_parallel(
         direct_files.saturating_add(sub_files),
         local_samples,
     )
+}
+
+/// Lists direct files and subdirs while decoding filenames ONLY for files large enough to enter
+/// the top-`sample_limit` list, eliminating 99%+ of `String` allocations in cache folders.
+#[cfg(windows)]
+fn enumerate_dir_top_samples(
+    dir_path: &Path,
+    sample_limit: usize,
+    cancel: Option<&AtomicBool>,
+) -> (u64, u64, Vec<CleanFileSample>, Vec<PathBuf>) {
+    use std::ffi::c_void;
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::{
+        FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FIND_FIRST_EX_LARGE_FETCH,
+        WIN32_FIND_DATAW,
+    };
+
+    let pattern = to_extended_wide(dir_path, Some("*"));
+    let mut data = WIN32_FIND_DATAW::default();
+    // SAFETY: `pattern` is NUL-terminated UTF-16 and `data` is a valid `WIN32_FIND_DATAW` out-struct.
+    let handle = match unsafe {
+        FindFirstFileExW(
+            PCWSTR(pattern.as_ptr()),
+            FindExInfoBasic,
+            (&mut data as *mut WIN32_FIND_DATAW).cast::<c_void>(),
+            FindExSearchNameMatch,
+            None,
+            FIND_FIRST_EX_LARGE_FETCH,
+        )
+    } {
+        Ok(h) if !h.is_invalid() => FindHandleGuard(h),
+        _ => return (0, 0, Vec::new(), Vec::new()),
+    };
+
+    let mut direct_bytes = 0u64;
+    let mut direct_files = 0u64;
+    let mut subdirs = Vec::new();
+    let mut top: Vec<(u64, String)> = Vec::with_capacity(sample_limit.saturating_add(1));
+    let mut min_kept = 0u64;
+    let mut iter_count = 0u32;
+
+    loop {
+        iter_count = iter_count.wrapping_add(1);
+        if iter_count.is_multiple_of(256) && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            break;
+        }
+        if !is_dot_or_dotdot(&data.cFileName) {
+            let attrs = data.dwFileAttributes;
+            if (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) == 0 {
+                if (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
+                    subdirs.push(dir_path.join(decode_wide_name(&data.cFileName)));
+                } else {
+                    let size = ((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64);
+                    direct_bytes = direct_bytes.saturating_add(size);
+                    direct_files += 1;
+                    if size > 0 && (top.len() < sample_limit || size > min_kept) {
+                        let name = decode_wide_name(&data.cFileName);
+                        top.push((size, name));
+                        if top.len() >= sample_limit.saturating_mul(2).max(sample_limit + 1) {
+                            top.sort_unstable_by(|a, b| {
+                                b.0.cmp(&a.0).then_with(|| cmp_ascii_ignore_case(&a.1, &b.1))
+                            });
+                            top.truncate(sample_limit);
+                            min_kept = top.last().map_or(0, |t| t.0);
+                        }
+                    }
+                }
+            }
+        }
+        // SAFETY: `handle.0` is a live `FindFirstFileExW` handle and `data` is a valid out-struct.
+        if unsafe { FindNextFileW(handle.0, &mut data) }.is_err() {
+            break;
+        }
+    }
+
+    top.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| cmp_ascii_ignore_case(&a.1, &b.1)));
+    top.truncate(sample_limit);
+    let samples = top
+        .into_iter()
+        .map(|(size_bytes, name)| {
+            let path = dir_path.join(&name);
+            CleanFileSample {
+                name,
+                path,
+                size_bytes,
+                is_dir: false,
+            }
+        })
+        .collect();
+    (direct_bytes, direct_files, samples, subdirs)
+}
+
+#[cfg(not(windows))]
+fn enumerate_dir_top_samples(
+    dir_path: &Path,
+    sample_limit: usize,
+    cancel: Option<&AtomicBool>,
+) -> (u64, u64, Vec<CleanFileSample>, Vec<PathBuf>) {
+    let (mut files, subdirs, direct_bytes) = enumerate_dir_entries(dir_path, cancel);
+    let direct_files = files.len() as u64;
+    files.retain(|f| f.size_bytes > 0);
+    files.sort_unstable_by(|a, b| {
+        b.size_bytes
+            .cmp(&a.size_bytes)
+            .then_with(|| cmp_ascii_ignore_case(&a.name, &b.name))
+    });
+    files.truncate(sample_limit);
+    let samples = files
+        .into_iter()
+        .map(|f| {
+            let path = dir_path.join(&f.name);
+            CleanFileSample {
+                name: f.name,
+                path,
+                size_bytes: f.size_bytes,
+                is_dir: false,
+            }
+        })
+        .collect();
+    let sub_paths = subdirs
+        .into_iter()
+        .map(|(sub, _)| dir_path.join(sub))
+        .collect();
+    (direct_bytes, direct_files, samples, sub_paths)
+}
+
+/// Direct directory entry returned by [`enumerate_dir_fast`] from a single kernel batch call.
+#[derive(Debug, Clone)]
+pub(crate) struct FastDirEntry {
+    pub name: String,
+    pub size_bytes: u64,
+    pub allocated_bytes: u64,
+    pub modified_unix: u64,
+    pub attrs: u32,
+    pub is_dir: bool,
+    pub is_reparse: bool,
+}
+
+/// Enumerates direct children of `dir` (excluding `.` and `..`) in a single Win32
+/// `FindFirstFileExW(FindExInfoBasic, FIND_FIRST_EX_LARGE_FETCH)` batch pass without per-entry
+/// `stat()` / `symlink_metadata()` syscalls.
+#[cfg(windows)]
+pub(crate) fn enumerate_dir_fast(dir: &Path, cancel: Option<&AtomicBool>) -> Vec<FastDirEntry> {
+    use std::ffi::c_void;
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::{
+        FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FIND_FIRST_EX_LARGE_FETCH,
+        WIN32_FIND_DATAW,
+    };
+
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Vec::new();
+    }
+
+    let pattern = to_extended_wide(dir, Some("*"));
+    let mut data = WIN32_FIND_DATAW::default();
+    // SAFETY: `pattern` is NUL-terminated UTF-16 and `data` is a valid `WIN32_FIND_DATAW` out-struct.
+    let handle = match unsafe {
+        FindFirstFileExW(
+            PCWSTR(pattern.as_ptr()),
+            FindExInfoBasic,
+            (&mut data as *mut WIN32_FIND_DATAW).cast::<c_void>(),
+            FindExSearchNameMatch,
+            None,
+            FIND_FIRST_EX_LARGE_FETCH,
+        )
+    } {
+        Ok(h) if !h.is_invalid() => FindHandleGuard(h),
+        _ => return Vec::new(),
+    };
+
+    let mut entries = Vec::new();
+    let mut iter_count = 0u32;
+    loop {
+        iter_count = iter_count.wrapping_add(1);
+        if iter_count.is_multiple_of(256) && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            break;
+        }
+        if !is_dot_or_dotdot(&data.cFileName) {
+            let attrs = data.dwFileAttributes;
+            let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
+            let is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
+            let size_bytes = if is_dir {
+                0
+            } else {
+                ((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64)
+            };
+            let modified_unix = filetime_to_unix(
+                data.ftLastWriteTime.dwLowDateTime,
+                data.ftLastWriteTime.dwHighDateTime,
+            );
+            entries.push(FastDirEntry {
+                name: decode_wide_name(&data.cFileName),
+                size_bytes,
+                allocated_bytes: if is_dir {
+                    0
+                } else {
+                    estimate_allocated_bytes(size_bytes)
+                },
+                modified_unix,
+                attrs,
+                is_dir,
+                is_reparse,
+            });
+        }
+        // SAFETY: `handle.0` is a live `FindFirstFileExW` handle and `data` is a valid out-struct.
+        if unsafe { FindNextFileW(handle.0, &mut data) }.is_err() {
+            break;
+        }
+    }
+
+    entries
+}
+
+#[cfg(not(windows))]
+pub(crate) fn enumerate_dir_fast(dir: &Path, cancel: Option<&AtomicBool>) -> Vec<FastDirEntry> {
+    let Ok(read_dir) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut entries = Vec::new();
+    for entry in read_dir.flatten() {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            break;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        let is_dir = meta.is_dir();
+        let is_reparse = meta.file_type().is_symlink();
+        let size_bytes = if is_dir { 0 } else { meta.len() };
+        let modified_unix = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_secs());
+        entries.push(FastDirEntry {
+            name: entry.file_name().to_string_lossy().into_owned(),
+            size_bytes,
+            allocated_bytes: if is_dir {
+                0
+            } else {
+                estimate_allocated_bytes(size_bytes)
+            },
+            modified_unix,
+            attrs: 0,
+            is_dir,
+            is_reparse,
+        });
+    }
+    entries
+}
+
+/// Zero-filename-allocation parallel Win32 `FindFirstFileExW` tree sizer returning
+/// `(logical_bytes, allocated_bytes, file_count)`, never crossing reparse points.
+pub(crate) fn measure_dir_tree_with_alloc_fast(
+    dir: &Path,
+    cancel: Option<&AtomicBool>,
+) -> (u64, u64, u64) {
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return (0, 0, 0);
+    }
+
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        use windows::core::PCWSTR;
+        use windows::Win32::Storage::FileSystem::{
+            FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
+            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FIND_FIRST_EX_LARGE_FETCH,
+            WIN32_FIND_DATAW,
+        };
+
+        let pattern = to_extended_wide(dir, Some("*"));
+        let mut data = WIN32_FIND_DATAW::default();
+        // SAFETY: `pattern` is NUL-terminated UTF-16 and `data` is a valid `WIN32_FIND_DATAW` out-struct.
+        let handle = match unsafe {
+            FindFirstFileExW(
+                PCWSTR(pattern.as_ptr()),
+                FindExInfoBasic,
+                (&mut data as *mut WIN32_FIND_DATAW).cast::<c_void>(),
+                FindExSearchNameMatch,
+                None,
+                FIND_FIRST_EX_LARGE_FETCH,
+            )
+        } {
+            Ok(h) if !h.is_invalid() => FindHandleGuard(h),
+            _ => return (0, 0, 0),
+        };
+
+        let mut direct_bytes = 0u64;
+        let mut direct_alloc = 0u64;
+        let mut direct_files = 0u64;
+        let mut subdirs: Vec<PathBuf> = Vec::new();
+        let mut iter_count = 0u32;
+
+        loop {
+            iter_count = iter_count.wrapping_add(1);
+            if iter_count.is_multiple_of(256) && cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+            {
+                return (direct_bytes, direct_alloc, direct_files);
+            }
+            if !is_dot_or_dotdot(&data.cFileName) {
+                let attrs = data.dwFileAttributes;
+                if (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) == 0 {
+                    if (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
+                        subdirs.push(dir.join(decode_wide_name(&data.cFileName)));
+                    } else {
+                        let size =
+                            ((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64);
+                        direct_bytes = direct_bytes.saturating_add(size);
+                        direct_alloc = direct_alloc.saturating_add(estimate_allocated_bytes(size));
+                        direct_files += 1;
+                    }
+                }
+            }
+            // SAFETY: `handle.0` is a live `FindFirstFileExW` handle and `data` is a valid out-struct.
+            if unsafe { FindNextFileW(handle.0, &mut data) }.is_err() {
+                break;
+            }
+        }
+        drop(handle);
+
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) || subdirs.is_empty() {
+            return (direct_bytes, direct_alloc, direct_files);
+        }
+
+        let (sub_bytes, sub_alloc, sub_files) = if subdirs.len() > 1 {
+            subdirs
+                .par_iter()
+                .map(|sub| measure_dir_tree_with_alloc_fast(sub, cancel))
+                .reduce(
+                    || (0u64, 0u64, 0u64),
+                    |(b1, a1, f1), (b2, a2, f2)| {
+                        (
+                            b1.saturating_add(b2),
+                            a1.saturating_add(a2),
+                            f1.saturating_add(f2),
+                        )
+                    },
+                )
+        } else {
+            measure_dir_tree_with_alloc_fast(&subdirs[0], cancel)
+        };
+
+        (
+            direct_bytes.saturating_add(sub_bytes),
+            direct_alloc.saturating_add(sub_alloc),
+            direct_files.saturating_add(sub_files),
+        )
+    }
+
+    #[cfg(not(windows))]
+    {
+        let entries = enumerate_dir_fast(dir, cancel);
+        let mut bytes = 0u64;
+        let mut alloc = 0u64;
+        let mut files = 0u64;
+        let mut subdirs = Vec::new();
+        for e in entries {
+            if e.is_reparse {
+                continue;
+            }
+            if e.is_dir {
+                subdirs.push(dir.join(e.name));
+            } else {
+                bytes = bytes.saturating_add(e.size_bytes);
+                alloc = alloc.saturating_add(e.allocated_bytes);
+                files += 1;
+            }
+        }
+        let (sb, sa, sf) = subdirs
+            .par_iter()
+            .map(|sub| measure_dir_tree_with_alloc_fast(sub, cancel))
+            .reduce(
+                || (0u64, 0u64, 0u64),
+                |(b1, a1, f1), (b2, a2, f2)| {
+                    (
+                        b1.saturating_add(b2),
+                        a1.saturating_add(a2),
+                        f1.saturating_add(f2),
+                    )
+                },
+            );
+        (
+            bytes.saturating_add(sb),
+            alloc.saturating_add(sa),
+            files.saturating_add(sf),
+        )
+    }
+}
+
+/// Zero-filename-allocation parallel Win32 tree sizer returning `(logical_bytes, file_count)`.
+pub(crate) fn measure_dir_tree_fast(dir: &Path, cancel: Option<&AtomicBool>) -> (u64, u64) {
+    let (bytes, _, files) = measure_dir_tree_with_alloc_fast(dir, cancel);
+    (bytes, files)
 }
 
 /// Converts a filesystem path into a Win32 extended-length UTF-16 null-terminated path
@@ -1409,6 +1807,7 @@ pub(crate) struct FindHandleGuard(pub(crate) windows::Win32::Foundation::HANDLE)
 impl Drop for FindHandleGuard {
     fn drop(&mut self) {
         if !self.0.is_invalid() {
+            // SAFETY: `self.0` is an owned find handle opened by `FindFirstFileExW`.
             unsafe {
                 let _ = windows::Win32::Storage::FileSystem::FindClose(self.0);
             }
@@ -1456,6 +1855,7 @@ fn enumerate_dir_entries(
     let pattern = to_extended_wide(dir_path, Some("*"));
     let mut data = WIN32_FIND_DATAW::default();
 
+    // SAFETY: `pattern` is NUL-terminated UTF-16 and `data` is a valid `WIN32_FIND_DATAW` out-struct.
     let handle = match unsafe {
         FindFirstFileExW(
             PCWSTR(pattern.as_ptr()),
@@ -1504,6 +1904,7 @@ fn enumerate_dir_entries(
             }
         }
 
+        // SAFETY: `handle.0` is a live `FindFirstFileExW` handle and `data` is a valid out-struct.
         if unsafe { FindNextFileW(handle.0, &mut data) }.is_err() {
             break;
         }
@@ -1576,6 +1977,7 @@ pub(crate) fn find_matching_files(dir: &Path, pattern: &str) -> Vec<(PathBuf, u6
 
     let wide = to_extended_wide(dir, Some(pattern));
     let mut data = WIN32_FIND_DATAW::default();
+    // SAFETY: `wide` is NUL-terminated UTF-16 and `data` is a valid `WIN32_FIND_DATAW` out-struct.
     let handle = match unsafe {
         FindFirstFileExW(
             PCWSTR(wide.as_ptr()),
@@ -1602,6 +2004,7 @@ pub(crate) fn find_matching_files(dir: &Path, pattern: &str) -> Vec<(PathBuf, u6
                 matches.push((dir.join(name), size));
             }
         }
+        // SAFETY: `handle.0` is a live `FindFirstFileExW` handle and `data` is a valid out-struct.
         if unsafe { FindNextFileW(handle.0, &mut data) }.is_err() {
             break;
         }
@@ -1716,7 +2119,27 @@ mod tests {
         assert_eq!(no_ext.len(), 1);
         assert_eq!(no_ext[0].name, "README");
 
+        // top_files: full-path mixed-case substring and wildcard matching (zero-alloc path)
+        let full_sub = tree.top_files("bigfolder\\nested\\movie", None, 10);
+        assert_eq!(full_sub.len(), 1);
+        assert_eq!(full_sub[0].name, "movie.mp4");
+        let full_wild = tree.top_files("*\\bigfolder\\*.MP4", None, 10);
+        assert_eq!(full_wild.len(), 2);
+
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn zero_alloc_search_helpers_match_case_insensitively() {
+        assert!(extension_matches_filter("clip.MP4", "mp4"));
+        assert!(!extension_matches_filter("clip.MP4", "mkv"));
+        assert!(extension_matches_filter("README", "(no ext)"));
+        assert!(!extension_matches_filter("README", "txt"));
+        assert!(contains_ascii_ignore_case("BigFolder\\Clip.MP4", "clip.mp4"));
+        assert!(contains_ascii_ignore_case("BigFolder\\Clip.MP4", "bigfolder"));
+        assert!(!contains_ascii_ignore_case("Short", "longer_needle"));
+        assert!(wildcard_match_ignore_case(b"*\\clip.??4", b"C:\\Dir\\CLIP.MP4"));
+        assert!(!wildcard_match_ignore_case(b"*.mkv", b"CLIP.MP4"));
     }
 
     #[test]

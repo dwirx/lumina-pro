@@ -63,6 +63,20 @@ pub fn escape_wmi_path_value(value: &str) -> String {
     value.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
+/// Validates and computes a bounded 1D `SAFEARRAY` element count without signed `i32` overflow.
+#[cfg_attr(
+    not(windows),
+    allow(dead_code, reason = "Used by Windows WMI EDID SAFEARRAY decoding and cross-platform unit tests")
+)]
+fn safe_array_len(lbound: i32, ubound: i32) -> Option<usize> {
+    const MAX_EDID_ELEMENTS: i64 = 4096;
+    if ubound < lbound {
+        return None;
+    }
+    let len = i64::from(ubound) - i64::from(lbound) + 1;
+    (1..=MAX_EDID_ELEMENTS).contains(&len).then_some(len as usize)
+}
+
 #[cfg(windows)]
 mod platform {
     use super::*;
@@ -274,10 +288,7 @@ mod platform {
 
             let lbound = SafeArrayGetLBound(psa, 1).ok()?;
             let ubound = SafeArrayGetUBound(psa, 1).ok()?;
-            if ubound < lbound {
-                return None;
-            }
-            let len = (ubound - lbound + 1) as usize;
+            let len = safe_array_len(lbound, ubound)?;
 
             let mut data_ptr: *mut c_void = std::ptr::null_mut();
             SafeArrayAccessData(psa, &mut data_ptr).ok()?;
@@ -314,6 +325,7 @@ mod platform {
 
     fn query_friendly_names_with_services(services: &IWbemServices) -> HashMap<String, String> {
         let mut map = HashMap::new();
+        // SAFETY: `services` is a connected `IWbemServices` proxy and WQL strings are valid BSTRs.
         let enumerator = unsafe {
             services.ExecQuery(
                 &BSTR::from("WQL"),
@@ -377,6 +389,7 @@ mod platform {
         let names_ref = cached_edid.or(fresh_edid.as_ref());
         let mut monitors = Vec::new();
 
+        // SAFETY: `services` is a connected `IWbemServices` proxy and WQL strings are valid BSTRs.
         let enumerator = unsafe {
             services.ExecQuery(
                 &BSTR::from("WQL"),
@@ -548,7 +561,7 @@ mod platform {
 }
 
 /// Enumerates WMI brightness monitors alongside an EDID friendly-name lookup map.
-#[allow(dead_code)]
+#[allow(dead_code, reason = "Public WMI enumeration convenience wrapper retained alongside enumerate_monitors_with_edid")]
 pub fn enumerate_monitors() -> (Vec<WmiMonitor>, HashMap<String, String>) {
     platform::enumerate_wmi_monitors()
 }
@@ -562,7 +575,7 @@ pub fn enumerate_monitors_with_edid(
 }
 
 /// Queries EDID user-friendly monitor names from `WmiMonitorID` (best-effort).
-#[allow(dead_code)]
+#[allow(dead_code, reason = "Public EDID name query helper retained for standalone callers")]
 pub fn query_edid_friendly_names() -> HashMap<String, String> {
     platform::query_edid_friendly_names()
 }
@@ -570,4 +583,19 @@ pub fn query_edid_friendly_names() -> HashMap<String, String> {
 /// Sets brightness (`0..=100`) on a WMI monitor by `InstanceName`.
 pub fn set_brightness(instance_name: &str, percent: u8) -> Result<u8, BrightnessError> {
     platform::set_wmi_brightness(instance_name, percent)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn safe_array_len_rejects_inverted_overflowing_and_excessive_bounds() {
+        assert_eq!(safe_array_len(0, 0), Some(1));
+        assert_eq!(safe_array_len(0, 12), Some(13));
+        assert_eq!(safe_array_len(5, 4), None);
+        assert_eq!(safe_array_len(i32::MIN, i32::MAX), None);
+        assert_eq!(safe_array_len(0, 10_000), None);
+        assert_eq!(safe_array_len(0, 4095), Some(4096));
+    }
 }

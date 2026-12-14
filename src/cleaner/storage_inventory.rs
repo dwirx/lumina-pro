@@ -177,8 +177,12 @@ pub fn discover(cancel: &AtomicBool, send: impl Fn(Update) + Sync) {
     let deadline = Instant::now() + Duration::from_secs(22);
     let measure = |(index, root): (usize, &PathBuf)| {
         let size = if !cancel.load(Ordering::Relaxed) && Instant::now() < deadline {
-            crate::backend::apps::folder_bytes(root, cancel)
-                .map_or(Size::Unavailable, Size::Measured)
+            let (bytes, _) = super::scanner::measure_dir_tree_fast(root, Some(cancel));
+            if cancel.load(Ordering::Relaxed) {
+                Size::Unavailable
+            } else {
+                Size::Measured(bytes)
+            }
         } else {
             Size::Unavailable
         };

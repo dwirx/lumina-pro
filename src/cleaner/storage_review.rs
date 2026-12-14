@@ -518,8 +518,14 @@ fn configured_folder(_: &Path, _: &str) -> Option<PathBuf> {
     None
 }
 
+/// Normalizes a WSL `BasePath` registry value, stripping any `\\?\` extended-length prefix
+/// commonly written by Windows Lxss before checking fixed-drive/reparse rules or displaying it.
+fn normalize_wsl_base_path(raw: &str) -> PathBuf {
+    super::scanner::normalize_display_path(&PathBuf::from(raw.trim()))
+}
+
 #[cfg(windows)]
-fn wsl_roots() -> Vec<Option<PathBuf>> {
+pub(super) fn wsl_distro_roots() -> Vec<PathBuf> {
     let Ok(distros) = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
         .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Lxss")
     else {
@@ -533,18 +539,21 @@ fn wsl_roots() -> Vec<Option<PathBuf>> {
         .filter_map(|key| {
             key.get_value::<String, _>("BasePath")
                 .ok()
-                .map(PathBuf::from)
+                .map(|raw| normalize_wsl_base_path(&raw))
         })
         .filter(|path| {
             on_fixed_drive(path) && super::is_plain_path(path) && path.join("ext4.vhdx").is_file()
         })
-        .map(Some)
         .collect()
 }
 
 #[cfg(not(windows))]
-fn wsl_roots() -> Vec<Option<PathBuf>> {
+pub(super) fn wsl_distro_roots() -> Vec<PathBuf> {
     Vec::new()
+}
+
+fn wsl_roots() -> Vec<Option<PathBuf>> {
+    wsl_distro_roots().into_iter().map(Some).collect()
 }
 
 pub fn downloads() -> Option<PathBuf> {
@@ -585,6 +594,7 @@ fn drive_type(path: &Path) -> u32 {
             _ => return 0,
         };
         let wide = [u16::from(letter), u16::from(b':'), u16::from(b'\\'), 0];
+        // SAFETY: `wide` is a NUL-terminated UTF-16 drive root string (`X:\`).
         unsafe { GetDriveTypeW(windows::core::PCWSTR(wide.as_ptr())) }
     }
     #[cfg(not(windows))]
@@ -597,6 +607,7 @@ fn windows_folder(id: &windows::core::GUID) -> Option<PathBuf> {
     use windows::Win32::System::Com::CoTaskMemFree;
     use windows::Win32::UI::Shell::{SHGetKnownFolderPath, KF_FLAG_DEFAULT};
 
+    // SAFETY: `id` is a valid KNOWNFOLDERID GUID and the returned COM task memory string is freed with `CoTaskMemFree`.
     unsafe {
         let wide = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok()?;
         let path = PathBuf::from(std::ffi::OsString::from_wide(wide.as_wide()));
@@ -644,5 +655,17 @@ mod tests {
         assert_eq!(review.scanned, 4);
         assert_eq!(review.files.len(), 1);
         assert_eq!(review.files[0].item.name, "old.MSI");
+    }
+
+    #[test]
+    fn normalize_wsl_base_path_strips_verbatim_prefix_and_trailing_slash() {
+        assert_eq!(
+            normalize_wsl_base_path(r"\\?\C:\Users\Alice\AppData\Local\WSL\Ubuntu\"),
+            PathBuf::from(r"C:\Users\Alice\AppData\Local\WSL\Ubuntu")
+        );
+        assert_eq!(
+            normalize_wsl_base_path(r"d:/WSL/Debian/"),
+            PathBuf::from(r"D:\WSL\Debian")
+        );
     }
 }

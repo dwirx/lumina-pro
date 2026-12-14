@@ -85,6 +85,7 @@ mod win {
     impl Apartment {
         pub fn enter() -> Result<Self, crate::types::CleanerError> {
             use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
+            // SAFETY: Initializes COM STA on the current thread; paired with `CoUninitialize` in `Drop` when `S_OK`/`S_FALSE`.
             let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
             if hr == RPC_E_CHANGED_MODE {
                 return Ok(Self(false));
@@ -99,6 +100,7 @@ mod win {
     impl Drop for Apartment {
         fn drop(&mut self) {
             if self.0 {
+                // SAFETY: `self.0` is true only when `CoInitializeEx` succeeded on this thread.
                 unsafe { CoUninitialize() }
             }
         }
@@ -117,6 +119,7 @@ mod win {
             return None;
         }
         let path: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: Caller holds an initialized COM apartment; `path` is NUL-terminated UTF-16 and `raw` is a valid out-buffer.
         unsafe {
             let link: IShellLinkW =
                 CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;

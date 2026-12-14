@@ -10,7 +10,7 @@ pub struct Sensors {
 }
 
 #[cfg(not(windows))]
-#[allow(dead_code)]
+#[allow(dead_code, reason = "Fallback stub compiled only on non-Windows targets")]
 pub fn latest() -> Sensors {
     Sensors::default()
 }
@@ -133,7 +133,7 @@ mod native {
     use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
     use windows::Win32::System::Wmi::{
         IWbemClassObject, IWbemLocator, IWbemServices, WbemLocator, WBEM_FLAG_FORWARD_ONLY,
-        WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_INFINITE,
+        WBEM_FLAG_RETURN_IMMEDIATELY,
     };
 
     use super::{acpi_deci_kelvin_to_celsius, kelvin_to_celsius, parse_nvidia_smi_metrics, Sensors};
@@ -148,6 +148,7 @@ mod native {
 
     impl WinRtComGuard {
         fn init() -> Option<Self> {
+            // SAFETY: Called on a dedicated background sensor thread; paired with `RoUninitialize` on drop.
             let res = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
             match res {
                 Ok(()) => Some(Self {
@@ -167,6 +168,7 @@ mod native {
     impl Drop for WinRtComGuard {
         fn drop(&mut self) {
             if self.should_uninit {
+                // SAFETY: `should_uninit` is true only when this guard successfully initialized WinRT/COM.
                 unsafe { RoUninitialize() };
             }
         }
@@ -175,6 +177,7 @@ mod native {
     fn init_com_security_once() {
         static INIT: OnceLock<()> = OnceLock::new();
         INIT.get_or_init(|| {
+            // SAFETY: Process-wide COM security initialization invoked at most once via `OnceLock`.
             let res = unsafe {
                 CoInitializeSecurity(
                     None,
@@ -196,11 +199,13 @@ mod native {
 
     fn create_locator() -> Option<IWbemLocator> {
         init_com_security_once();
+        // SAFETY: COM is initialized on this thread by `WinRtComGuard` and `WbemLocator` is a standard CLSID.
         unsafe { CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER) }.ok()
     }
 
     fn connect_namespace(locator: &IWbemLocator, namespace: &str) -> Option<IWbemServices> {
         let ns = BSTR::from(namespace);
+        // SAFETY: `locator` is a valid COM pointer and all BSTR parameters are valid.
         let services: IWbemServices = unsafe {
             locator.ConnectServer(
                 &ns,
@@ -213,6 +218,7 @@ mod native {
             )
         }
         .ok()?;
+        // SAFETY: `services` is a live `IWbemServices` COM proxy returned by `ConnectServer`.
         unsafe {
             CoSetProxyBlanket(
                 &services,
@@ -234,6 +240,7 @@ mod native {
         query: &str,
         mut on_row: impl FnMut(&IWbemClassObject),
     ) {
+        // SAFETY: `services` is a connected `IWbemServices` proxy and WQL strings are valid BSTRs.
         let Ok(enumerator) = (unsafe {
             services.ExecQuery(
                 &BSTR::from("WQL"),
@@ -247,7 +254,7 @@ mod native {
         loop {
             let mut objects: [Option<IWbemClassObject>; 1] = [None];
             let mut returned: u32 = 0;
-            // Bounded 3-second timeout per step (mirrors `-OperationTimeoutSec 3`).
+            // SAFETY: `objects` has capacity 1 and `returned` is a valid writable out-pointer.
             let hr = unsafe { enumerator.Next(3000, &mut objects, &mut returned) };
             if hr.is_err() || returned == 0 {
                 break;
@@ -256,12 +263,12 @@ mod native {
                 on_row(&obj);
             }
         }
-        let _ = WBEM_INFINITE;
     }
 
     fn get_string_prop(obj: &IWbemClassObject, name: &str) -> Option<String> {
         let mut val = VARIANT::default();
         let prop = HSTRING::from(name);
+        // SAFETY: `obj` is a valid WMI object and `val` is a default-initialized `VARIANT` out-pointer.
         unsafe { obj.Get(&prop, 0, &mut val, None, None).ok()? };
         BSTR::try_from(&val).ok().map(|b| b.to_string())
     }
@@ -269,7 +276,9 @@ mod native {
     fn get_f64_prop(obj: &IWbemClassObject, name: &str) -> Option<f64> {
         let mut val = VARIANT::default();
         let prop = HSTRING::from(name);
+        // SAFETY: `obj` is a valid WMI object and `val` is a default-initialized `VARIANT` out-pointer.
         unsafe { obj.Get(&prop, 0, &mut val, None, None).ok()? };
+        // SAFETY: Each union arm read below is guarded by its matching `vt` discriminant.
         unsafe {
             let raw = val.as_raw();
             let vt = raw.Anonymous.Anonymous.vt;
@@ -303,7 +312,9 @@ mod native {
     fn get_u64_prop(obj: &IWbemClassObject, name: &str) -> Option<u64> {
         let mut val = VARIANT::default();
         let prop = HSTRING::from(name);
+        // SAFETY: `obj` is a valid WMI object and `val` is a default-initialized `VARIANT` out-pointer.
         unsafe { obj.Get(&prop, 0, &mut val, None, None).ok()? };
+        // SAFETY: Each union arm read below is guarded by its matching `vt` discriminant.
         unsafe {
             let raw = val.as_raw();
             let vt = raw.Anonymous.Anonymous.vt;
@@ -551,6 +562,7 @@ mod native {
         static PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
         PATH.get_or_init(|| {
             let mut buffer = [0u16; 1024];
+            // SAFETY: `buffer` is a valid writable 1024-element UTF-16 slice passed to `GetSystemDirectoryW`.
             let len = unsafe { GetSystemDirectoryW(Some(&mut buffer)) } as usize;
             if len == 0 || len >= buffer.len() {
                 return None;
@@ -563,24 +575,56 @@ mod native {
     }
 
     fn read_nvidia_smi_gpu() -> (Option<f64>, Option<f64>) {
+        use std::io::Read as _;
+
         let Some(path) = nvidia_smi_path() else {
             return (None, None);
         };
-        let Ok(output) = Command::new(path)
+        let Ok(mut child) = Command::new(path)
             .args([
                 "--query-gpu=temperature.gpu,power.draw",
                 "--format=csv,noheader,nounits",
             ])
             .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
             .creation_flags(CREATE_NO_WINDOW.0)
-            .output()
+            .spawn()
         else {
             return (None, None);
         };
-        if !output.status.success() {
+
+        // Bounded 3-second wait so a hung Optimus/GPU driver can never wedge the sensors worker.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Some(status),
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break None;
+                    }
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+            }
+        };
+        let Some(status) = status else {
+            return (None, None);
+        };
+        if !status.success() {
             return (None, None);
         }
-        parse_nvidia_smi_metrics(&String::from_utf8_lossy(&output.stdout))
+        let mut stdout = String::new();
+        if let Some(pipe) = child.stdout.take() {
+            let _ = pipe.take(8192).read_to_string(&mut stdout);
+        }
+        parse_nvidia_smi_metrics(&stdout)
     }
 
     pub fn read_sensors() -> Sensors {

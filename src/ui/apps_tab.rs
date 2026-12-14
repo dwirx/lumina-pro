@@ -69,7 +69,8 @@ pub struct AppsTab {
     cleanup_report: Option<CleanupReport>,
     inventory_generation: u64,
     sizes_generation: u64,
-    cached_list_key: (u64, u64, View, bool, String, usize, usize),
+    cached_list_key: (u64, u64, View, bool, usize, usize),
+    cached_list_query: String,
     cached_list_indices: Vec<usize>,
 }
 
@@ -347,11 +348,10 @@ impl AppsTab {
             },
             self.view,
             self.largest_first,
-            raw_query.to_owned(),
             self.inventory.installed.len(),
             self.inventory.removed.len(),
         );
-        if self.cached_list_key != cache_key {
+        if self.cached_list_key != cache_key || self.cached_list_query != raw_query {
             let query = raw_query.trim().to_lowercase();
             let matches = |app: &AppIdentity| {
                 query.is_empty()
@@ -396,6 +396,8 @@ impl AppsTab {
             }
             self.cached_list_indices = indices;
             self.cached_list_key = cache_key;
+            self.cached_list_query.clear();
+            self.cached_list_query.push_str(raw_query);
         }
         if self.cached_list_indices.is_empty() {
             ui.label(if self.worker.is_some() {
@@ -578,21 +580,22 @@ impl AppsTab {
         if cancel {
             self.confirmation = None;
         } else if confirmed {
-            let action = self.confirmation.take().expect("confirmation is active");
-            self.message = None;
-            self.cleanup_report = None;
-            match action {
-                Action::Uninstall(app) => {
-                    self.run(ctx, format!("Uninstalling {}…", app.name), move || {
-                        let result = apps::uninstall(&app);
-                        Completed::Uninstall(app, result)
-                    })
-                }
-                Action::Cleanup(app, targets) => {
-                    self.run(ctx, "Cleaning selected leftovers", move || {
-                        let result = apps::cleanup(&app, &targets);
-                        Completed::Cleanup(apps::refresh(), result)
-                    })
+            if let Some(action) = self.confirmation.take() {
+                self.message = None;
+                self.cleanup_report = None;
+                match action {
+                    Action::Uninstall(app) => {
+                        self.run(ctx, format!("Uninstalling {}…", app.name), move || {
+                            let result = apps::uninstall(&app);
+                            Completed::Uninstall(app, result)
+                        })
+                    }
+                    Action::Cleanup(app, targets) => {
+                        self.run(ctx, "Cleaning selected leftovers", move || {
+                            let result = apps::cleanup(&app, &targets);
+                            Completed::Cleanup(apps::refresh(), result)
+                        })
+                    }
                 }
             }
         }

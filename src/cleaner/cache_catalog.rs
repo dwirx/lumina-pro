@@ -166,10 +166,12 @@ pub(super) fn desktop_paths(local: Option<&Path>, roaming: Option<&Path>) -> Cac
         }
         extend_existing(
             roaming,
-            &[
-                r"Zoom\data\Cache",
-            ],
+            &[r"Zoom\data\Cache"],
             &mut paths.rebuildable,
+        );
+        collect_profile(
+            &roaming.join(r"Zoom\data\WebView2\EBWebView\Default"),
+            &mut paths,
         );
         for root in super::deep_catalog::CHAT_ROAMING {
             let app = roaming.join(root);
@@ -185,10 +187,12 @@ pub(super) fn desktop_paths(local: Option<&Path>, roaming: Option<&Path>) -> Cac
         );
     }
     if let Some(local) = local {
+        let teams_webview = local
+            .join(r"Packages\MSTeams_8wekyb3d8bbwe\LocalCache\Microsoft\MSTeams\EBWebView");
+        extend_existing(&teams_webview, CHROMIUM_SHARED_CACHES, &mut paths.rebuildable);
+        collect_profile(&teams_webview.join("Default"), &mut paths);
         collect_profile(
-            &local.join(
-                r"Packages\MSTeams_8wekyb3d8bbwe\LocalCache\Microsoft\MSTeams\EBWebView\Default",
-            ),
+            &local.join(r"Microsoft\Office\16.0\Wef\webview2\EBWebView\Default"),
             &mut paths,
         );
         extend_existing(
@@ -198,6 +202,8 @@ pub(super) fn desktop_paths(local: Option<&Path>, roaming: Option<&Path>) -> Cac
                 r"Microsoft\OneDrive\logs",
                 r"Google\DriveFS\Logs",
                 r"Microsoft\Terminal Server Client\Cache",
+                r"Sublime Text\Cache",
+                r"Zed\logs",
             ],
             &mut paths.rebuildable,
         );
@@ -493,32 +499,16 @@ fn is_plain_dir_under_verified_base(base: &Path, path: &Path) -> bool {
 }
 
 pub(super) fn child_directories(root: &Path) -> impl Iterator<Item = PathBuf> {
-    let entries = is_plain_dir(root)
-        .then(|| std::fs::read_dir(root).ok())
-        .flatten();
-    entries.into_iter().flatten().filter_map(|entry| {
-        let entry = entry.ok()?;
-        let path = entry.path();
-        #[cfg(windows)]
-        {
-            use windows::Win32::Storage::FileSystem::{
-                FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-            };
-            // On Windows, DirEntry::metadata uses WIN32_FIND_DATAW (does not follow symlinks).
-            use std::os::windows::fs::MetadataExt;
-            let meta = entry.metadata().ok()?;
-            let attrs = meta.file_attributes();
-            ((attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0
-                && (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) == 0)
-                .then_some(path)
-        }
-        #[cfg(not(windows))]
-        {
-            std::fs::symlink_metadata(&path)
-                .is_ok_and(|meta| meta.is_dir() && !is_reparse(&meta))
-                .then_some(path)
-        }
-    })
+    let dirs: Vec<PathBuf> = if is_plain_dir(root) {
+        super::scanner::enumerate_dir_fast(root, None)
+            .into_iter()
+            .filter(|e| e.is_dir && !e.is_reparse)
+            .map(|e| root.join(e.name))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    dirs.into_iter()
 }
 
 pub(super) fn is_plain_dir(path: &Path) -> bool {
@@ -610,6 +600,7 @@ fn windows_file_attrs(path: &Path) -> Option<u32> {
     } else {
         overflow.as_ptr()
     };
+    // SAFETY: `ptr` points to a NUL-terminated UTF-16 path stored in `stack` or `overflow` for the call's duration.
     let attrs = unsafe { GetFileAttributesW(PCWSTR(ptr)) };
     (attrs != INVALID_FILE_ATTRIBUTES).then_some(attrs)
 }

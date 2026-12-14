@@ -77,6 +77,17 @@ impl MeterWorker {
     }
 }
 
+const METER_STALENESS_LIMIT: Duration = Duration::from_secs(8);
+
+fn merge_meter_reading(
+    current: Option<MeterReading>,
+    incoming: Option<MeterReading>,
+    now: Instant,
+) -> Option<MeterReading> {
+    let latest = incoming.or(current);
+    latest.filter(|reading| now.saturating_duration_since(reading.at) <= METER_STALENESS_LIMIT)
+}
+
 impl LocalMeter {
     pub fn poll(&mut self, address: Option<Ipv4Addr>, now: Instant) -> Option<MeterReading> {
         if self.address != address {
@@ -92,15 +103,16 @@ impl LocalMeter {
         let worker = self.worker.as_ref()?;
         while let Ok((response_address, reading)) = worker.replies.try_recv() {
             if address == response_address {
-                self.reading = reading;
+                if let Some(fresh) = reading {
+                    self.reading = Some(fresh);
+                }
             }
         }
         if self.next_request.is_none_or(|deadline| now >= deadline) {
             let _ = worker.requests.try_send(address);
             self.next_request = Some(now + SAMPLE_INTERVAL);
         }
-        self.reading
-            .filter(|reading| now.saturating_duration_since(reading.at) <= Duration::from_secs(8))
+        merge_meter_reading(self.reading, None, now)
     }
 }
 
@@ -149,5 +161,29 @@ mod tests {
         assert_eq!(watts(br#"{"voltage":225,"current":0.12}"#), None);
         assert_eq!(watts(br#"{"apower":-12}"#), None);
         fixture.join().unwrap();
+    }
+
+    #[test]
+    fn transient_meter_drop_preserves_recent_reading_until_staleness_window_expires() {
+        let addr = Ipv4Addr::new(192, 168, 1, 50);
+        let t0 = Instant::now();
+        let fresh = MeterReading {
+            address: addr,
+            watts: 31.5,
+            at: t0,
+        };
+        // A single failed poll (`None`) within 8s keeps the last valid reading without flickering.
+        let held = merge_meter_reading(Some(fresh), None, t0 + Duration::from_secs(3));
+        assert_eq!(held.map(|r| r.watts), Some(31.5));
+        // Past the 8s staleness limit, the stale reading expires cleanly.
+        assert!(merge_meter_reading(Some(fresh), None, t0 + Duration::from_secs(9)).is_none());
+        // A newer valid reading replaces the previous one immediately.
+        let newer = MeterReading {
+            address: addr,
+            watts: 42.0,
+            at: t0 + Duration::from_secs(2),
+        };
+        let updated = merge_meter_reading(Some(fresh), Some(newer), t0 + Duration::from_secs(3));
+        assert_eq!(updated.map(|r| r.watts), Some(42.0));
     }
 }

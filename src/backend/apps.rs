@@ -428,7 +428,7 @@ mod platform {
                     AppSource::ScoopGlobal => {
                         scoop_apps(roots.global.as_deref(), roots.user.as_deref(), true)
                     }
-                    AppSource::Store => unreachable!(),
+                    AppSource::Store => Ok(Vec::new()),
                 };
                 local.push((source, result));
             }
@@ -464,7 +464,9 @@ mod platform {
             AppSource::DesktopUser => (HKEY_CURRENT_USER, KEY_READ),
             AppSource::Desktop64 => (HKEY_LOCAL_MACHINE, KEY_READ | KEY_WOW64_64KEY),
             AppSource::Desktop32 => (HKEY_LOCAL_MACHINE, KEY_READ | KEY_WOW64_32KEY),
-            _ => unreachable!(),
+            AppSource::ScoopUser | AppSource::ScoopGlobal | AppSource::Store => {
+                return Ok(Vec::new());
+            }
         };
         let root = match RegKey::predef(hive).open_subkey_with_flags(UNINSTALL_KEY, flags) {
             Ok(root) => root,
@@ -606,7 +608,8 @@ mod platform {
         if !output.status.success() {
             bail!("{}", command_error(&output.stderr));
         }
-        let packages: Vec<StorePackage> = serde_json::from_slice(&output.stdout)
+        let stdout = strip_utf8_bom(&output.stdout);
+        let packages: Vec<StorePackage> = serde_json::from_slice(stdout)
             .context("Windows package list could not be read")?;
         let mut seen = HashSet::new();
         Ok(packages
@@ -935,8 +938,11 @@ mod platform {
 
     impl Job {
         fn attach(process: HANDLE) -> Option<Self> {
+            // SAFETY: Creating an unnamed job object has no pointer preconditions; owned handle is closed via `Job::drop`.
             let job = unsafe { CreateJobObjectW(None, PCWSTR::null()) }.ok()?;
+            // SAFETY: `job` is a freshly created job handle and `process` is a valid live process handle.
             if unsafe { AssignProcessToJobObject(job, process) }.is_err() {
+                // SAFETY: `job` was created above and is closed once on error before returning `None`.
                 unsafe {
                     let _ = CloseHandle(job);
                 }
@@ -948,6 +954,7 @@ mod platform {
         fn active_processes(&self) -> Option<u32> {
             let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
             let mut returned = 0;
+            // SAFETY: `self.0` is an open job handle and `info` has exact byte size matching the info class.
             let result = unsafe {
                 QueryInformationJobObject(
                     self.0,
@@ -964,6 +971,7 @@ mod platform {
 
     impl Drop for Job {
         fn drop(&mut self) {
+            // SAFETY: `self.0` is an exclusively owned Win32 job handle closed once on drop.
             unsafe {
                 let _ = CloseHandle(self.0);
             }
@@ -987,6 +995,7 @@ mod platform {
             nShow: SW_SHOWNORMAL.0,
             ..Default::default()
         };
+        // SAFETY: `info.cbSize` is initialized and all UTF-16 string buffers outlive `ShellExecuteExW`.
         let launch = unsafe { ShellExecuteExW(&mut info) };
         if !elevate
             && launch
@@ -994,6 +1003,7 @@ mod platform {
                 .is_err_and(|error| error.code() == ERROR_ELEVATION_REQUIRED.to_hresult())
         {
             info.lpVerb = w!("runas");
+            // SAFETY: `info` fields and referenced UTF-16 buffers remain valid for the elevated retry.
             unsafe { ShellExecuteExW(&mut info) }
                 .context("Windows could not start the app uninstaller")?;
         } else {
@@ -1003,6 +1013,7 @@ mod platform {
             bail!("Windows did not provide an uninstaller process to wait for.");
         }
         let job = Job::attach(info.hProcess);
+        // SAFETY: `info.hProcess` was verified valid above, is waited on synchronously, and closed once before returning.
         let result = unsafe {
             let wait = WaitForSingleObject(info.hProcess, INFINITE);
             let mut code = 0;
@@ -2039,6 +2050,7 @@ mod platform {
     fn registry_key_is_regular(key: &str) -> bool {
         let key = wide(OsStr::new(key));
         let mut handle = HKEY::default();
+        // SAFETY: `key` is NUL-terminated UTF-16 and `handle` receives the opened key closed below.
         let status = unsafe {
             RegOpenKeyExW(
                 NATIVE_HKCU,
@@ -2053,6 +2065,7 @@ mod platform {
         }
         let mut kind = REG_VALUE_TYPE::default();
         let mut size = 0;
+        // SAFETY: `handle` is an open registry key queried with valid out-pointers and closed once before returning.
         let status = unsafe {
             let result = RegQueryValueExW(
                 handle,
@@ -2253,6 +2266,7 @@ mod platform {
 
     impl Apartment {
         fn new() -> Result<Self> {
+            // SAFETY: Initializes STA COM on the current thread; paired with `CoUninitialize` in `Drop`.
             let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
             if hr == RPC_E_CHANGED_MODE {
                 Ok(Self {
@@ -2270,6 +2284,7 @@ mod platform {
     impl Drop for Apartment {
         fn drop(&mut self) {
             if self.should_uninit {
+                // SAFETY: `should_uninit` is true only when `CoInitializeEx` succeeded in `Apartment::new`.
                 unsafe { CoUninitialize() };
             }
         }
@@ -2368,7 +2383,7 @@ mod platform {
                 if entries > 50_000 || depth > 32 {
                     bail!("Folder exceeds the safe review limit");
                 }
-                let meta = fs::symlink_metadata(child.path())?;
+                let meta = child.metadata()?;
                 if protected(&meta) {
                     bail!("Folder contains a protected path or link");
                 }
@@ -2600,11 +2615,13 @@ mod platform {
                 ]
                 .into_iter()
                 .filter_map(|(name, id)| {
+                    // SAFETY: `id` is a known Shell `KNOWNFOLDERID`; returned PWSTR is freed below via `CoTaskMemFree`.
                     let pointer =
                         unsafe { SHGetKnownFolderPath(&id, KF_FLAG_DEFAULT, HANDLE::default()) }
                             .ok()?;
-                    // The Shell owns the returned buffer until CoTaskMemFree.
+                    // SAFETY: `pointer` is a non-null NUL-terminated UTF-16 string owned by the Shell until `CoTaskMemFree`.
                     let path = unsafe { PathBuf::from(OsString::from_wide(pointer.as_wide())) };
+                    // SAFETY: `pointer` was allocated by `SHGetKnownFolderPath` and is freed once after copying.
                     unsafe { CoTaskMemFree(Some(pointer.0.cast())) };
                     local_path(&path).then_some((name, path))
                 })
@@ -2620,6 +2637,7 @@ mod platform {
 
     fn system_directory() -> Result<PathBuf> {
         let mut buffer = vec![0; 32_768];
+        // SAFETY: `buffer` is a valid writable UTF-16 slice passed to `GetSystemDirectoryW`.
         let length = unsafe { GetSystemDirectoryW(Some(&mut buffer)) } as usize;
         if length == 0 || length >= buffer.len() {
             bail!("Windows system directory is unavailable");
@@ -2637,6 +2655,10 @@ mod platform {
             .creation_flags(CREATE_NO_WINDOW.0)
             .stdin(Stdio::null());
         command
+    }
+
+    fn strip_utf8_bom(bytes: &[u8]) -> &[u8] {
+        bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes)
     }
 
     fn command_error(stderr: &[u8]) -> String {
@@ -3016,6 +3038,13 @@ mod platform {
             assert!(found
                 .iter()
                 .any(|item| item.target == LeftoverTarget::UserRegistry(path.clone())));
+        }
+
+        #[test]
+        fn strip_utf8_bom_allows_powershell_json_parsing() {
+            let with_bom = b"\xEF\xBB\xBF[]";
+            assert_eq!(strip_utf8_bom(with_bom), b"[]");
+            assert_eq!(strip_utf8_bom(b"[]"), b"[]");
         }
 
         #[test]

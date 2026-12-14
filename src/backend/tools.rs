@@ -55,6 +55,7 @@ mod desktop_icons {
     }
 
     fn find_shell_def_view() -> Option<HWND> {
+        // SAFETY: `FindWindowW`/`FindWindowExW` accept static UTF-16 class literals and `found` outlives `EnumWindows`.
         unsafe {
             if let Ok(progman) = FindWindowW(w!("Progman"), None) {
                 if !progman.0.is_null() {
@@ -82,6 +83,7 @@ mod desktop_icons {
 
     pub fn is_hidden() -> bool {
         if let Some(def_view) = find_shell_def_view() {
+            // SAFETY: `def_view` was found by `find_shell_def_view` and Win32 validates HWNDs safely.
             unsafe {
                 if let Ok(list_view) =
                     FindWindowExW(def_view, HWND(std::ptr::null_mut()), w!("SysListView32"), None)
@@ -105,6 +107,7 @@ mod desktop_icons {
         let Some(def_view) = find_shell_def_view() else {
             return Err("Could not locate Windows desktop shell view (Explorer may not be running)".into());
         };
+        // SAFETY: `def_view` is the desktop `SHELLDLL_DefView` handle and `WM_COMMAND` carries no pointers.
         unsafe {
             let _ = SendMessageW(
                 def_view,
@@ -136,47 +139,7 @@ pub fn toggle_desktop_icons() -> Result<bool, String> {
 }
 
 // ---------------------------------------------------------------------------
-// 2. Launch at Windows Startup
-// ---------------------------------------------------------------------------
-
-#[cfg(windows)]
-pub fn is_launch_at_startup() -> bool {
-    let hkcu = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
-    hkcu.open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Run")
-        .ok()
-        .and_then(|key| key.get_value::<String, _>("LuminaPro").ok())
-        .is_some_and(|v| !v.trim().is_empty())
-}
-
-#[cfg(not(windows))]
-pub fn is_launch_at_startup() -> bool {
-    false
-}
-
-#[cfg(windows)]
-pub fn set_launch_at_startup(enabled: bool) -> Result<(), String> {
-    let hkcu = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
-    let (key, _) = hkcu
-        .create_subkey(r"Software\Microsoft\Windows\CurrentVersion\Run")
-        .map_err(|e| format!("Registry access failed: {e}"))?;
-    if enabled {
-        let exe = std::env::current_exe().map_err(|e| format!("Could not resolve exe path: {e}"))?;
-        let value = format!("\"{}\"", exe.display());
-        key.set_value("LuminaPro", &value)
-            .map_err(|e| format!("Failed to write startup entry: {e}"))?;
-    } else {
-        let _ = key.delete_value("LuminaPro");
-    }
-    Ok(())
-}
-
-#[cfg(not(windows))]
-pub fn set_launch_at_startup(_enabled: bool) -> Result<(), String> {
-    Err("Windows startup registration is only supported on Windows".into())
-}
-
-// ---------------------------------------------------------------------------
-// 3. Open URL in default browser
+// 2. Open URL in default browser
 // ---------------------------------------------------------------------------
 
 #[cfg(windows)]
@@ -187,6 +150,7 @@ pub fn open_url(url: &str) -> Result<(), String> {
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
     let target = HSTRING::from(url);
+    // SAFETY: `target` is a valid NUL-terminated UTF-16 `HSTRING` passed to `ShellExecuteW`.
     let result = unsafe {
         ShellExecuteW(
             HWND(std::ptr::null_mut()),
@@ -224,7 +188,7 @@ pub struct NetworkInfo {
     pub proxy: String,
 }
 
-#[allow(dead_code)]
+#[allow(dead_code, reason = "Crate-internal convenience wrapper retained alongside hidden_program")]
 pub(crate) fn hidden_command(program: &str) -> Command {
     hidden_program(Path::new(program))
 }
@@ -242,6 +206,7 @@ pub(crate) fn hidden_program(program: &Path) -> Command {
         };
         system_program.and_then(|relative| {
             let mut buffer = [0u16; 1024];
+            // SAFETY: `buffer` is a valid writable 1024-element UTF-16 slice passed to `GetSystemDirectoryW`.
             let length = unsafe { GetSystemDirectoryW(Some(&mut buffer)) } as usize;
             (length > 0 && length < buffer.len())
                 .then(|| PathBuf::from(OsString::from_wide(&buffer[..length])).join(relative))
@@ -348,6 +313,7 @@ fn query_active_adapter_native() -> Option<NetworkInfo> {
         ) -> u32;
     }
 
+    // SAFETY: Caller must provide a `SocketAddress` populated by `GetAdaptersAddresses` pointing inside the live buffer.
     unsafe fn parse_sockaddr(sa: SocketAddress) -> Option<IpAddr> {
         let ptr = sa.sockaddr;
         let len = usize::try_from(sa.sockaddr_length).ok()?;
@@ -377,6 +343,7 @@ fn query_active_adapter_native() -> Option<NetworkInfo> {
             return None;
         }
         buffer.resize((size as usize).div_ceil(8), 0);
+        // SAFETY: `buffer` is 8-byte aligned with capacity `>= size` bytes; `size` is a valid in/out pointer.
         let status = unsafe {
             GetAdaptersAddresses(
                 AF_UNSPEC,
@@ -401,6 +368,7 @@ fn query_active_adapter_native() -> Option<NetworkInfo> {
     let mut fallback: Option<NetworkInfo> = None;
     let mut curr = buffer.as_ptr().cast::<IpAdapterAddressesHead>();
     while !curr.is_null() {
+        // SAFETY: `curr` walks the linked list written by `GetAdaptersAddresses` inside the live `buffer`.
         let adapter = unsafe { &*curr };
         curr = adapter.next;
 
@@ -412,8 +380,10 @@ fn query_active_adapter_native() -> Option<NetworkInfo> {
         let mut ipv6s = Vec::new();
         let mut ua = adapter.first_unicast_address;
         while !ua.is_null() {
+            // SAFETY: `ua` walks unicast entries owned by `buffer` while `buffer` stays alive.
             let entry = unsafe { &*ua };
             ua = entry.next;
+            // SAFETY: `entry.address` was populated by `GetAdaptersAddresses` within `buffer`.
             if let Some(ip) = unsafe { parse_sockaddr(entry.address) } {
                 match ip {
                     IpAddr::V4(v4) => ipv4s.push(v4.to_string()),
@@ -425,8 +395,10 @@ fn query_active_adapter_native() -> Option<NetworkInfo> {
         let mut gateways = Vec::new();
         let mut gw = adapter.first_gateway_address;
         while !gw.is_null() {
+            // SAFETY: `gw` walks gateway entries owned by `buffer` while `buffer` stays alive.
             let entry = unsafe { &*gw };
             gw = entry.next;
+            // SAFETY: `entry.address` was populated by `GetAdaptersAddresses` within `buffer`.
             if let Some(ip) = unsafe { parse_sockaddr(entry.address) } {
                 gateways.push(ip.to_string());
             }
@@ -435,14 +407,17 @@ fn query_active_adapter_native() -> Option<NetworkInfo> {
         let mut dns_servers = Vec::new();
         let mut dns = adapter.first_dns_server_address;
         while !dns.is_null() {
+            // SAFETY: `dns` walks DNS server entries owned by `buffer` while `buffer` stays alive.
             let entry = unsafe { &*dns };
             dns = entry.next;
+            // SAFETY: `entry.address` was populated by `GetAdaptersAddresses` within `buffer`.
             if let Some(ip) = unsafe { parse_sockaddr(entry.address) } {
                 dns_servers.push(ip.to_string());
             }
         }
 
         let adapter_name = if !adapter.friendly_name.is_null() {
+            // SAFETY: `friendly_name` is a non-null NUL-terminated UTF-16 string inside `buffer`.
             unsafe { adapter.friendly_name.to_string() }
                 .ok()
                 .filter(|s| !s.trim().is_empty())
@@ -544,12 +519,14 @@ fn proxy_summary() -> String {
             if value.is_null() {
                 return None;
             }
+            // SAFETY: `value` is a non-null NUL-terminated UTF-16 string returned by WinHTTP proxy APIs.
             let value = unsafe { value.to_string() }.ok()?;
             if value.trim().is_empty() {
                 return None;
             }
             Some(format!("Manual proxy{}", proxy_hosts(&value)))
         }
+        // SAFETY: Stack structs are zero-initialized and all WinHTTP-allocated strings are freed with `GlobalFree`.
         unsafe {
             let mut user = WINHTTP_CURRENT_USER_IE_PROXY_CONFIG::default();
             if WinHttpGetIEProxyConfigForCurrentUser(&mut user).is_ok() {
@@ -769,6 +746,7 @@ pub fn system_drive_space() -> Option<(u64, u64)> {
         let target = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\".into());
         let wide: Vec<u16> = target.encode_wide().chain([0]).collect();
         let (mut free, mut total) = (0u64, 0u64);
+        // SAFETY: `wide` is NUL-terminated UTF-16 and `free`/`total` are valid writable out-pointers.
         if unsafe {
             GetDiskFreeSpaceExW(
                 PCWSTR(wide.as_ptr()),
@@ -800,6 +778,279 @@ fn dir_stats_with_samples(path: &Path, max_samples: usize) -> (u64, u64, Vec<AiF
     if !crate::cleaner::is_plain_path(path) {
         return (0, 0, Vec::new());
     }
+    #[cfg(windows)]
+    {
+        dir_stats_with_samples_win32(path, max_samples)
+    }
+    #[cfg(not(windows))]
+    {
+        dir_stats_with_samples_fallback(path, max_samples)
+    }
+}
+
+#[cfg(windows)]
+fn dir_stats_with_samples_win32(path: &Path, max_samples: usize) -> (u64, u64, Vec<AiFileSample>) {
+    use rayon::prelude::*;
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{ERROR_NO_MORE_FILES, HANDLE};
+    use windows::Win32::Storage::FileSystem::{
+        FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FIND_FIRST_EX_LARGE_FETCH,
+        WIN32_FIND_DATAW,
+    };
+
+    struct FindHandle(HANDLE);
+    impl Drop for FindHandle {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` is an exclusively owned search handle from `FindFirstFileExW`.
+            let _ = unsafe { FindClose(self.0) };
+        }
+    }
+
+    fn insert_sample(
+        samples: &mut Vec<AiFileSample>,
+        max_samples: usize,
+        dir: &Path,
+        name_wide: &[u16],
+        len: u64,
+    ) {
+        let name_os = OsString::from_wide(name_wide);
+        let name = name_os.to_string_lossy().into_owned();
+        let full = dir.join(&name_os);
+        let pos = samples.partition_point(|s| s.bytes >= len);
+        samples.insert(
+            pos,
+            AiFileSample {
+                path: full,
+                name,
+                bytes: len,
+            },
+        );
+        if samples.len() > max_samples {
+            samples.truncate(max_samples);
+        }
+    }
+
+    fn merge_samples(
+        target: &mut Vec<AiFileSample>,
+        incoming: Vec<AiFileSample>,
+        max_samples: usize,
+    ) {
+        if max_samples == 0 || incoming.is_empty() {
+            return;
+        }
+        for item in incoming {
+            if target.len() < max_samples
+                || target.last().is_some_and(|last| item.bytes > last.bytes)
+            {
+                let pos = target.partition_point(|s| s.bytes >= item.bytes);
+                target.insert(pos, item);
+                if target.len() > max_samples {
+                    target.truncate(max_samples);
+                }
+            }
+        }
+    }
+
+    fn to_extended_wide(path: &Path) -> Vec<u16> {
+        let raw: Vec<u16> = path.as_os_str().encode_wide().collect();
+        let already = raw.len() >= 4
+            && raw[0] == b'\\' as u16
+            && raw[1] == b'\\' as u16
+            && raw[2] == b'?' as u16
+            && raw[3] == b'\\' as u16;
+        let mut wide = Vec::with_capacity(raw.len() + 8);
+        if !already {
+            if raw.len() >= 2 && raw[0] == b'\\' as u16 && raw[1] == b'\\' as u16 {
+                wide.extend_from_slice(&[
+                    b'\\' as u16,
+                    b'\\' as u16,
+                    b'?' as u16,
+                    b'\\' as u16,
+                    b'U' as u16,
+                    b'N' as u16,
+                    b'C' as u16,
+                    b'\\' as u16,
+                ]);
+                wide.extend_from_slice(&raw[2..]);
+            } else {
+                wide.extend_from_slice(&[b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16]);
+                wide.extend_from_slice(&raw);
+            }
+        } else {
+            wide.extend_from_slice(&raw);
+        }
+        while wide.len() > 7 && wide.last() == Some(&(b'\\' as u16)) {
+            wide.pop();
+        }
+        wide
+    }
+
+    #[inline]
+    fn is_dots(name: &[u16]) -> bool {
+        (name[0] == b'.' as u16 && name[1] == 0)
+            || (name[0] == b'.' as u16 && name[1] == b'.' as u16 && name[2] == 0)
+    }
+
+    fn scan_one_dir(
+        dir: &Path,
+        dir_wide: &[u16],
+        max_samples: usize,
+        samples: &mut Vec<AiFileSample>,
+        pattern_buf: &mut Vec<u16>,
+    ) -> (u64, u64, Vec<(PathBuf, Vec<u16>)>) {
+        pattern_buf.clear();
+        pattern_buf.extend_from_slice(dir_wide);
+        if pattern_buf.last() != Some(&(b'\\' as u16)) {
+            pattern_buf.push(b'\\' as u16);
+        }
+        pattern_buf.push(b'*' as u16);
+        pattern_buf.push(0);
+
+        let mut data = WIN32_FIND_DATAW::default();
+        // SAFETY: `pattern_buf` is NUL-terminated UTF-16 and `data` is a valid out-pointer;
+        // the returned handle is owned by `FindHandle`.
+        let Ok(raw_handle) = (unsafe {
+            FindFirstFileExW(
+                PCWSTR(pattern_buf.as_ptr()),
+                FindExInfoBasic,
+                (&mut data as *mut WIN32_FIND_DATAW).cast(),
+                FindExSearchNameMatch,
+                None,
+                FIND_FIRST_EX_LARGE_FETCH,
+            )
+        }) else {
+            return (0, 0, Vec::new());
+        };
+        let handle = FindHandle(raw_handle);
+
+        let mut bytes = 0u64;
+        let mut files = 0u64;
+        let mut subdirs = Vec::new();
+        loop {
+            if !is_dots(&data.cFileName) {
+                let attrs = data.dwFileAttributes;
+                if (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) == 0 {
+                    if (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
+                        let name_len = data
+                            .cFileName
+                            .iter()
+                            .position(|&c| c == 0)
+                            .unwrap_or(data.cFileName.len());
+                        let name_slice = &data.cFileName[..name_len];
+                        let mut child_wide = Vec::with_capacity(dir_wide.len() + 1 + name_len);
+                        child_wide.extend_from_slice(dir_wide);
+                        if child_wide.last() != Some(&(b'\\' as u16)) {
+                            child_wide.push(b'\\' as u16);
+                        }
+                        child_wide.extend_from_slice(name_slice);
+                        subdirs.push((dir.join(OsString::from_wide(name_slice)), child_wide));
+                    } else {
+                        let len =
+                            (u64::from(data.nFileSizeHigh) << 32) | u64::from(data.nFileSizeLow);
+                        bytes = bytes.saturating_add(len);
+                        files = files.saturating_add(1);
+                        // Zero filename/PathBuf allocation for regular files unless qualifying for top-N samples.
+                        if max_samples > 0
+                            && len > 0
+                            && (samples.len() < max_samples
+                                || samples.last().is_some_and(|s| len > s.bytes))
+                        {
+                            let name_len = data
+                                .cFileName
+                                .iter()
+                                .position(|&c| c == 0)
+                                .unwrap_or(data.cFileName.len());
+                            insert_sample(samples, max_samples, dir, &data.cFileName[..name_len], len);
+                        }
+                    }
+                }
+            }
+            // SAFETY: `handle.0` is an open search handle and `data` is a valid out-pointer.
+            if let Err(err) = unsafe { FindNextFileW(handle.0, &mut data) } {
+                let _ = err.code() == ERROR_NO_MORE_FILES.to_hresult();
+                break;
+            }
+        }
+        (bytes, files, subdirs)
+    }
+
+    fn walk_subtree(
+        root: PathBuf,
+        root_wide: Vec<u16>,
+        max_samples: usize,
+    ) -> (u64, u64, Vec<AiFileSample>) {
+        let mut total_bytes = 0u64;
+        let mut total_files = 0u64;
+        let mut samples = Vec::with_capacity(max_samples.min(16));
+        let mut pattern_buf = Vec::with_capacity(260);
+        let mut stack = vec![(root, root_wide)];
+        while let Some((dir, wide)) = stack.pop() {
+            let (b, f, subdirs) =
+                scan_one_dir(&dir, &wide, max_samples, &mut samples, &mut pattern_buf);
+            total_bytes = total_bytes.saturating_add(b);
+            total_files = total_files.saturating_add(f);
+            stack.extend(subdirs);
+        }
+        (total_bytes, total_files, samples)
+    }
+
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return (0, 0, Vec::new());
+    };
+    if crate::cleaner::is_reparse(&meta) {
+        return (0, 0, Vec::new());
+    }
+    if meta.is_file() {
+        let len = meta.len();
+        let mut samples = Vec::new();
+        if max_samples > 0 && len > 0 {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string());
+            samples.push(AiFileSample {
+                path: path.to_path_buf(),
+                name,
+                bytes: len,
+            });
+        }
+        return (len, 1, samples);
+    }
+
+    let root_wide = to_extended_wide(path);
+    let mut samples = Vec::with_capacity(max_samples.min(16));
+    let mut pattern_buf = Vec::with_capacity(root_wide.len() + 4);
+    let (mut total_bytes, mut total_files, top_subdirs) =
+        scan_one_dir(path, &root_wide, max_samples, &mut samples, &mut pattern_buf);
+
+    if top_subdirs.len() >= 2 {
+        let child_results: Vec<_> = top_subdirs
+            .into_par_iter()
+            .map(|(dir, wide)| walk_subtree(dir, wide, max_samples))
+            .collect();
+        for (b, f, sub_samples) in child_results {
+            total_bytes = total_bytes.saturating_add(b);
+            total_files = total_files.saturating_add(f);
+            merge_samples(&mut samples, sub_samples, max_samples);
+        }
+    } else if let Some((dir, wide)) = top_subdirs.into_iter().next() {
+        let (b, f, sub_samples) = walk_subtree(dir, wide, max_samples);
+        total_bytes = total_bytes.saturating_add(b);
+        total_files = total_files.saturating_add(f);
+        merge_samples(&mut samples, sub_samples, max_samples);
+    }
+
+    (total_bytes, total_files, samples)
+}
+
+#[cfg(not(windows))]
+fn dir_stats_with_samples_fallback(
+    path: &Path,
+    max_samples: usize,
+) -> (u64, u64, Vec<AiFileSample>) {
     let mut bytes = 0u64;
     let mut files = 0u64;
     let mut samples: Vec<AiFileSample> = Vec::with_capacity(max_samples.min(16));
@@ -847,13 +1098,7 @@ fn dir_stats_with_samples(path: &Path, max_samples: usize) -> (u64, u64, Vec<AiF
             continue;
         };
         for entry in entries.flatten() {
-            // On Windows, `DirEntry::metadata()` reads cached `WIN32_FIND_DATA` without an extra
-            // `GetFileAttributesExW` syscall and does not follow symlinks/reparse points.
-            #[cfg(windows)]
-            let meta_res = entry.metadata();
-            #[cfg(not(windows))]
-            let meta_res = fs::symlink_metadata(entry.path());
-            let Ok(m) = meta_res else {
+            let Ok(m) = fs::symlink_metadata(entry.path()) else {
                 continue;
             };
             if crate::cleaner::is_reparse(&m) {
@@ -895,6 +1140,8 @@ fn electron_ai_caches(base: &Path, include_vsix: bool) -> Vec<PathBuf> {
         "DawnGraphiteCache",
         "DawnWebGPUCache",
         "GrShaderCache",
+        "ShaderCache",
+        r"Service Worker\CacheStorage",
         "logs",
         r"Crashpad\reports",
     ];
@@ -1030,8 +1277,56 @@ pub fn scan_ai_tools() -> Vec<AiToolTarget> {
             "lmstudio",
             "LM Studio",
             "Local LLM",
-            "Electron cache, GPU cache, crash reports & logs (keeps downloaded models)",
-            collect_existing(electron_ai_caches(&r.join("LM Studio"), false)),
+            "Electron cache, GPU cache, crash reports & runtime logs (keeps downloaded models)",
+            collect_existing({
+                let mut v = electron_ai_caches(&r.join("LM Studio"), false);
+                if let Some(ref p) = profile {
+                    v.push(p.join(r".cache\lm-studio\logs"));
+                }
+                v
+            }),
+            true,
+            false,
+        );
+        push(
+            "ai-desktop-clients",
+            "AI Desktop Clients (Jan / Cherry / Perplexity / Msty)",
+            "AI Desktop",
+            "Electron, GPU/shader & Service Worker caches for desktop AI chat apps",
+            collect_existing({
+                let mut v = Vec::new();
+                for app in ["Jan", "anythingllm-desktop", "CherryStudio", "Perplexity", "Msty"] {
+                    v.extend(electron_ai_caches(&r.join(app), false));
+                }
+                v
+            }),
+            true,
+            false,
+        );
+    }
+
+    // CLI Coding Agents & IDE AI Extensions (logs & regenerable caches only — never sessions/auth)
+    {
+        let mut agent_paths = Vec::new();
+        if let Some(ref p) = profile {
+            agent_paths.push(p.join(r".codex\log"));
+            agent_paths.push(p.join(r".cache\opencode"));
+        }
+        if let Some(ref l) = local {
+            agent_paths.push(l.join(r"opencode\log"));
+            agent_paths.push(l.join(r"github-copilot\logs"));
+            agent_paths.push(l.join(r"TabNine\logs"));
+        }
+        if let Some(ref r) = roaming {
+            agent_paths.push(r.join(r"Code\User\globalStorage\saoudrizwan.claude-dev\cache"));
+            agent_paths.push(r.join(r"Code\User\globalStorage\rooveterinaryinc.roo-cline\cache"));
+        }
+        push(
+            "ai-cli-agents",
+            "AI CLI Agents & Extensions (Codex / OpenCode / Copilot / Cline)",
+            "AI Agent",
+            "CLI agent runtime logs and regenerable extension caches (keeps auth & history)",
+            collect_existing(agent_paths),
             true,
             false,
         );
@@ -1103,14 +1398,23 @@ pub fn scan_ai_tools() -> Vec<AiToolTarget> {
 
         push(
             "python-ai-cache",
-            "Python AI / Pip & UV Cache",
+            "Python AI / Pip, UV & Triton Cache",
             "ML Cache",
-            "Cached wheels & HTTP packages from pip and uv (re-downloaded if needed)",
-            collect_existing(vec![
-                l.join(r"pip\cache"),
-                l.join(r"pip\http-v2"),
-                l.join(r"uv\cache"),
-            ]),
+            "Cached wheels, HTTP packages & Triton kernel caches (re-downloaded/rebuilt if needed)",
+            collect_existing({
+                let mut v = vec![
+                    l.join(r"pip\cache"),
+                    l.join(r"pip\http-v2"),
+                    l.join(r"uv\cache"),
+                    l.join(r"triton\cache"),
+                ];
+                if let Some(ref p) = profile {
+                    v.push(p.join(r".triton\cache"));
+                    v.push(p.join(r".cache\pip"));
+                    v.push(p.join(r".cache\uv"));
+                }
+                v
+            }),
             false,
             false,
         );
@@ -1121,17 +1425,26 @@ pub fn scan_ai_tools() -> Vec<AiToolTarget> {
             "huggingface",
             "Hugging Face Hub Cache",
             "Model Cache",
-            "Downloaded LLM/diffusion weights & snapshots (re-download required if cleaned)",
-            collect_existing(vec![p.join(r".cache\huggingface\hub")]),
+            "Downloaded LLM/diffusion weights, Xet & snapshot caches (re-download required if cleaned)",
+            collect_existing(vec![
+                p.join(r".cache\huggingface\hub"),
+                p.join(r".cache\huggingface\assets"),
+                p.join(r".cache\huggingface\xet"),
+            ]),
             false,
             true,
         );
         push(
             "torch-whisper",
-            "PyTorch & Whisper Cache",
+            "PyTorch, Whisper & ONNX Model Cache",
             "Model Cache",
-            "Cached PyTorch Hub & Whisper model weights (re-download required if cleaned)",
-            collect_existing(vec![p.join(r".cache\torch"), p.join(r".cache\whisper")]),
+            "Cached PyTorch Hub, Whisper, CLIP & ONNX model weights (re-download required if cleaned)",
+            collect_existing(vec![
+                p.join(r".cache\torch"),
+                p.join(r".cache\whisper"),
+                p.join(r".cache\clip"),
+                p.join(r".cache\onnxruntime"),
+            ]),
             false,
             true,
         );
@@ -1265,6 +1578,7 @@ fn query_memory_percent() -> Option<(f32, u64, u64)> {
         dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
         ..Default::default()
     };
+    // SAFETY: `mem.dwLength` is initialized to `size_of::<MEMORYSTATUSEX>()`.
     unsafe { GlobalMemoryStatusEx(&mut mem).ok()? };
     let total = mem.ullTotalPhys;
     let avail = mem.ullAvailPhys;
@@ -1663,5 +1977,47 @@ mod tests {
         assert_eq!(format_link_speed(100_000_000), "100 Mbps");
         assert_eq!(format_link_speed(100_000), "100 Kbps");
         assert_eq!(format_link_speed(500), "500 bps");
+    }
+
+    #[test]
+    fn dir_stats_with_samples_measures_parallel_subtrees_and_top_files() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "lumina-ai-stats-{}-{stamp}",
+            std::process::id()
+        ));
+        fs::create_dir_all(root.join("sub_a")).unwrap();
+        fs::create_dir_all(root.join("sub_b\\nested")).unwrap();
+        fs::write(root.join("small.bin"), vec![1u8; 10]).unwrap();
+        fs::write(root.join("sub_a\\medium.bin"), vec![2u8; 250]).unwrap();
+        fs::write(root.join("sub_b\\nested\\largest.bin"), vec![3u8; 1024]).unwrap();
+        fs::write(root.join("sub_b\\second.bin"), vec![4u8; 512]).unwrap();
+
+        let (bytes, files, samples) = dir_stats_with_samples(&root, 2);
+        assert_eq!(bytes, 10 + 250 + 1024 + 512);
+        assert_eq!(files, 4);
+        assert_eq!(samples.len(), 2);
+        assert_eq!(samples[0].name, "largest.bin");
+        assert_eq!(samples[0].bytes, 1024);
+        assert_eq!(samples[1].name, "second.bin");
+        assert_eq!(samples[1].bytes, 512);
+
+        // Single-file path works directly too (used by Ollama partial blobs).
+        let (f_bytes, f_count, f_samples) =
+            dir_stats_with_samples(&root.join("sub_b\\second.bin"), 4);
+        assert_eq!(f_bytes, 512);
+        assert_eq!(f_count, 1);
+        assert_eq!(f_samples.len(), 1);
+        assert_eq!(f_samples[0].name, "second.bin");
+
+        // Zero-sample mode skips sample collection while preserving exact totals.
+        let (z_bytes, z_files) = dir_stats(&root);
+        assert_eq!(z_bytes, 10 + 250 + 1024 + 512);
+        assert_eq!(z_files, 4);
+
+        fs::remove_dir_all(&root).unwrap();
     }
 }

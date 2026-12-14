@@ -767,6 +767,7 @@ pub(crate) fn scan_ntfs_volume_with_cancel(
     impl Drop for HandleGuard {
         fn drop(&mut self) {
             if !self.0.is_invalid() {
+                // SAFETY: `self.0` is an owned volume handle opened by `CreateFileW`.
                 unsafe {
                     let _ = CloseHandle(self.0);
                 }
@@ -782,12 +783,14 @@ pub(crate) fn scan_ntfs_volume_with_cancel(
         let offset_i64 = i64::try_from(byte_offset)
             .map_err(|_| MftError::Io(format!("volume byte offset overflow: {byte_offset}")))?;
         let mut new_pos = 0i64;
+        // SAFETY: `handle` is an open volume handle and `new_pos` is a valid stack out-param.
         unsafe { SetFilePointerEx(handle, offset_i64, Some(&mut new_pos), FILE_BEGIN) }
             .map_err(|e| MftError::Io(format!("SetFilePointerEx({byte_offset}) failed: {e}")))?;
 
         let mut total_read = 0usize;
         while total_read < buf.len() {
             let mut bytes_read = 0u32;
+            // SAFETY: `handle` is open for reading and `&mut buf[total_read..]` is a valid writable slice.
             unsafe {
                 ReadFile(
                     handle,
@@ -844,6 +847,7 @@ pub(crate) fn scan_ntfs_volume_with_cancel(
     let mut wide_path: Vec<u16> = volume_path.encode_utf16().collect();
     wide_path.push(0);
 
+    // SAFETY: `wide_path` is a NUL-terminated UTF-16 volume device path (`\\.\X:`).
     let handle = match unsafe {
         CreateFileW(
             PCWSTR(wide_path.as_ptr()),
@@ -857,6 +861,7 @@ pub(crate) fn scan_ntfs_volume_with_cancel(
     } {
         Ok(h) if !h.is_invalid() => HandleGuard(h),
         Err(e) => {
+            // SAFETY: `GetLastError` reads the calling thread's last Win32 error code with no side effects.
             let last_err = unsafe { GetLastError() };
             if e.code() == ERROR_ACCESS_DENIED.to_hresult() || last_err == ERROR_ACCESS_DENIED {
                 return Err(MftError::AccessDenied);
@@ -870,6 +875,7 @@ pub(crate) fn scan_ntfs_volume_with_cancel(
 
     let mut vol_data = NTFS_VOLUME_DATA_BUFFER::default();
     let mut bytes_returned = 0u32;
+    // SAFETY: `handle.0` is an open volume handle and `vol_data` is a properly sized `NTFS_VOLUME_DATA_BUFFER` out-buffer.
     let ioctl_res = unsafe {
         DeviceIoControl(
             handle.0,

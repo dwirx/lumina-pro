@@ -151,12 +151,14 @@ mod native {
     pub struct Apartment(bool);
     impl Apartment {
         pub fn new() -> Self {
+            // SAFETY: Initializes a single-threaded COM apartment for Shell icon extraction on this thread.
             Self(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok())
         }
     }
     impl Drop for Apartment {
         fn drop(&mut self) {
             if self.0 {
+                // SAFETY: Only called when `CoInitializeEx` succeeded on this same thread.
                 unsafe { CoUninitialize() }
             }
         }
@@ -165,6 +167,7 @@ mod native {
     impl Drop for Bitmap {
         fn drop(&mut self) {
             if !self.0.is_invalid() {
+                // SAFETY: `self.0` is an owned non-null GDI HBITMAP handle released once on drop.
                 let _ = unsafe { DeleteObject(self.0) };
             }
         }
@@ -183,6 +186,7 @@ mod native {
                 }
                 let wide = wide(path.as_os_str());
                 let mut icon = HICON::default();
+                // SAFETY: `wide` is NUL-terminated UTF-16 and `icon` is a valid stack out-param.
                 unsafe {
                     SHDefExtractIconW(PCWSTR(wide.as_ptr()), *index, 0, Some(&mut icon), None, 48)
                 }
@@ -192,7 +196,9 @@ mod native {
                     return None;
                 }
                 let mut info = ICONINFO::default();
+                // SAFETY: `icon` is a valid HICON returned by `SHDefExtractIconW` and `info` is stack-allocated.
                 let result = unsafe { GetIconInfo(icon, &mut info) };
+                // SAFETY: `icon` is owned by this function and destroyed exactly once after `GetIconInfo`.
                 let _ = unsafe { DestroyIcon(icon) };
                 result.ok()?;
                 let color = Bitmap(info.hbmColor);
@@ -215,8 +221,10 @@ mod native {
             }
             IconSource::Store(id) => {
                 let name = wide(OsStr::new(&format!("shell:AppsFolder\\{id}")));
+                // SAFETY: `name` is NUL-terminated UTF-16 and COM is initialized on the worker thread.
                 let factory: IShellItemImageFactory =
                     unsafe { SHCreateItemFromParsingName(PCWSTR(name.as_ptr()), None) }.ok()?;
+                // SAFETY: `factory` is a valid COM interface pointer returning an owned HBITMAP on success.
                 let bitmap = Bitmap(
                     unsafe { factory.GetImage(SIZE { cx: 48, cy: 48 }, SIIGBF_ICONONLY) }.ok()?,
                 );
@@ -228,6 +236,7 @@ mod native {
 
     fn read_bitmap(bitmap: &Bitmap) -> Option<([usize; 2], Vec<u8>)> {
         let mut object = BITMAP::default();
+        // SAFETY: `bitmap.0` is a valid HBITMAP and `object` has exact size `size_of::<BITMAP>()`.
         if unsafe {
             GetObjectW(
                 bitmap.0,
@@ -255,10 +264,12 @@ mod native {
             ..Default::default()
         };
         let mut pixels = vec![0u8; (w * h * 4) as usize];
+        // SAFETY: Creating a memory DC compatible with the screen requires no external pointers.
         let dc = unsafe { CreateCompatibleDC(None) };
         if dc.is_invalid() {
             return None;
         }
+        // SAFETY: `pixels` holds `w * h * 4` bytes matching the 32bpp `BITMAPINFO` header and valid `dc`/`bitmap.0`.
         let lines = unsafe {
             GetDIBits(
                 dc,
@@ -270,6 +281,7 @@ mod native {
                 DIB_RGB_COLORS,
             )
         };
+        // SAFETY: `dc` was created by `CreateCompatibleDC` above and is deleted once here.
         let _ = unsafe { DeleteDC(dc) };
         if lines != h {
             return None;

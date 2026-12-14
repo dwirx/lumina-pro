@@ -18,8 +18,9 @@ use crate::cli::{
     TopFilesSummary,
 };
 use crate::types::{
-    AudioError, AudioInfo, BrightnessError, CleanCategory, CleanExecutionResult, CleanerError,
-    DriveInfo, MonitorInfo, OneClickCleanResult, OneClickOptions, ScanProgress,
+    AdvisorySpaceHog, AudioError, AudioInfo, BrightnessError, CategoryItemInspection,
+    CleanCategory, CleanExecutionResult, CleanerError, DeepAnalysisSnapshot, DriveInfo,
+    MonitorInfo, OneClickCleanResult, OneClickOptions, ScanProgress,
 };
 
 /// Lazily initializes [`BrightnessManager`] only when a CLI command actually touches displays.
@@ -108,6 +109,32 @@ impl CleanerBackend for RealCleaner {
         cleaner::scan_clean_categories(None)
     }
 
+    fn inspect_category_items(
+        &mut self,
+        category: &CleanCategory,
+        limit: Option<usize>,
+    ) -> CategoryItemInspection {
+        cleaner::inspect_category_items(category, limit, None)
+    }
+
+    fn scan_advisory_space_hogs(&mut self) -> Vec<AdvisorySpaceHog> {
+        cleaner::scan_advisory_space_hogs(None)
+    }
+
+    fn deep_analysis(
+        &mut self,
+        root: &Path,
+        scanned_bytes: u64,
+        scanned_allocated_bytes: u64,
+    ) -> DeepAnalysisSnapshot {
+        cleaner::scan_deep_analysis(
+            Some(root),
+            Some(scanned_bytes),
+            Some(scanned_allocated_bytes),
+            None,
+        )
+    }
+
     fn clean_categories(
         &mut self,
         categories: &[CleanCategory],
@@ -179,8 +206,11 @@ fn detach_console_if_sole_owner() {
     use windows::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
 
     let mut pids = [0u32; 2];
+    // SAFETY: `pids` is a valid writable 2-element u32 slice passed to Win32 `GetConsoleProcessList`.
     let count = unsafe { GetConsoleProcessList(&mut pids) };
     if count == 1 {
+        // SAFETY: This process is the sole owner of the attached console; detaching it is safe
+        // and followed immediately by re-pointing std handles to NUL.
         unsafe {
             let _ = FreeConsole();
         }
@@ -218,6 +248,8 @@ fn reset_std_handles_to_nul() {
         handle
     });
 
+    // SAFETY: `input` and `output` are valid, intentionally leaked OS file handles to NUL
+    // that remain open for the lifetime of the process.
     unsafe {
         if let Some(handle) = input {
             let _ = SetStdHandle(STD_INPUT_HANDLE, handle);
@@ -251,13 +283,41 @@ fn run() -> anyhow::Result<()> {
         )
     } else {
         detach_console_if_sole_owner();
-        let (brightness, audio) = std::thread::scope(|s| {
-            let audio_handle = s.spawn(AudioManager::new);
-            let brightness = BrightnessManager::new();
-            let audio = audio_handle.join().unwrap_or_else(|_| AudioManager::new());
-            (brightness, audio)
-        });
-        ui::run_gui_with_tab(brightness, audio, args.tab.as_deref())
+        let _instance_guard = match backend::background::acquire_gui_instance(
+            args.tab.as_deref(),
+            !args.background,
+        ) {
+            backend::background::InstanceLock::Primary(guard) => Some(guard),
+            backend::background::InstanceLock::AlreadyRunning { activated_existing } => {
+                match backend::background::resolve_existing_instance_action(
+                    activated_existing,
+                    args.background,
+                ) {
+                    backend::background::ExistingInstanceAction::ExitSilently => return Ok(()),
+                    backend::background::ExistingInstanceAction::RetryThenFallbackLaunch => {
+                        std::thread::sleep(std::time::Duration::from_millis(150));
+                        match backend::background::acquire_gui_instance(args.tab.as_deref(), true) {
+                            backend::background::InstanceLock::Primary(guard) => Some(guard),
+                            backend::background::InstanceLock::AlreadyRunning {
+                                activated_existing: true,
+                            } => return Ok(()),
+                            backend::background::InstanceLock::AlreadyRunning {
+                                activated_existing: false,
+                            } => {
+                                // No other Lumina Pro tray or main window could be found after
+                                // retries; proceed so a stale/non-GUI mutex holder never prevents
+                                // the user from opening the app.
+                                None
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        ui::run_gui_deferred(ui::GuiLaunchOptions {
+            initial_tab: args.tab,
+            start_hidden: args.background,
+        })
     }
 }
 

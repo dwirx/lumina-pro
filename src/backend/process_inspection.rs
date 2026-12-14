@@ -151,11 +151,13 @@ mod native {
     struct Owned(HANDLE);
     impl Drop for Owned {
         fn drop(&mut self) {
+            // SAFETY: `self.0` is an exclusively owned Win32 kernel handle closed once on drop.
             let _ = unsafe { CloseHandle(self.0) };
         }
     }
 
     fn open(pid: u32, additional: PROCESS_ACCESS_RIGHTS) -> Result<Owned, String> {
+        // SAFETY: `OpenProcess` safely validates `pid` and returns an owned handle wrapped in `Owned`.
         unsafe {
             OpenProcess(
                 PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE | additional,
@@ -174,6 +176,7 @@ mod native {
             FILETIME::default(),
             FILETIME::default(),
         );
+        // SAFETY: `handle.0` is a live process handle and all four `FILETIME` out-pointers are valid.
         unsafe { GetProcessTimes(handle.0, &mut start, &mut exit, &mut kernel, &mut user) }
             .map_err(|error| error.to_string())?;
         Ok((u64::from(start.dwHighDateTime) << 32) | u64::from(start.dwLowDateTime))
@@ -184,8 +187,30 @@ mod native {
     }
 
     fn image(handle: &Owned) -> Result<PathBuf, String> {
+        let mut stack_buf = [0u16; 512];
+        let mut length = stack_buf.len() as u32;
+        // SAFETY: `handle.0` is a live process handle and `stack_buf` has writable capacity `length`.
+        let first = unsafe {
+            QueryFullProcessImageNameW(
+                handle.0,
+                PROCESS_NAME_WIN32,
+                PWSTR(stack_buf.as_mut_ptr()),
+                &mut length,
+            )
+        };
+        match first {
+            Ok(()) => {
+                return Ok(PathBuf::from(OsString::from_wide(
+                    &stack_buf[..length as usize],
+                )));
+            }
+            Err(err) if err.code() == windows::core::HRESULT::from_win32(ERROR_INSUFFICIENT_BUFFER.0) => {}
+            Err(err) => return Err(err.to_string()),
+        }
+
         let mut buffer = vec![0u16; 32_768];
         let mut length = buffer.len() as u32;
+        // SAFETY: `handle.0` is a live process handle and `buffer` has writable capacity `length`.
         unsafe {
             QueryFullProcessImageNameW(
                 handle.0,
@@ -205,6 +230,7 @@ mod native {
     }
 
     fn verify_active(handle: &Owned) -> Result<(), String> {
+        // SAFETY: `handle.0` is a live process handle opened with `PROCESS_SYNCHRONIZE`.
         match unsafe { WaitForSingleObject(handle.0, 0) } {
             WAIT_TIMEOUT => Ok(()),
             WAIT_OBJECT_0 => Err("The process has already exited.".into()),
@@ -233,9 +259,11 @@ mod native {
         verify_sample(&handle, process)?;
         let mut handles = 0;
         let mut io = IO_COUNTERS::default();
+        // SAFETY: `handle.0` is a live process handle and `handles` is a valid out-pointer.
         let handles = unsafe { GetProcessHandleCount(handle.0, &mut handles) }
             .ok()
             .map(|()| handles);
+        // SAFETY: `handle.0` is a live process handle and `io` is a valid out-pointer.
         let io = unsafe { GetProcessIoCounters(handle.0, &mut io) }
             .ok()
             .map(|()| (io.ReadTransferCount, io.WriteTransferCount));
@@ -254,16 +282,19 @@ mod native {
     }
 
     fn thread_count(pid: u32) -> Option<u32> {
+        // SAFETY: `CreateToolhelp32Snapshot` returns an owned snapshot handle wrapped immediately in `Owned`.
         let snapshot = Owned(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }.ok()?);
         let mut entry = PROCESSENTRY32W {
             dwSize: size_of::<PROCESSENTRY32W>() as u32,
             ..Default::default()
         };
+        // SAFETY: `snapshot.0` is a live process snapshot and `entry.dwSize` matches `PROCESSENTRY32W`.
         unsafe { Process32FirstW(snapshot.0, &mut entry) }.ok()?;
         loop {
             if entry.th32ProcessID == pid {
                 return Some(entry.cntThreads);
             }
+            // SAFETY: `snapshot.0` and `entry` remain valid for subsequent iteration.
             unsafe { Process32NextW(snapshot.0, &mut entry) }.ok()?;
         }
     }
@@ -323,6 +354,7 @@ mod native {
             return Err("This process is protected from actions in Lumina.".into());
         }
         let mut critical = BOOL(0);
+        // SAFETY: `handle.0` is a live process handle and `critical` is a valid out-pointer.
         unsafe { IsProcessCritical(handle.0, &mut critical) }
             .map_err(|error| format!("Could not verify Windows process protection: {error}"))?;
         if critical.as_bool() {
@@ -362,8 +394,10 @@ mod native {
         match review.mode {
             StopMode::Close => request_close(&handle, review.pid),
             StopMode::Force => {
+                // SAFETY: `handle.0` was opened with `PROCESS_TERMINATE` after identity and critical-process verification.
                 unsafe { TerminateProcess(handle.0, 1) }
                     .map_err(|error| format!("Force quit failed: {error}"))?;
+                // SAFETY: `handle.0` is a live process handle opened with `PROCESS_SYNCHRONIZE`.
                 match unsafe { WaitForSingleObject(handle.0, 2000) } {
                     WAIT_OBJECT_0 => Ok(format!("Process {} exited.", review.pid)),
                     _ => Ok(format!(
@@ -381,9 +415,12 @@ mod native {
             windows: Vec<HWND>,
         }
         unsafe extern "system" fn collect(hwnd: HWND, context: LPARAM) -> BOOL {
+            // SAFETY: `context.0` is the `&mut Targets` pointer passed synchronously to `EnumWindows`.
             let targets = unsafe { &mut *(context.0 as *mut Targets) };
             let mut pid = 0;
+            // SAFETY: `hwnd` is a top-level window handle supplied by `EnumWindows` and `pid` is valid.
             unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+            // SAFETY: `hwnd` is supplied by `EnumWindows`.
             if pid == targets.pid && unsafe { IsWindowVisible(hwnd) }.as_bool() {
                 targets.windows.push(hwnd);
             }
@@ -394,6 +431,7 @@ mod native {
             pid,
             windows: Vec::new(),
         };
+        // SAFETY: `targets` outlives the synchronous `EnumWindows` callback `collect`.
         unsafe {
             EnumWindows(
                 Some(collect),
@@ -416,10 +454,12 @@ mod native {
                 return Ok(format!("Process {pid} exited."));
             }
             let mut owner = 0;
+            // SAFETY: `owner` is a valid out-pointer; Windows validates `hwnd` safely if destroyed.
             unsafe { GetWindowThreadProcessId(hwnd, Some(&mut owner)) };
             if owner != pid {
                 continue;
             }
+            // SAFETY: `hwnd` was verified to belong to `pid` and `WM_CLOSE` takes zero pointer payloads.
             match unsafe { PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) } {
                 Ok(()) => sent += 1,
                 Err(_) => failed += 1,
@@ -453,7 +493,7 @@ mod native {
                 u32::from_be(scope),
             ))
         };
-        // Each paired row type below matches the address family and table class requested.
+        // SAFETY: Each paired C row type matches the exact address family and table class requested.
         let tables = unsafe {
             [
                 owner_table::<MIB_TCPROW_OWNER_PID>(|buf, size| {
@@ -520,7 +560,7 @@ mod native {
             .collect()
     }
 
-    // Caller must supply the matching plain C row type for the Windows API.
+    // SAFETY: Caller must supply the plain `Copy` C row type matching the IP Helper table returned by `query`.
     unsafe fn owner_table<Row: Copy>(
         query: impl Fn(Option<*mut c_void>, &mut u32) -> u32,
     ) -> Option<Vec<Row>> {
@@ -553,7 +593,11 @@ mod native {
             let start = buffer.as_ptr().wrapping_add(1).cast::<Row>();
             return Some(
                 (0..count)
-                    .map(|index| unsafe { start.add(index).read_unaligned() })
+                    .map(|index| {
+                        // SAFETY: Verified `4 + count * size_of::<Row>() <= buffer.len() * 4` above,
+                        // and `read_unaligned` handles any alignment differences safely.
+                        unsafe { start.add(index).read_unaligned() }
+                    })
                     .collect(),
             );
         }

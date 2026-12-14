@@ -49,7 +49,7 @@ enum QuickAction {
 pub struct OptimizeTab {
     storage: Option<crate::backend::local_storage::LocalStorage>,
     is_elevated: bool,
-    mercury: Option<egui::TextureHandle>,
+    mercury: Option<Option<egui::TextureHandle>>,
     custom_open: bool,
     diagnostics: Option<SystemDiagnostics>,
     diag_rx: Option<Receiver<SystemDiagnostics>>,
@@ -276,19 +276,24 @@ impl OptimizeTab {
 
     fn quick_card(&mut self, ui: &mut Ui) -> Option<QuickAction> {
         let ready = self.can_act();
-        let texture = self.mercury.get_or_insert_with(|| {
-            let bitmap = image::load_from_memory(include_bytes!("assets/mercury.png"))
-                .expect("bundled Mercury image")
-                .to_rgba8();
-            ui.ctx().load_texture(
-                "Mercury",
-                egui::ColorImage::from_rgba_unmultiplied(
-                    [bitmap.width() as usize, bitmap.height() as usize],
-                    bitmap.as_raw(),
-                ),
-                egui::TextureOptions::LINEAR,
-            )
-        });
+        let texture = self
+            .mercury
+            .get_or_insert_with(|| {
+                image::load_from_memory(include_bytes!("assets/mercury.png"))
+                    .ok()
+                    .map(|img| {
+                        let bitmap = img.to_rgba8();
+                        ui.ctx().load_texture(
+                            "Mercury",
+                            egui::ColorImage::from_rgba_unmultiplied(
+                                [bitmap.width() as usize, bitmap.height() as usize],
+                                bitmap.as_raw(),
+                            ),
+                            egui::TextureOptions::LINEAR,
+                        )
+                    })
+            })
+            .clone();
         let mut action = None;
         Frame::none()
             .fill(theme::SURFACE_ALT)
@@ -302,7 +307,9 @@ impl OptimizeTab {
                     } else {
                         44.0
                     };
-                    ui.add(egui::Image::new((texture.id(), Vec2::splat(size))));
+                    if let Some(texture) = &texture {
+                        ui.add(egui::Image::new((texture.id(), Vec2::splat(size))));
+                    }
                     ui.vertical(|ui| {
                         ui.set_width(ui.available_width().max(80.0));
                         ui.horizontal_wrapped(|ui| {

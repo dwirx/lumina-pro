@@ -87,7 +87,8 @@ pub struct StorageTab {
     model_confirm: Option<Model>,
     model_message: Option<(String, bool)>,
     review_generation: u64,
-    cached_review_key: (u64, usize, String),
+    cached_review_key: (u64, usize),
+    cached_review_search: String,
     cached_review_indices: Vec<usize>,
 }
 
@@ -129,7 +130,8 @@ impl StorageTab {
             model_confirm: None,
             model_message: None,
             review_generation: 0,
-            cached_review_key: (0, 0, String::new()),
+            cached_review_key: (0, 0),
+            cached_review_search: String::new(),
             cached_review_indices: Vec::new(),
         }
     }
@@ -138,6 +140,15 @@ impl StorageTab {
         if self.pending.is_none() {
             self.query(Change::Read);
         }
+    }
+
+    pub fn sync_background_preferences(&mut self, run_in_background: bool, start_minimized: bool) {
+        self.preferences.run_in_background = run_in_background;
+        self.preferences.start_minimized = start_minimized;
+    }
+
+    pub fn current_preferences(&self) -> Preferences {
+        self.preferences.clone()
     }
 
     pub fn refresh(&mut self, ctx: &egui::Context) {
@@ -1149,12 +1160,8 @@ impl StorageTab {
                 });
             }
             let now = storage_review::unix_date(SystemTime::now());
-            let cache_key = (
-                self.review_generation,
-                review.files.len(),
-                self.result_search.clone(),
-            );
-            if self.cached_review_key != cache_key {
+            let cache_key = (self.review_generation, review.files.len());
+            if self.cached_review_key != cache_key || self.cached_review_search != self.result_search {
                 let search = self.result_search.trim().replace('/', "\\").to_lowercase();
                 self.cached_review_indices = review
                     .files
@@ -1172,6 +1179,7 @@ impl StorageTab {
                     .map(|(index, _)| index)
                     .collect();
                 self.cached_review_key = cache_key;
+                self.cached_review_search.clone_from(&self.result_search);
             }
             let filtered_indices = &self.cached_review_indices;
             if filtered_indices.is_empty() {
@@ -1251,6 +1259,8 @@ fn current_dialog_owner() -> isize {
         use windows::Win32::UI::WindowsAndMessaging::{
             GetForegroundWindow, GetWindowThreadProcessId,
         };
+        // SAFETY: `GetForegroundWindow` and `GetWindowThreadProcessId` take no aliasing pointers
+        // and safely handle a null HWND if no foreground window exists.
         unsafe {
             let window = GetForegroundWindow();
             let mut process = 0;

@@ -182,7 +182,7 @@ impl DetailedOperationResult {
 #[cfg(windows)]
 pub use native::{diagnose, execute_request, preview};
 #[cfg(windows)]
-#[allow(unused_imports)]
+#[allow(unused_imports, reason = "Backward-compatible execute re-export retained alongside execute_request")]
 pub use native::execute;
 #[cfg(windows)]
 pub(crate) use native::powershell;
@@ -403,6 +403,7 @@ if ($json) { $request = $json | ConvertFrom-Json }
     impl Drop for OwnedHandle {
         fn drop(&mut self) {
             if !self.0.is_invalid() {
+                // SAFETY: `self.0` is an exclusively owned valid Win32 handle closed once on drop.
                 let _ = unsafe { CloseHandle(self.0) };
             }
         }
@@ -411,6 +412,7 @@ if ($json) { $request = $json | ConvertFrom-Json }
     struct StaGuard(bool);
     impl StaGuard {
         fn enter() -> bool {
+            // SAFETY: Initializes STA COM on the current thread; paired with `CoUninitialize` on drop.
             let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
             hr != RPC_E_CHANGED_MODE && hr.is_ok()
         }
@@ -418,6 +420,7 @@ if ($json) { $request = $json | ConvertFrom-Json }
     impl Drop for StaGuard {
         fn drop(&mut self) {
             if self.0 {
+                // SAFETY: `self.0` is true only when `CoInitializeEx` succeeded in `StaGuard::enter`.
                 unsafe { CoUninitialize() };
             }
         }
@@ -428,6 +431,7 @@ if ($json) { $request = $json | ConvertFrom-Json }
             dwLength: size_of::<MEMORYSTATUSEX>() as u32,
             ..Default::default()
         };
+        // SAFETY: `mem.dwLength` is initialized to `size_of::<MEMORYSTATUSEX>()`.
         unsafe { GlobalMemoryStatusEx(&mut mem) }.ok()?;
         let total = mem.ullTotalPhys;
         let avail = mem.ullAvailPhys.min(total);
@@ -450,14 +454,18 @@ if ($json) { $request = $json | ConvertFrom-Json }
 
     fn query_active_power_plan() -> Option<String> {
         let mut scheme_ptr: *mut GUID = std::ptr::null_mut();
+        // SAFETY: `scheme_ptr` receives a `LocalAlloc`-allocated GUID freed below via `LocalFree`.
         let status = unsafe { PowerGetActiveScheme(None, &mut scheme_ptr) };
         if status.0 != 0 || scheme_ptr.is_null() {
             return None;
         }
+        // SAFETY: Checked `status == 0` and `!scheme_ptr.is_null()` above.
         let scheme = unsafe { *scheme_ptr };
+        // SAFETY: `scheme_ptr` was allocated by `PowerGetActiveScheme` and is freed once after copying.
         let _ = unsafe { LocalFree(HLOCAL(scheme_ptr.cast())) };
 
         let mut size: u32 = 0;
+        // SAFETY: Querying required byte size with `None` buffer and valid `size` out-pointer.
         let _ = unsafe {
             PowerReadFriendlyName(None, Some(&scheme), None, None, None, &mut size)
         };
@@ -465,6 +473,7 @@ if ($json) { $request = $json | ConvertFrom-Json }
             return None;
         }
         let mut buf = vec![0u8; size as usize];
+        // SAFETY: `buf` has exact writable capacity `size` matching the in/out `size` parameter.
         let status = unsafe {
             PowerReadFriendlyName(
                 None,
@@ -500,6 +509,7 @@ if ($json) { $request = $json | ConvertFrom-Json }
         } else {
             0.0
         };
+        // SAFETY: `GetTickCount64` has no preconditions and returns monotonic milliseconds since boot.
         let uptime_secs = unsafe { GetTickCount64() } / 1000;
         SystemDiagnostics {
             memory_used_bytes,
@@ -568,7 +578,7 @@ if ($json) { $request = $json | ConvertFrom-Json }
         })
     }
 
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "Backward-compatible execute wrapper retained alongside execute_request")]
     pub fn execute(
         plan: OptimizePlan,
         mut started: impl FnMut(&'static str),
@@ -638,6 +648,7 @@ if ($json) { $request = $json | ConvertFrom-Json }
                 return;
             }
             let started = Instant::now();
+            // SAFETY: `SHChangeNotify` with `SHCNE_ASSOCCHANGED` and null item pointers has no pointer preconditions.
             unsafe {
                 SHChangeNotify(
                     SHCNE_ASSOCCHANGED,
@@ -728,7 +739,7 @@ if ($json) { $request = $json | ConvertFrom-Json }
     }
 
     fn flush_dns() -> Result<String, String> {
-        // Fast native path via `dnsapi.dll` (<2ms, no subprocess).
+        // SAFETY: `DnsFlushResolverCache` in `dnsapi.dll` takes no arguments and returns a Win32 BOOL.
         if unsafe { DnsFlushResolverCache() } != 0 {
             return Ok("Cleared the local Windows DNS resolver cache.".into());
         }
@@ -844,10 +855,13 @@ if ($json) { $request = $json | ConvertFrom-Json }
     fn trim_working_sets() -> DetailedOperationResult {
         let started = Instant::now();
         let before = query_memory_status();
+        // SAFETY: `GetCurrentProcessId` has no preconditions.
         let self_pid = unsafe { GetCurrentProcessId() };
         let mut self_session = 0u32;
+        // SAFETY: `self_session` is a valid writable `u32` out-pointer.
         let _ = unsafe { ProcessIdToSessionId(self_pid, &mut self_session) };
 
+        // SAFETY: `CreateToolhelp32Snapshot` returns an owned snapshot handle wrapped immediately in `OwnedHandle`.
         let snapshot = match unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) } {
             Ok(handle) => OwnedHandle(handle),
             Err(err) => {
@@ -869,6 +883,7 @@ if ($json) { $request = $json | ConvertFrom-Json }
         };
         let mut trimmed_count = 0usize;
 
+        // SAFETY: `snapshot.0` is a live process snapshot and `entry.dwSize` matches `PROCESSENTRY32W`.
         if unsafe { Process32FirstW(snapshot.0, &mut entry) }.is_ok() {
             loop {
                 let pid = entry.th32ProcessID;
@@ -881,9 +896,11 @@ if ($json) { $request = $json | ConvertFrom-Json }
                     let name = String::from_utf16_lossy(&entry.szExeFile[..end]);
                     if !is_protected_memory_process(&name) {
                         let mut session = u32::MAX;
+                        // SAFETY: `session` is a valid writable `u32` out-pointer.
                         let same_session = unsafe { ProcessIdToSessionId(pid, &mut session) } != 0
                             && session == self_session;
                         if same_session {
+                            // SAFETY: `OpenProcess` validates `pid` and the handle is wrapped in `OwnedHandle`.
                             if let Ok(proc_handle) = unsafe {
                                 OpenProcess(
                                     PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA,
@@ -893,10 +910,12 @@ if ($json) { $request = $json | ConvertFrom-Json }
                             } {
                                 let proc_handle = OwnedHandle(proc_handle);
                                 let mut critical = BOOL(0);
+                                // SAFETY: `proc_handle.0` is a live process handle and `critical` is a valid out-pointer.
                                 let is_crit =
                                     unsafe { IsProcessCritical(proc_handle.0, &mut critical) }
                                         .is_ok()
                                         && critical.as_bool();
+                                // SAFETY: `proc_handle.0` is opened with `PROCESS_SET_QUOTA` and verified non-critical.
                                 if !is_crit && unsafe { K32EmptyWorkingSet(proc_handle.0) } != 0 {
                                     trimmed_count += 1;
                                 }
@@ -904,6 +923,7 @@ if ($json) { $request = $json | ConvertFrom-Json }
                         }
                     }
                 }
+                // SAFETY: `snapshot.0` and `entry` remain valid for subsequent process enumeration.
                 if unsafe { Process32NextW(snapshot.0, &mut entry) }.is_err() {
                     break;
                 }
@@ -941,14 +961,17 @@ if ($json) { $request = $json | ConvertFrom-Json }
 
     fn process_user_sid(process: HANDLE) -> Option<Vec<u8>> {
         let mut token = HANDLE::default();
+        // SAFETY: `process` is a valid process handle and `token` is wrapped in `OwnedHandle` on success.
         unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) }.ok()?;
         let token = OwnedHandle(token);
         let mut needed = 0u32;
+        // SAFETY: Sizing query with `None` buffer and valid `needed` out-pointer.
         let _ = unsafe { GetTokenInformation(token.0, TokenUser, None, 0, &mut needed) };
         if needed == 0 || needed > 16 * 1024 {
             return None;
         }
         let mut buf = vec![0u8; needed as usize];
+        // SAFETY: `buf` has exact writable capacity `needed` bytes for `TokenUser`.
         unsafe {
             GetTokenInformation(
                 token.0,
@@ -966,17 +989,21 @@ if ($json) { $request = $json | ConvertFrom-Json }
         if a.len() < size_of::<TOKEN_USER>() || b.len() < size_of::<TOKEN_USER>() {
             return false;
         }
-        let sid_a = unsafe { (*(a.as_ptr().cast::<TOKEN_USER>())).User.Sid };
-        let sid_b = unsafe { (*(b.as_ptr().cast::<TOKEN_USER>())).User.Sid };
+        // SAFETY: `a` and `b` were populated by `GetTokenInformation(TokenUser)` and verified `>= size_of::<TOKEN_USER>()`.
+        let sid_a = unsafe { std::ptr::read_unaligned(a.as_ptr().cast::<TOKEN_USER>()).User.Sid };
+        // SAFETY: Same verified `TokenUser` buffer invariant for `b`.
+        let sid_b = unsafe { std::ptr::read_unaligned(b.as_ptr().cast::<TOKEN_USER>()).User.Sid };
         if sid_a.0.is_null() || sid_b.0.is_null() {
             return false;
         }
+        // SAFETY: Both `PSID` pointers are non-null and point into the live `a`/`b` buffers.
         unsafe { EqualSid(sid_a, sid_b) }.is_ok()
     }
 
     fn query_process_image(handle: HANDLE) -> Option<PathBuf> {
         let mut buf = [0u16; 1024];
         let mut len = buf.len() as u32;
+        // SAFETY: `handle` is a live process handle and `buf` has writable capacity `len`.
         unsafe {
             QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len)
         }
@@ -985,10 +1012,13 @@ if ($json) { $request = $json | ConvertFrom-Json }
     }
 
     fn restart_shell_native() -> Vec<OperationResult> {
+        // SAFETY: `GetCurrentProcessId` has no preconditions.
         let self_pid = unsafe { GetCurrentProcessId() };
         let mut self_session = 0u32;
+        // SAFETY: `self_session` is a valid writable `u32` out-pointer.
         let has_session =
             unsafe { ProcessIdToSessionId(self_pid, &mut self_session) } != 0 && self_session > 0;
+        // SAFETY: `GetCurrentProcess` returns the pseudo-handle for the current process.
         let self_token = process_user_sid(unsafe { GetCurrentProcess() });
         let system_apps = std::env::var_os("SystemRoot").map(|root| {
             let mut s = PathBuf::from(root)
@@ -1034,6 +1064,7 @@ if ($json) { $request = $json | ConvertFrom-Json }
                 .collect();
         }
 
+        // SAFETY: `CreateToolhelp32Snapshot` returns an owned snapshot handle wrapped immediately in `OwnedHandle`.
         let snapshot = match unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) } {
             Ok(h) => OwnedHandle(h),
             Err(err) => {
@@ -1055,6 +1086,7 @@ if ($json) { $request = $json | ConvertFrom-Json }
             dwSize: size_of::<PROCESSENTRY32W>() as u32,
             ..Default::default()
         };
+        // SAFETY: `snapshot.0` is a live process snapshot and `entry.dwSize` matches `PROCESSENTRY32W`.
         if unsafe { Process32FirstW(snapshot.0, &mut entry) }.is_ok() {
             loop {
                 let end = entry
@@ -1069,6 +1101,7 @@ if ($json) { $request = $json | ConvertFrom-Json }
                 {
                     running.push((entry.th32ProcessID, name));
                 }
+                // SAFETY: `snapshot.0` and `entry` remain valid for subsequent iteration.
                 if unsafe { Process32NextW(snapshot.0, &mut entry) }.is_err() {
                     break;
                 }
@@ -1085,11 +1118,13 @@ if ($json) { $request = $json | ConvertFrom-Json }
                     continue;
                 }
                 let mut session = 0u32;
+                // SAFETY: `session` is a valid writable `u32` out-pointer.
                 if unsafe { ProcessIdToSessionId(*pid, &mut session) } == 0
                     || session != self_session
                 {
                     continue;
                 }
+                // SAFETY: `OpenProcess` validates `pid` and the returned handle is wrapped in `OwnedHandle`.
                 let Ok(handle) = (unsafe {
                     OpenProcess(
                         PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE | PROCESS_TERMINATE,
@@ -1118,8 +1153,10 @@ if ($json) { $request = $json | ConvertFrom-Json }
                     continue;
                 }
 
+                // SAFETY: `handle.0` is verified same-session, same-user-SID, and inside `%SystemRoot%\SystemApps\`.
                 match unsafe { TerminateProcess(handle.0, 0) } {
                     Ok(()) => {
+                        // SAFETY: `handle.0` was opened with `PROCESS_SYNCHRONIZE`.
                         if unsafe { WaitForSingleObject(handle.0, 4000) } == WAIT_OBJECT_0 {
                             details.push(format!(
                                 "{proc_name} ended. Windows starts it again as needed."
@@ -1164,6 +1201,7 @@ if ($json) { $request = $json | ConvertFrom-Json }
             return false;
         };
         let root: [u16; 4] = [u16::from(letter), u16::from(b':'), u16::from(b'\\'), 0];
+        // SAFETY: `root` is a NUL-terminated UTF-16 drive root (`X:\`).
         unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) == DRIVE_FIXED }
     }
 
@@ -1199,6 +1237,7 @@ if ($json) { $request = $json | ConvertFrom-Json }
                 break;
             }
             let wide = wide_null(ancestor.as_os_str());
+            // SAFETY: `wide` is a NUL-terminated UTF-16 path string.
             let attrs = unsafe { GetFileAttributesW(PCWSTR(wide.as_ptr())) };
             if attrs == INVALID_FILE_ATTRIBUTES {
                 continue;
@@ -1211,9 +1250,12 @@ if ($json) { $request = $json | ConvertFrom-Json }
     }
 
     fn startup_folder_path() -> Option<PathBuf> {
+        // SAFETY: `FOLDERID_Startup` is a standard known folder GUID; returned buffer is freed below via `CoTaskMemFree`.
         let wide =
             unsafe { SHGetKnownFolderPath(&FOLDERID_Startup, KF_FLAG_DEFAULT, None) }.ok()?;
+        // SAFETY: `wide` is a non-null NUL-terminated UTF-16 string valid until `CoTaskMemFree`.
         let path = PathBuf::from(OsString::from_wide(unsafe { wide.as_wide() }));
+        // SAFETY: `wide` was allocated by `SHGetKnownFolderPath` and is freed once after copying.
         unsafe { CoTaskMemFree(Some(wide.0.cast())) };
         if !is_fixed_drive_path(&path) || !path.is_dir() {
             return None;
@@ -1223,6 +1265,7 @@ if ($json) { $request = $json | ConvertFrom-Json }
                 break;
             }
             let w = wide_null(ancestor.as_os_str());
+            // SAFETY: `w` is a NUL-terminated UTF-16 path string.
             let attrs = unsafe { GetFileAttributesW(PCWSTR(w.as_ptr())) };
             if attrs == INVALID_FILE_ATTRIBUTES
                 || attrs & (FILE_ATTRIBUTE_REPARSE_POINT.0 | FILE_ATTRIBUTE_OFFLINE.0) != 0
@@ -1235,6 +1278,7 @@ if ($json) { $request = $json | ConvertFrom-Json }
 
     fn resolve_lnk_target(path: &Path) -> Option<String> {
         let w = wide_null(path.as_os_str());
+        // SAFETY: COM STA is initialized by caller's `StaGuard`, `w` is NUL-terminated UTF-16, and `raw` is a writable buffer.
         unsafe {
             let link: IShellLinkW =
                 CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
@@ -1712,6 +1756,7 @@ if ($json) { $request = $json | ConvertFrom-Json }
     }
 
     fn state_directory() -> Result<PathBuf, String> {
+        // SAFETY: `SHGetKnownFolderPath` returns a NUL-terminated PWSTR that is copied and freed via `CoTaskMemFree`.
         let dir = unsafe {
             let wide = SHGetKnownFolderPath(&FOLDERID_LocalAppData, KF_FLAG_DEFAULT, None)
                 .map_err(|error| {
@@ -1809,6 +1854,7 @@ if ($json) { $request = $json | ConvertFrom-Json }
                     .encode_wide()
                     .chain([0])
                     .collect::<Vec<_>>();
+                // SAFETY: `temp_wide` and `final_wide` are valid NUL-terminated UTF-16 paths.
                 unsafe {
                     MoveFileExW(
                         PCWSTR(temp_wide.as_ptr()),
@@ -1830,12 +1876,15 @@ if ($json) { $request = $json | ConvertFrom-Json }
 
     impl OptimizeLock {
         fn take() -> Result<Self, String> {
+            // SAFETY: Static UTF-16 mutex name; returned handle is owned and closed via `OptimizeLock::drop` or on error.
             let lock = unsafe { CreateMutexW(None, false, w!("Local\\LuminaPro.Optimize")) }
                 .map_err(|error| format!("Could not check for another Optimize run. {error}"))?;
+            // SAFETY: `lock` is a valid mutex handle returned by `CreateMutexW`.
             let status = unsafe { WaitForSingleObject(lock, 0) };
             if matches!(status, WAIT_OBJECT_0 | WAIT_ABANDONED) {
                 Ok(Self(lock))
             } else {
+                // SAFETY: `lock` is closed once on contention before returning `Err`.
                 unsafe {
                     let _ = CloseHandle(lock);
                 }
@@ -1846,6 +1895,7 @@ if ($json) { $request = $json | ConvertFrom-Json }
 
     impl Drop for OptimizeLock {
         fn drop(&mut self) {
+            // SAFETY: `self.0` is an acquired mutex handle owned by `OptimizeLock` and released/closed once on drop.
             unsafe {
                 let _ = ReleaseMutex(self.0);
                 let _ = CloseHandle(self.0);
@@ -1887,7 +1937,7 @@ if ($json) { $request = $json | ConvertFrom-Json }
         let mut stdin = child
             .stdin
             .take()
-            .expect("PowerShell input pipe is configured");
+            .ok_or_else(|| "Windows PowerShell input pipe was unavailable.".to_owned())?;
         let sent = input.map_or(Ok(()), |input| serde_json::to_writer(&mut stdin, input));
         drop(stdin);
         let output = child
@@ -1904,7 +1954,11 @@ if ($json) { $request = $json | ConvertFrom-Json }
             });
         }
         sent.map_err(|error| format!("Could not send the Windows selection. {error}"))?;
-        serde_json::from_slice(&output.stdout)
+        let stdout = output
+            .stdout
+            .strip_prefix(&[0xEF, 0xBB, 0xBF])
+            .unwrap_or(&output.stdout);
+        serde_json::from_slice(stdout)
             .map_err(|error| format!("Windows returned an unreadable result. {error}"))
     }
 

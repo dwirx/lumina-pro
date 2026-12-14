@@ -51,6 +51,7 @@ pub(super) fn list_fixed_drive_roots() -> Vec<String> {
     use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDriveStringsW};
 
     let mut buf = [0u16; 256];
+    // SAFETY: `buf` is a writable UTF-16 slice passed by length to `GetLogicalDriveStringsW`.
     let len = unsafe { GetLogicalDriveStringsW(Some(&mut buf)) } as usize;
     if len == 0 || len > buf.len() {
         return Vec::new();
@@ -62,6 +63,7 @@ pub(super) fn list_fixed_drive_roots() -> Vec<String> {
         }
         let mut root_w = [0u16; 9];
         root_w[..slice.len()].copy_from_slice(slice);
+        // SAFETY: `root_w` is zero-initialized with length 9 and `slice.len() <= 8`, so it is NUL-terminated UTF-16.
         if unsafe { GetDriveTypeW(PCWSTR(root_w.as_ptr())) } == DRIVE_FIXED {
             roots.push(String::from_utf16_lossy(slice));
         }
@@ -77,6 +79,7 @@ fn list_drives_impl(fixed_only: bool) -> Vec<DriveInfo> {
     };
 
     let mut buf = [0u16; 256];
+    // SAFETY: `buf` is a writable UTF-16 slice passed by length to `GetLogicalDriveStringsW`.
     let len = unsafe { GetLogicalDriveStringsW(Some(&mut buf)) } as usize;
     if len == 0 || len > buf.len() {
         return Vec::new();
@@ -92,6 +95,7 @@ fn list_drives_impl(fixed_only: bool) -> Vec<DriveInfo> {
         root_w.push(0);
         let pcw = PCWSTR(root_w.as_ptr());
 
+        // SAFETY: `pcw` points to NUL-terminated UTF-16 drive root `root_w`.
         let dtype = unsafe { GetDriveTypeW(pcw) };
         if fixed_only && dtype != DRIVE_FIXED {
             continue;
@@ -108,6 +112,7 @@ fn list_drives_impl(fixed_only: bool) -> Vec<DriveInfo> {
         let mut free_avail: u64 = 0;
         let mut total_bytes: u64 = 0;
         let mut total_free: u64 = 0;
+        // SAFETY: `pcw` is NUL-terminated UTF-16 and all three out-parameters point to stack `u64`s.
         let space_ok = unsafe {
             GetDiskFreeSpaceExW(
                 pcw,
@@ -123,6 +128,7 @@ fn list_drives_impl(fixed_only: bool) -> Vec<DriveInfo> {
         }
 
         let mut vol_name = [0u16; 261];
+        // SAFETY: `pcw` is NUL-terminated UTF-16 and `vol_name` is a writable 261-unit UTF-16 out-buffer.
         let label =
             if unsafe { GetVolumeInformationW(pcw, Some(&mut vol_name), None, None, None, None) }
                 .is_ok()
@@ -195,6 +201,7 @@ pub(crate) fn windows_system_directory() -> Result<PathBuf, CleanerError> {
     use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 
     let mut buffer = vec![0; 32_768];
+    // SAFETY: `buffer` is a valid writable UTF-16 slice passed by length to `GetSystemDirectoryW`.
     let len = unsafe { GetSystemDirectoryW(Some(&mut buffer)) } as usize;
     if len == 0 || len >= buffer.len() {
         return Err(CleanerError::Io("Windows system directory is unavailable.".into()));
@@ -239,6 +246,7 @@ pub(crate) fn drive_free_bytes(root: &str) -> Option<u64> {
     let mut free_avail: u64 = 0;
     let mut total_bytes: u64 = 0;
     let mut total_free: u64 = 0;
+    // SAFETY: `root_w` is NUL-terminated UTF-16 and all out-pointers refer to valid stack `u64`s.
     let ok = unsafe {
         GetDiskFreeSpaceExW(
             PCWSTR(root_w.as_ptr()),
@@ -262,8 +270,18 @@ pub(crate) fn drive_free_bytes(_root: &str) -> Option<u64> {
 
 /// Returns `true` when the current process is running with Windows Administrator elevation
 /// (enabling direct NTFS `$MFT` Turbo scanning and full system cache cleanup).
+///
+/// Cached for the lifetime of the process since a Windows process token's elevation state
+/// cannot change after process creation.
 #[cfg(windows)]
 pub fn is_elevated() -> bool {
+    use std::sync::OnceLock;
+    static ELEVATED: OnceLock<bool> = OnceLock::new();
+    *ELEVATED.get_or_init(query_process_elevation)
+}
+
+#[cfg(windows)]
+fn query_process_elevation() -> bool {
     use std::ffi::c_void;
     use std::mem::size_of;
     use windows::Win32::Foundation::{CloseHandle, HANDLE};
@@ -276,6 +294,7 @@ pub fn is_elevated() -> bool {
     impl Drop for TokenGuard {
         fn drop(&mut self) {
             if !self.0.is_invalid() {
+                // SAFETY: `self.0` is an owned process token handle opened by `OpenProcessToken`.
                 unsafe {
                     let _ = CloseHandle(self.0);
                 }
@@ -284,6 +303,7 @@ pub fn is_elevated() -> bool {
     }
 
     let mut token = HANDLE::default();
+    // SAFETY: `GetCurrentProcess` returns the current process pseudo-handle and `token` is a valid out-param.
     if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }.is_err() {
         return false;
     }
@@ -291,6 +311,7 @@ pub fn is_elevated() -> bool {
 
     let mut elevation = TOKEN_ELEVATION::default();
     let mut ret_len: u32 = 0;
+    // SAFETY: `token` is a live `TOKEN_QUERY` handle and `elevation` is sized to `size_of::<TOKEN_ELEVATION>()`.
     let ok = unsafe {
         GetTokenInformation(
             token,
@@ -388,6 +409,7 @@ pub fn relaunch_as_admin_for_tab(target_tab: Option<&str>) -> Result<(), Cleaner
         PCWSTR(params_w.as_ptr())
     };
 
+    // SAFETY: `verb_w`, `file_w`, and `params_pcw` (when non-null) are NUL-terminated UTF-16 strings alive for the call.
     let res = unsafe {
         ShellExecuteW(
             HWND::default(),
@@ -464,6 +486,7 @@ pub fn move_to_recycle_bin(path: &Path) -> Result<(), CleanerError> {
 
     const DRIVE_FIXED: u32 = 3;
     let root = [u16::from(drive), u16::from(b':'), u16::from(b'\\'), 0];
+    // SAFETY: `root` is a NUL-terminated UTF-16 drive root string (`X:\`).
     if unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) } != DRIVE_FIXED {
         return Err(CleanerError::InvalidPath(
             "Recycle requires a fixed local drive".into(),
@@ -484,6 +507,7 @@ pub fn move_to_recycle_bin(path: &Path) -> Result<(), CleanerError> {
     impl Drop for Apartment {
         fn drop(&mut self) {
             if self.0 {
+                // SAFETY: `self.0` is true only when `CoInitializeEx` succeeded on this thread.
                 unsafe { CoUninitialize() };
             }
         }
@@ -492,16 +516,20 @@ pub fn move_to_recycle_bin(path: &Path) -> Result<(), CleanerError> {
     let fail = |err: windows::core::Error| {
         CleanerError::Io(format!("Could not recycle {}: {err}", normalized.display()))
     };
+    // SAFETY: Initializes COM STA on the current thread; balanced by `Apartment::drop`.
     let init = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
     if init != RPC_E_CHANGED_MODE {
         init.ok().map_err(fail)?;
     }
     let _apartment = Apartment(init.is_ok());
     let name: Vec<u16> = normalized.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: COM is initialized on this thread and `FileOperation` is a standard in-proc Shell class.
     let operation: IFileOperation =
         unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER) }.map_err(fail)?;
+    // SAFETY: `name` is a NUL-terminated UTF-16 absolute path and COM is initialized.
     let item: IShellItem =
         unsafe { SHCreateItemFromParsingName(PCWSTR(name.as_ptr()), None) }.map_err(fail)?;
+    // SAFETY: `operation` and `item` are valid COM interface pointers on the initialized thread.
     let aborted = unsafe {
         operation
             .SetOperationFlags(

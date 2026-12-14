@@ -126,13 +126,15 @@ impl DataPanel {
                         .button(RichText::new(label).color(theme::STATUS_ERR))
                         .clicked()
                     {
-                        let action = match self.confirmation.take().unwrap() {
-                            Confirmation::Clear => DataAction::Clear {
-                                reset_settings: self.reset_settings,
-                            },
-                            Confirmation::Import(path) => DataAction::Import(path),
-                        };
-                        self.start(monitor, action);
+                        if let Some(confirmation) = self.confirmation.take() {
+                            let action = match confirmation {
+                                Confirmation::Clear => DataAction::Clear {
+                                    reset_settings: self.reset_settings,
+                                },
+                                Confirmation::Import(path) => DataAction::Import(path),
+                            };
+                            self.start(monitor, action);
+                        }
                     }
                     if ui.button("Cancel").clicked() {
                         self.confirmation = None;
@@ -165,6 +167,7 @@ impl DataPanel {
 
     fn choose(&mut self, ctx: &egui::Context, save: bool) {
         let (tx, rx) = mpsc::channel();
+        // SAFETY: `GetForegroundWindow` takes no pointers and returns either a valid HWND or null.
         let owner =
             unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() }.0 as isize;
         let ctx = ctx.clone();
@@ -254,10 +257,13 @@ fn pick_backup(save: bool, owner: isize) -> windows::core::Result<Option<PathBuf
     struct Apartment;
     impl Drop for Apartment {
         fn drop(&mut self) {
+            // SAFETY: Paired 1-to-1 with `CoInitializeEx` succeeding directly above on this thread.
             unsafe { CoUninitialize() };
         }
     }
 
+    // SAFETY: Initializes STA COM on this dialog thread, runs `IFileDialog` COM methods,
+    // and frees `SIGDN_FILESYSPATH` with `CoTaskMemFree` before `Apartment::drop` uninitializes COM.
     unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
         let _apartment = Apartment;

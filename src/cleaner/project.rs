@@ -1084,14 +1084,14 @@ struct DiscoveredCandidate {
 }
 
 /// Scans `root` for manifest-backed generated build/dependency artifacts.
-#[allow(dead_code)]
+#[allow(dead_code, reason = "Backward-compatible synchronous scan API used by unit tests")]
 pub fn scan(root: &Path, cancel: &AtomicBool) -> Result<ProjectScan, CleanerError> {
     scan_with_progress(root, cancel, |_| {})
 }
 
 /// Scans `root` using the hybrid NTFS `$MFT` / Parallel Win32 + native `.git/index` engine,
 /// reporting live [`ProjectScanProgress`] snapshots and honoring `cancel`.
-#[allow(dead_code)]
+#[allow(dead_code, reason = "Backward-compatible single-root progress scan API used by unit tests")]
 pub fn scan_with_progress(
     root: &Path,
     cancel: &AtomicBool,
@@ -1497,7 +1497,7 @@ fn discover_from_mft_records(
     let mut dirs: Vec<MftDirNode> = Vec::with_capacity(records.len() / 8 + 16);
     dirs.push(MftDirNode {
         parent_idx: u32::MAX,
-        name: drive_prefix.clone(),
+        name: drive_prefix,
         modified_unix: 0,
         max_source_mtime: 0,
         subtree_bytes: 0,
@@ -1741,7 +1741,10 @@ struct Win32WalkCtx<'a, F: Fn(ProjectScanStreamEvent) + Sync> {
     on_event: &'a F,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Internal parallel walker helper sharing scan atomics and streaming callback"
+)]
 fn discover_win32_parallel<F: Fn(ProjectScanStreamEvent) + Sync>(
     roots: &[PathBuf],
     cancel: &AtomicBool,
@@ -1809,6 +1812,7 @@ fn read_dir_snapshot_fast(dir: &Path, cancel: &AtomicBool) -> Option<DirSnapshot
     let pattern = to_extended_wide(dir, Some("*"));
     let mut data = WIN32_FIND_DATAW::default();
 
+    // SAFETY: `pattern` is NUL-terminated UTF-16 and `data` is a valid `WIN32_FIND_DATAW` out-struct.
     let handle = match unsafe {
         FindFirstFileExW(
             PCWSTR(pattern.as_ptr()),
@@ -1853,6 +1857,7 @@ fn read_dir_snapshot_fast(dir: &Path, cancel: &AtomicBool) -> Option<DirSnapshot
                 }
             }
         }
+        // SAFETY: `handle.0` is a live `FindFirstFileExW` handle and `data` is a valid out-struct.
         if unsafe { FindNextFileW(handle.0, &mut data) }.is_err() {
             break;
         }
@@ -2054,6 +2059,7 @@ fn measure_dir_tree_fast(dir: &Path, cancel: &AtomicBool) -> (u64, u64) {
         let pattern = to_extended_wide(dir, Some("*"));
         let mut data = WIN32_FIND_DATAW::default();
 
+        // SAFETY: `pattern` is NUL-terminated UTF-16 and `data` is a valid `WIN32_FIND_DATAW` out-struct.
         let handle = match unsafe {
             FindFirstFileExW(
                 PCWSTR(pattern.as_ptr()),
@@ -2092,6 +2098,7 @@ fn measure_dir_tree_fast(dir: &Path, cancel: &AtomicBool) -> (u64, u64) {
                     }
                 }
             }
+            // SAFETY: `handle.0` is a live `FindFirstFileExW` handle and `data` is a valid out-struct.
             if unsafe { FindNextFileW(handle.0, &mut data) }.is_err() {
                 break;
             }
@@ -2702,7 +2709,7 @@ fn git_batched_ls_files_unignored(
 // =============================================================================
 
 /// Moves verified project artifact folders to the Windows Recycle Bin (backward-compatible API).
-#[allow(dead_code)]
+#[allow(dead_code, reason = "Backward-compatible Recycle Bin API used by unit tests")]
 pub fn recycle(root: &Path, paths: Vec<PathBuf>) -> Vec<(PathBuf, Result<(), CleanerError>)> {
     let normalized_root = normalize_display_path(root);
     let valid_roots = if validate_scan_root(&normalized_root).is_ok() {
@@ -2734,7 +2741,7 @@ pub fn recycle(root: &Path, paths: Vec<PathBuf>) -> Vec<(PathBuf, Result<(), Cle
 
 /// Purges verified project artifact folders under a single root via [`PurgeMode::RecycleBin`] or
 /// [`PurgeMode::Permanent`].
-#[allow(dead_code)]
+#[allow(dead_code, reason = "Backward-compatible single-root purge API used by unit tests")]
 pub fn purge_with_progress(
     root: &Path,
     paths: Vec<PathBuf>,
@@ -3078,11 +3085,13 @@ pub(crate) fn pick_folder_with_owner(owner: isize) -> Result<Option<PathBuf>, Cl
     impl Drop for Apartment {
         fn drop(&mut self) {
             if self.0 {
+                // SAFETY: `self.0` is true only when `CoInitializeEx` succeeded on this thread.
                 unsafe { CoUninitialize() };
             }
         }
     }
     let error = |error: windows::core::Error| CleanerError::Io(format!("Folder picker: {error}"));
+    // SAFETY: Initializes COM STA, creates standard `IFileOpenDialog`, frees `GetDisplayName` with `CoTaskMemFree`, and uninitializes COM on drop.
     unsafe {
         let init = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         init.ok().map_err(error)?;
@@ -3531,7 +3540,7 @@ mod tests {
         assert!(parse_git_index_v2_v3(&bad_mand_ext).is_none());
         // 6. Truncated buffer / corrupt magic
         assert!(parse_git_index_v2_v3(&v2[..v2.len() - 5]).is_none());
-        let mut bad_magic = v2.clone();
+        let mut bad_magic = v2;
         bad_magic[0] = b'X';
         assert!(parse_git_index_v2_v3(&bad_magic).is_none());
     }

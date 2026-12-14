@@ -294,7 +294,10 @@ fn header(ui: &mut Ui, state: &mut WizTreeViewState, at_root: bool) {
     ui.add_space(4.0);
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "UI sidebar renderer receives explicit state slices without wrapper churn"
+)]
 fn sidebar(
     ui: &mut Ui,
     height: f32,
@@ -552,7 +555,10 @@ fn drive_map(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "UI folder list renderer receives explicit scope and selection parameters"
+)]
 fn folder_list(
     ui: &mut Ui,
     height: f32,
@@ -820,7 +826,10 @@ fn draw_icon(painter: &egui::Painter, center: Pos2, folder: bool, color: Color32
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "painter text helper takes explicit position, alignment, width, size, and color"
+)]
 fn paint_label(
     ui: &Ui,
     painter: &egui::Painter,
@@ -863,7 +872,10 @@ fn modified_label(timestamp: u64) -> String {
             };
             let mut utc = SYSTEMTIME::default();
             let mut local = SYSTEMTIME::default();
-            if unsafe { FileTimeToSystemTime(&file_time, &mut utc) }.is_ok()
+            // SAFETY: Both `file_time` and `utc`/`local` are valid stack-allocated Win32 structs.
+            let ok_utc = unsafe { FileTimeToSystemTime(&file_time, &mut utc) }.is_ok();
+            // SAFETY: `utc` was initialized by `FileTimeToSystemTime` and `local` is a valid stack out-param.
+            if ok_utc
                 && unsafe { SystemTimeToTzSpecificLocalTime(None, &utc, &mut local) }.is_ok()
             {
                 return format!("{:04}-{:02}-{:02}", local.wYear, local.wMonth, local.wDay);

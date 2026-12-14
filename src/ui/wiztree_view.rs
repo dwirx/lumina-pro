@@ -27,7 +27,7 @@ use egui::{
 use super::analyze_tools::AnalyzeTools;
 use crate::cleaner::{self, is_analyze_recyclable as is_safe_to_recycle, DiskTree};
 use crate::types::{
-    format_bytes, CleanerError, DiskEntry, FileCategory, FileSearchItem,
+    format_bytes, CleanerError, DiskEntry, DiskSpaceAccounting, FileCategory, FileSearchItem,
     ScanEngineKind, ScanProgress,
 };
 use crate::ui::theme::{self, ActionStyle};
@@ -79,6 +79,7 @@ pub struct WizTreeViewState {
     is_elevated: bool,
     target_root: PathBuf,
     disk_tree: Option<Arc<DiskTree>>,
+    accounting: Option<DiskSpaceAccounting>,
     tree_generation: u64,
     scan_job: Option<DiskScanJob>,
 
@@ -102,7 +103,9 @@ pub struct WizTreeViewState {
     file_query: String,
     active_ext_filter: Option<String>,
     active_category_filter: Option<FileCategory>,
-    cached_file_key: (String, Option<String>, u64),
+    cached_file_query: String,
+    cached_file_ext: Option<String>,
+    cached_file_gen: u64,
     cached_file_results: Vec<FileSearchItem>,
 
     // Selection, safe 2-step recycle confirmation, and locally recycled paths
@@ -113,7 +116,11 @@ pub struct WizTreeViewState {
     recycled_generation: u64,
 
     // Cached treemap inputs so hovering/moving the cursor never re-queries or re-clones
-    cached_treemap_key: (WizTreeSubTab, PathBuf, u64, u64, String, Option<String>),
+    cached_treemap_tab: WizTreeSubTab,
+    cached_treemap_dir: PathBuf,
+    cached_treemap_gen: (u64, u64),
+    cached_treemap_query: String,
+    cached_treemap_ext: Option<String>,
     cached_treemap_title: String,
     cached_treemap_items: Vec<TreemapItem>,
 }
@@ -133,6 +140,7 @@ impl WizTreeViewState {
             is_elevated: cleaner::is_elevated(),
             target_root: default_root.clone(),
             disk_tree: None,
+            accounting: None,
             tree_generation: 0,
             scan_job: None,
             active_tab: WizTreeSubTab::TreeView,
@@ -150,21 +158,20 @@ impl WizTreeViewState {
             file_query: String::new(),
             active_ext_filter: None,
             active_category_filter: None,
-            cached_file_key: (String::new(), None, 0),
+            cached_file_query: String::new(),
+            cached_file_ext: None,
+            cached_file_gen: 0,
             cached_file_results: Vec::new(),
             selected_path: None,
             confirm_recycle_path: None,
             analyze_tools: AnalyzeTools::default(),
             recycled_paths: HashSet::new(),
             recycled_generation: 0,
-            cached_treemap_key: (
-                WizTreeSubTab::TreeView,
-                PathBuf::new(),
-                0,
-                0,
-                String::new(),
-                None,
-            ),
+            cached_treemap_tab: WizTreeSubTab::TreeView,
+            cached_treemap_dir: PathBuf::new(),
+            cached_treemap_gen: (0, 0),
+            cached_treemap_query: String::new(),
+            cached_treemap_ext: None,
             cached_treemap_title: String::new(),
             cached_treemap_items: Vec::new(),
         }
@@ -199,6 +206,7 @@ impl WizTreeViewState {
         self.cancel_scan();
         if !paths_match_case_insensitive(&self.target_root, &root) {
             self.disk_tree = None;
+            self.accounting = None;
             self.selected_path = None;
             self.cached_children.clear();
             self.cached_file_results.clear();
@@ -310,13 +318,20 @@ impl WizTreeViewState {
                             .to_path_buf();
                         self.tree_generation = self.tree_generation.wrapping_add(1).max(1);
                         self.cached_children_dir = None;
-                        self.cached_file_key = (String::new(), None, 0);
+                        self.cached_file_query.clear();
+                        self.cached_file_ext = None;
+                        self.cached_file_gen = 0;
                         self.cached_file_results.clear();
                         self.selected_path = None;
                         self.confirm_recycle_path = None;
                         self.recycled_paths.clear();
-            self.recycled_generation = self.recycled_generation.wrapping_add(1);
+                        self.recycled_generation = self.recycled_generation.wrapping_add(1);
                         self.finder.reset();
+                        self.accounting = cleaner::compute_disk_space_accounting(
+                            tree.root(),
+                            tree.total_bytes(),
+                            tree.total_allocated_bytes(),
+                        );
                         self.disk_tree = Some(Arc::new(tree));
                         feedback = Some(WizTreeFeedback::Success(summary));
                     }
@@ -375,19 +390,19 @@ impl WizTreeViewState {
     }
 
     fn ensure_file_search_cache(&mut self) {
-        let key = (
-            self.file_query.clone(),
-            self.active_ext_filter.clone(),
-            self.tree_generation,
-        );
-        if self.cached_file_key != key {
+        let needs_refresh = self.cached_file_gen != self.tree_generation
+            || self.cached_file_query != self.file_query
+            || self.cached_file_ext.as_deref() != self.active_ext_filter.as_deref();
+        if needs_refresh {
             if let Some(tree) = &self.disk_tree {
                 let ext_ref = self.active_ext_filter.as_deref();
                 self.cached_file_results = tree.top_files(&self.file_query, ext_ref, 300);
             } else {
                 self.cached_file_results.clear();
             }
-            self.cached_file_key = key;
+            self.cached_file_query.clone_from(&self.file_query);
+            self.cached_file_ext.clone_from(&self.active_ext_filter);
+            self.cached_file_gen = self.tree_generation;
         }
     }
 
@@ -430,6 +445,11 @@ pub fn render_wiztree_view(
                     render_empty_prompt(ui);
                 }
                 return;
+            }
+
+            if let Some(acc) = &state.accounting {
+                ui.add_space(6.0);
+                render_space_accounting_bar(ui, acc);
             }
 
             ui.add_space(8.0);
@@ -538,6 +558,102 @@ pub fn render_wiztree_view(
         });
 
     outcome
+}
+
+fn render_space_accounting_bar(ui: &mut Ui, acc: &DiskSpaceAccounting) {
+    let total = acc.volume_total_bytes.max(1) as f64;
+    let scanned_effective = acc.scanned_allocated_bytes.max(acc.scanned_bytes);
+    let scanned_frac = ((scanned_effective as f64) / total).clamp(0.0, 1.0) as f32;
+    let unaccounted_frac = ((acc.unaccounted_system_bytes as f64) / total)
+        .clamp(0.0, (1.0 - scanned_frac as f64).max(0.0)) as f32;
+
+    let tooltip = format!(
+        "Volume {}\nTotal: {} · Used: {} · Free: {}\nScanned: {} logical ({} on disk)\nUnaccounted / Protected: {}\n\n{}",
+        acc.volume_root,
+        format_bytes(acc.volume_total_bytes),
+        format_bytes(acc.volume_used_bytes),
+        format_bytes(acc.volume_free_bytes),
+        format_bytes(acc.scanned_bytes),
+        format_bytes(acc.scanned_allocated_bytes),
+        format_bytes(acc.unaccounted_system_bytes),
+        acc.explanation
+    );
+
+    Frame::none()
+        .fill(theme::SURFACE_ALT)
+        .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+        .rounding(Rounding::same(6.0))
+        .inner_margin(Margin::symmetric(10.0, 6.0))
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(format!("Space accounting ({})", acc.volume_root))
+                        .size(10.5)
+                        .strong()
+                        .color(theme::TEXT_PRIMARY),
+                )
+                .on_hover_text(&tooltip);
+                ui.label(
+                    RichText::new(format!("Scanned {}", format_bytes(scanned_effective)))
+                        .size(10.5)
+                        .color(theme::CLEANER_ACCENT_LIGHT),
+                )
+                .on_hover_text(&tooltip);
+                if acc.unaccounted_system_bytes > 0 {
+                    ui.label(
+                        RichText::new(format!(
+                            "· Unaccounted / Protected {}",
+                            format_bytes(acc.unaccounted_system_bytes)
+                        ))
+                        .size(10.5)
+                        .color(theme::ACCENT_LIGHT),
+                    )
+                    .on_hover_text(&tooltip);
+                }
+                ui.label(
+                    RichText::new(format!(
+                        "· Free {} of {}",
+                        format_bytes(acc.volume_free_bytes),
+                        format_bytes(acc.volume_total_bytes)
+                    ))
+                    .size(10.5)
+                    .color(theme::TEXT_SECONDARY),
+                )
+                .on_hover_text(&tooltip);
+                if !acc.elevated && acc.unaccounted_system_bytes > 0 {
+                    ui.label(
+                        RichText::new("· Run as Admin for full MFT visibility")
+                            .size(10.0)
+                            .color(theme::TEXT_MUTED),
+                    )
+                    .on_hover_text(&tooltip);
+                }
+            });
+
+            ui.add_space(4.0);
+            let bar_w = ui.available_width().max(40.0);
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(bar_w, 6.0), Sense::hover());
+            let painter = ui.painter();
+            let rounding = Rounding::same(3.0);
+            painter.rect_filled(rect, rounding, theme::CONTROL_BG);
+
+            let scanned_w = (rect.width() * scanned_frac).clamp(0.0, rect.width());
+            if scanned_w > 0.5 {
+                let scanned_rect =
+                    egui::Rect::from_min_size(rect.min, Vec2::new(scanned_w, rect.height()));
+                painter.rect_filled(scanned_rect, rounding, theme::CLEANER_ACCENT);
+            }
+            let unaccounted_w =
+                (rect.width() * unaccounted_frac).clamp(0.0, (rect.width() - scanned_w).max(0.0));
+            if unaccounted_w > 0.5 {
+                let unacc_rect = egui::Rect::from_min_size(
+                    egui::pos2(rect.min.x + scanned_w, rect.min.y),
+                    Vec2::new(unaccounted_w, rect.height()),
+                );
+                painter.rect_filled(unacc_rect, Rounding::ZERO, theme::ACCENT);
+            }
+            resp.on_hover_text(&tooltip);
+        });
 }
 
 // ---------------------------------------------------------------------------
@@ -1928,23 +2044,25 @@ fn render_bottom_treemap(
     outcome: &mut WizTreeOutcome,
 ) {
     // Build or reuse cached treemap items synced with the active sub-tab
-    let treemap_key = (
-        state.active_tab,
-        state.current_dir.clone(),
-        state.tree_generation,
-        state.recycled_generation,
-        if state.active_tab == WizTreeSubTab::FileView {
-            state.file_query.clone()
+    let treemap_gen = (state.tree_generation, state.recycled_generation);
+    let needs_treemap_rebuild = {
+        let active_query = if state.active_tab == WizTreeSubTab::FileView {
+            state.file_query.as_str()
         } else {
-            String::new()
-        },
-        if state.active_tab == WizTreeSubTab::FileView {
-            state.active_ext_filter.clone()
+            ""
+        };
+        let active_ext = if state.active_tab == WizTreeSubTab::FileView {
+            state.active_ext_filter.as_deref()
         } else {
             None
-        },
-    );
-    if state.cached_treemap_key != treemap_key {
+        };
+        state.cached_treemap_tab != state.active_tab
+            || state.cached_treemap_dir != state.current_dir
+            || state.cached_treemap_gen != treemap_gen
+            || state.cached_treemap_query != active_query
+            || state.cached_treemap_ext.as_deref() != active_ext
+    };
+    if needs_treemap_rebuild {
         let (title, items): (String, Vec<TreemapItem>) = match state.active_tab {
             WizTreeSubTab::TreeView => {
                 let entries = state
@@ -2014,7 +2132,16 @@ fn render_bottom_treemap(
         };
         state.cached_treemap_title = title;
         state.cached_treemap_items = items;
-        state.cached_treemap_key = treemap_key;
+        state.cached_treemap_tab = state.active_tab;
+        state.cached_treemap_dir.clone_from(&state.current_dir);
+        state.cached_treemap_gen = treemap_gen;
+        state.cached_treemap_query.clear();
+        if state.active_tab == WizTreeSubTab::FileView {
+            state.cached_treemap_query.push_str(&state.file_query);
+            state.cached_treemap_ext.clone_from(&state.active_ext_filter);
+        } else {
+            state.cached_treemap_ext = None;
+        }
     }
 
     ui.horizontal(|ui| {
@@ -2480,5 +2607,59 @@ mod tests {
         assert!(state.selected_path.is_none());
         assert!(state.confirm_recycle_path.is_none());
         assert!(state.cached_children_dir.is_none());
+    }
+
+    #[test]
+    fn space_accounting_bar_renders_cleanly_across_widths() {
+        let acc = DiskSpaceAccounting {
+            volume_root: r"C:\".to_owned(),
+            volume_total_bytes: 512 * 1024 * 1024 * 1024,
+            volume_used_bytes: 340 * 1024 * 1024 * 1024,
+            volume_free_bytes: 172 * 1024 * 1024 * 1024,
+            scanned_bytes: 280 * 1024 * 1024 * 1024,
+            scanned_allocated_bytes: 292 * 1024 * 1024 * 1024,
+            unaccounted_system_bytes: 48 * 1024 * 1024 * 1024,
+            elevated: false,
+            explanation: "Unaccounted space includes NTFS metadata, shadow copies, and protected system folders.".to_owned(),
+        };
+        let ctx = Context::default();
+        theme::apply_theme(&ctx);
+        for width in [720.0_f32, 960.0, 1200.0] {
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        Vec2::new(width, 400.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let available = ui.available_width();
+                        render_space_accounting_bar(ui, &acc);
+                        assert!(
+                            ui.min_rect().width() <= available + 1.0,
+                            "space accounting bar overflowed at {width}"
+                        );
+                    });
+                },
+            );
+            let texts: Vec<&str> = output
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text()),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                texts.iter().any(|t| t.contains("Space accounting")),
+                "missing accounting heading at {width}"
+            );
+            assert!(
+                texts.iter().any(|t| t.contains("Unaccounted / Protected")),
+                "missing unaccounted breakdown at {width}"
+            );
+        }
     }
 }

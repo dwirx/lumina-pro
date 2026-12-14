@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rayon::prelude::*;
 
@@ -10,17 +10,21 @@ use crate::cleaner::cache_catalog::{
     browser_paths, child_directories, desktop_paths, is_local_absolute, is_plain_dir,
     is_plain_path, supported_locations,
 };
-use crate::cleaner::drives::{drive_free_bytes, is_elevated, system_volume, volume_root};
+use crate::cleaner::drives::{
+    drive_free_bytes, is_elevated, list_drives, system_volume, volume_root,
+};
 use crate::cleaner::scanner::{
-    cmp_ascii_ignore_case, find_matching_files, merge_top_samples, normalize_display_path,
-    scan_path_stats_with_samples,
+    cmp_ascii_ignore_case, enumerate_dir_fast, find_matching_files,
+    measure_dir_tree_with_alloc_fast, merge_top_samples, normalize_display_path,
+    scan_path_stats_with_samples, FastDirEntry,
 };
 use crate::types::{
-    classify_category_safety_tier, CategoryCleanReport, CategoryCleanStatus, CleanCategory,
+    classify_category_safety_tier, AdvisoryHogKind, AdvisorySpaceHog, CategoryCleanReport,
+    CategoryCleanStatus, CategoryItemDetail, CategoryItemInspection, CleanCategory,
     CleanCategoryDetails, CleanExecutionResult, CleanFileSample, CleanGroup, CleanPhase,
     CleanRunProgress, CleanSafetyTier, CleanScanProgress, CleanScanReport, CleanTargetDetail,
-    CleanerError, DetailedCleanResult, OneClickCleanResult, OneClickOptions, SkippedItemDetail,
-    SkippedItemReason, VolumeSpaceChange,
+    CleanerError, DeepAnalysisSnapshot, DetailedCleanResult, DiskSpaceAccounting,
+    OneClickCleanResult, OneClickOptions, SkippedItemDetail, SkippedItemReason, VolumeSpaceChange,
 };
 
 const TOP_ITEMS_PER_CATEGORY: usize = 25;
@@ -162,21 +166,53 @@ fn partition_temp(root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
     if !is_plain_path(root) {
         return Default::default();
     }
-    let Ok(entries) = std::fs::read_dir(root) else {
-        return Default::default();
-    };
-    let now = SystemTime::now();
-    entries
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| {
-            !path.file_name().is_some_and(|name| {
-                name.eq_ignore_ascii_case("WinGet") || name.eq_ignore_ascii_case("SquirrelTemp")
-            })
-        })
-        .partition(|path| {
-            std::fs::symlink_metadata(path).is_ok_and(|meta| old_temp_file(path, &meta, now))
-        })
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let min_age_secs = TEMP_MIN_AGE.as_secs();
+    let mut aged = Vec::new();
+    let mut other = Vec::new();
+    for entry in enumerate_dir_fast(root, None) {
+        if entry.name.eq_ignore_ascii_case("WinGet")
+            || entry.name.eq_ignore_ascii_case("SquirrelTemp")
+        {
+            continue;
+        }
+        let is_aged_tmp = is_old_temp_fast_entry(&entry, now_unix, min_age_secs);
+        let path = root.join(entry.name);
+        if is_aged_tmp {
+            aged.push(path);
+        } else {
+            other.push(path);
+        }
+    }
+    (aged, other)
+}
+
+fn is_old_temp_fast_entry(entry: &FastDirEntry, now_unix: u64, min_age_secs: u64) -> bool {
+    if entry.is_dir || entry.is_reparse {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT,
+            FILE_ATTRIBUTE_SYSTEM,
+        };
+        let blocked = FILE_ATTRIBUTE_OFFLINE.0
+            | FILE_ATTRIBUTE_READONLY.0
+            | FILE_ATTRIBUTE_REPARSE_POINT.0
+            | FILE_ATTRIBUTE_SYSTEM.0;
+        if (entry.attrs & blocked) != 0 {
+            return false;
+        }
+    }
+    entry.modified_unix > 0
+        && now_unix.saturating_sub(entry.modified_unix) >= min_age_secs
+        && Path::new(&entry.name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("tmp"))
 }
 
 /// Builds the full list of CCleaner+ Drive C: cleanup category definitions dynamically,
@@ -475,6 +511,7 @@ fn discover_category_specs_cancellable(cancel: Option<&AtomicBool>) -> Vec<Categ
             r"AMD\DxcCache",
             r"AMD\GLCache",
             r"Intel\ShaderCache",
+            r"Intel\DXCache",
             r"NVIDIA\OptixCache",
             r"NVIDIA\VkCache",
             r"AMD\VkCache",
@@ -486,6 +523,16 @@ fn discover_category_specs_cancellable(cancel: Option<&AtomicBool>) -> Vec<Categ
         }
     }
     if let Some(profile) = &user_profile {
+        for rel in [
+            r"AppData\LocalLow\NVIDIA\DXCache",
+            r"AppData\LocalLow\NVIDIA\GLCache",
+            r"AppData\LocalLow\Intel\ShaderCache",
+        ] {
+            let p = profile.join(rel);
+            if is_plain_dir(&p) {
+                gpu_paths.push(p);
+            }
+        }
         for driver in child_directories(&profile.join(r"AppData\LocalLow\NVIDIA\PerDriverVersion"))
         {
             gpu_paths.extend(
@@ -545,7 +592,7 @@ fn discover_category_specs_cancellable(cancel: Option<&AtomicBool>) -> Vec<Categ
         installer_paths.push(dl_prog);
     }
     let installer_paths = dedup_nested_paths(installer_paths);
-    let installer_open = first_existing_or(&installer_paths, prog_data.clone());
+    let installer_open = first_existing_or(&installer_paths, prog_data);
 
     let mut specs = vec![
         // --- Windows System ---
@@ -565,7 +612,7 @@ fn discover_category_specs_cancellable(cancel: Option<&AtomicBool>) -> Vec<Categ
             name: "Other user temporary files",
             description: "The standard local Temporary Files folder, which can contain active downloads or app work in progress. Review before selecting.",
             group: CleanGroup::WindowsSystem,
-            open_path: nearest_existing_path(user_temp.clone()),
+            open_path: nearest_existing_path(user_temp),
             paths: other_temp,
             is_advanced: true,
             is_recycle_bin: false,
@@ -907,6 +954,7 @@ fn query_recycle_bin() -> Result<(u64, u64), CleanerError> {
         i64NumItems: 0,
     };
 
+    // SAFETY: `info.cbSize` is initialized to `size_of::<SHQUERYRBINFO>()` and `PCWSTR::null()` queries all drives.
     unsafe { SHQueryRecycleBinW(PCWSTR::null(), &mut info) }
         .map_err(|error| CleanerError::Io(format!("Could not read the Recycle Bin: {error}")))?;
     Ok((info.i64Size.max(0) as u64, info.i64NumItems.max(0) as u64))
@@ -938,6 +986,7 @@ fn empty_recycle_bin(dry_run: bool) -> (u64, u64, u64, Option<String>) {
     }
 
     let flags = SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND;
+    // SAFETY: `PCWSTR::null()` targets all drives silently with no UI flags.
     match unsafe { SHEmptyRecycleBinW(HWND::default(), PCWSTR::null(), flags) } {
         Ok(()) => {
             let (after_bytes, after_items) = match query_recycle_bin() {
@@ -1516,25 +1565,26 @@ pub(crate) fn is_protected_root(path: &Path) -> bool {
         return true;
     }
 
-    for var in [
-        "USERPROFILE",
-        "LOCALAPPDATA",
-        "APPDATA",
-        "PROGRAMDATA",
-        "SystemRoot",
-    ] {
-        if let Some(env_p) = env_path(var) {
-            let env_trimmed = env_p
+    static ENV_PROTECTED: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let env_roots = ENV_PROTECTED.get_or_init(|| {
+        [
+            "USERPROFILE",
+            "LOCALAPPDATA",
+            "APPDATA",
+            "PROGRAMDATA",
+            "SystemRoot",
+        ]
+        .into_iter()
+        .filter_map(env_path)
+        .map(|env_p| {
+            env_p
                 .to_string_lossy()
                 .trim_end_matches('\\')
-                .to_ascii_lowercase();
-            if lower == env_trimmed {
-                return true;
-            }
-        }
-    }
-
-    false
+                .to_ascii_lowercase()
+        })
+        .collect()
+    });
+    env_roots.iter().any(|root| root == &lower)
 }
 
 #[derive(Default)]
@@ -2728,6 +2778,7 @@ mod windows_clean {
             wide.splice(0..0, PREFIX);
         }
         wide.push(0);
+        // SAFETY: `wide` is NUL-terminated UTF-16 and `FILE_FLAG_OPEN_REPARSE_POINT` prevents following reparse targets.
         let raw = unsafe {
             CreateFileW(
                 PCWSTR(wide.as_ptr()),
@@ -2751,8 +2802,10 @@ mod windows_clean {
                 OpenError::Other(code)
             }
         })?;
+        // SAFETY: `CreateFileW` succeeded and returned a freshly owned valid Win32 file handle.
         let handle = unsafe { OwnedHandle::from_raw_handle(raw.0) };
         let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: `raw` is kept alive by `handle` and `info` is a valid stack out-struct.
         unsafe { GetFileInformationByHandle(raw, &mut info) }
             .map_err(|err| OpenError::Other(win32_code(&err)))?;
         if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
@@ -2791,6 +2844,7 @@ mod windows_clean {
                         | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE.0,
                 ),
             };
+            // SAFETY: `raw_handle` is open with `DELETE` access and `disposition` is sized to `FILE_DISPOSITION_INFO_EX`.
             let status = unsafe {
                 SetFileInformationByHandle(
                     raw_handle,
@@ -2807,6 +2861,7 @@ mod windows_clean {
                 let basic = FILE_DISPOSITION_INFO {
                     DeleteFile: BOOLEAN(1),
                 };
+                // SAFETY: `raw_handle` is open with `DELETE` access and `basic` is sized to `FILE_DISPOSITION_INFO`.
                 unsafe {
                     SetFileInformationByHandle(
                         raw_handle,
@@ -2883,6 +2938,668 @@ fn clean_dir_contents(
         }
     }
     stats
+}
+
+// =============================================================================
+// Complete Category Item Drill-Down, Deep Advisory Space Hogs & Space Accounting
+// =============================================================================
+
+/// Performs a fast, cancellable item-level inspection of a [`CleanCategory`], returning
+/// individual files and top-level subdirectories across every target with logical & allocated
+/// sizes, file counts, modification age, and safety notes — sorted descending by `size_bytes`.
+pub fn inspect_category_items(
+    category: &CleanCategory,
+    limit: Option<usize>,
+    cancel: Option<&AtomicBool>,
+) -> CategoryItemInspection {
+    let started = Instant::now();
+    let mut inspection = CategoryItemInspection {
+        category_id: category.id.clone(),
+        category_name: category.name.clone(),
+        ..Default::default()
+    };
+
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        inspection.cancelled = true;
+        inspection.duration_ms = started.elapsed().as_millis() as u64;
+        return inspection;
+    }
+
+    if category.is_recycle_bin {
+        inspection.total_bytes = category.size_bytes;
+        inspection.total_allocated_bytes = category.size_bytes;
+        inspection.note = Some(
+            "Recycle Bin items are managed by Windows Shell. Open the Recycle Bin folder to inspect or restore individual files."
+                .into(),
+        );
+        inspection.duration_ms = started.elapsed().as_millis() as u64;
+        return inspection;
+    }
+
+    if category.id == DELIVERY_ID {
+        inspection.total_bytes = category.size_bytes;
+        inspection.total_allocated_bytes = category.size_bytes;
+        inspection.note = Some(
+            "Delivery Optimization downloads are managed natively by Windows Update services."
+                .into(),
+        );
+        inspection.duration_ms = started.elapsed().as_millis() as u64;
+        return inspection;
+    }
+
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let rule = TargetRule::from_category(&category.id);
+
+    let mut all_items: Vec<CategoryItemDetail> = category
+        .paths
+        .par_iter()
+        .flat_map(|target| inspect_single_category_target(target, rule, now_unix, cancel))
+        .collect();
+
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        inspection.cancelled = true;
+        inspection.duration_ms = started.elapsed().as_millis() as u64;
+        return inspection;
+    }
+
+    all_items.sort_unstable_by(|a, b| {
+        b.size_bytes
+            .cmp(&a.size_bytes)
+            .then_with(|| cmp_ascii_ignore_case(&a.name, &b.name))
+    });
+
+    let total_items = all_items.len();
+    let mut total_bytes = 0u64;
+    let mut total_allocated_bytes = 0u64;
+    for item in &all_items {
+        total_bytes = total_bytes.saturating_add(item.size_bytes);
+        total_allocated_bytes = total_allocated_bytes.saturating_add(item.allocated_bytes);
+    }
+
+    let truncated = if let Some(cap) = limit {
+        if all_items.len() > cap {
+            all_items.truncate(cap);
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    inspection.items = all_items;
+    inspection.total_items = total_items;
+    inspection.total_bytes = total_bytes;
+    inspection.total_allocated_bytes = total_allocated_bytes;
+    inspection.truncated = truncated;
+    inspection.duration_ms = started.elapsed().as_millis() as u64;
+    inspection
+}
+
+fn inspect_single_category_target(
+    target: &Path,
+    rule: TargetRule,
+    now_unix: u64,
+    cancel: Option<&AtomicBool>,
+) -> Vec<CategoryItemDetail> {
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) || !is_plain_path(target) {
+        return Vec::new();
+    }
+
+    let Ok(meta) = std::fs::symlink_metadata(target) else {
+        return Vec::new();
+    };
+    if super::is_reparse(&meta) {
+        return Vec::new();
+    }
+
+    if meta.is_file() {
+        if rule != TargetRule::Any && !rule.allows_file(target, &meta) {
+            return Vec::new();
+        }
+        let size_bytes = meta.len();
+        let allocated_bytes = if size_bytes == 0 {
+            0
+        } else {
+            size_bytes.div_ceil(4096).saturating_mul(4096)
+        };
+        let modified_unix = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_secs());
+        let age_days = now_unix.saturating_sub(modified_unix) / 86_400;
+        let name = target
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| target.to_string_lossy().into_owned());
+        let safety_note = file_safety_note(&meta);
+        return vec![CategoryItemDetail {
+            name,
+            path: normalize_display_path(target),
+            size_bytes,
+            allocated_bytes,
+            file_count: 1,
+            is_dir: false,
+            modified_unix,
+            age_days,
+            safety_note,
+        }];
+    }
+
+    if !meta.is_dir() {
+        return Vec::new();
+    }
+
+    // Enumerate direct children of the target directory in one Win32 batch call, then size
+    // subdirectories in parallel using zero-filename-allocation `measure_dir_tree_with_alloc_fast`.
+    let entries = enumerate_dir_fast(target, cancel);
+    entries
+        .into_par_iter()
+        .filter_map(|entry| {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) || entry.is_reparse {
+                return None;
+            }
+            let child_path = target.join(&entry.name);
+            let age_days = if entry.modified_unix > 0 {
+                now_unix.saturating_sub(entry.modified_unix) / 86_400
+            } else {
+                0
+            };
+
+            if entry.is_dir {
+                if rule != TargetRule::Any {
+                    // Filtered file-only rules only delete matching files, never subdirectories.
+                    return None;
+                }
+                let (size_bytes, allocated_bytes, file_count) =
+                    measure_dir_tree_with_alloc_fast(&child_path, cancel);
+                Some(CategoryItemDetail {
+                    name: entry.name,
+                    path: normalize_display_path(&child_path),
+                    size_bytes,
+                    allocated_bytes,
+                    file_count,
+                    is_dir: true,
+                    modified_unix: entry.modified_unix,
+                    age_days,
+                    safety_note: None,
+                })
+            } else {
+                if rule != TargetRule::Any {
+                    let meta = std::fs::symlink_metadata(&child_path).ok()?;
+                    if !rule.allows_file(&child_path, &meta) {
+                        return None;
+                    }
+                }
+                let safety_note = fast_entry_safety_note(&entry);
+                Some(CategoryItemDetail {
+                    name: entry.name,
+                    path: normalize_display_path(&child_path),
+                    size_bytes: entry.size_bytes,
+                    allocated_bytes: entry.allocated_bytes,
+                    file_count: 1,
+                    is_dir: false,
+                    modified_unix: entry.modified_unix,
+                    age_days,
+                    safety_note,
+                })
+            }
+        })
+        .collect()
+}
+
+fn file_safety_note(meta: &std::fs::Metadata) -> Option<String> {
+    if meta.permissions().readonly() {
+        return Some("Read-only file".into());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_SYSTEM};
+        let attrs = meta.file_attributes();
+        if (attrs & FILE_ATTRIBUTE_OFFLINE.0) != 0 {
+            return Some("Cloud placeholder (online-only)".into());
+        }
+        if (attrs & FILE_ATTRIBUTE_SYSTEM.0) != 0 {
+            return Some("System attribute set".into());
+        }
+    }
+    None
+}
+
+fn fast_entry_safety_note(entry: &FastDirEntry) -> Option<String> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_SYSTEM,
+        };
+        if (entry.attrs & FILE_ATTRIBUTE_OFFLINE.0) != 0 {
+            return Some("Cloud placeholder (online-only)".into());
+        }
+        if (entry.attrs & FILE_ATTRIBUTE_SYSTEM.0) != 0 {
+            return Some("System attribute set".into());
+        }
+        if (entry.attrs & FILE_ATTRIBUTE_READONLY.0) != 0 {
+            return Some("Read-only file".into());
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = entry;
+    }
+    None
+}
+
+/// Scans well-known major system, virtualization, and ML model space hogs (read-only advisory —
+/// never auto-deleted) in milliseconds using targeted Win32 metadata probes and parallel sizing.
+pub fn scan_advisory_space_hogs(cancel: Option<&AtomicBool>) -> Vec<AdvisorySpaceHog> {
+    let sys_vol = system_volume().map(PathBuf::from);
+    let local_app_data = env_path("LOCALAPPDATA");
+    let user_profile = env_path("USERPROFILE");
+    let wsl_roots = super::storage_review::wsl_distro_roots();
+    scan_advisory_space_hogs_in_roots(
+        sys_vol.as_deref(),
+        local_app_data.as_deref(),
+        user_profile.as_deref(),
+        &wsl_roots,
+        cancel,
+    )
+}
+
+fn probe_file_size_raw(path: &Path) -> Option<u64> {
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        use windows::core::PCWSTR;
+        use windows::Win32::Storage::FileSystem::{
+            GetFileAttributesExW, GetFileExInfoStandard, FILE_ATTRIBUTE_DIRECTORY,
+            FILE_ATTRIBUTE_REPARSE_POINT, WIN32_FILE_ATTRIBUTE_DATA,
+        };
+
+        let wide = super::scanner::to_extended_wide(path, None);
+        let mut data = WIN32_FILE_ATTRIBUTE_DATA::default();
+        // SAFETY: `wide` is NUL-terminated UTF-16 and `data` is a valid `WIN32_FILE_ATTRIBUTE_DATA` out-struct.
+        let ok = unsafe {
+            GetFileAttributesExW(
+                PCWSTR(wide.as_ptr()),
+                GetFileExInfoStandard,
+                (&mut data as *mut WIN32_FILE_ATTRIBUTE_DATA).cast::<c_void>(),
+            )
+        }
+        .is_ok();
+        if !ok {
+            return None;
+        }
+        if (data.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY.0 | FILE_ATTRIBUTE_REPARSE_POINT.0))
+            != 0
+        {
+            return None;
+        }
+        let size = ((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64);
+        (size > 0).then_some(size)
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::symlink_metadata(path)
+            .ok()
+            .filter(|m| m.is_file() && !super::is_reparse(m) && m.len() > 0)
+            .map(|m| m.len())
+    }
+}
+
+fn scan_advisory_space_hogs_in_roots(
+    sys_volume_root: Option<&Path>,
+    local_app_data: Option<&Path>,
+    user_profile: Option<&Path>,
+    extra_wsl_roots: &[PathBuf],
+    cancel: Option<&AtomicBool>,
+) -> Vec<AdvisorySpaceHog> {
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Vec::new();
+    }
+
+    let mut hogs: Vec<AdvisorySpaceHog> = Vec::new();
+    let mut dir_probes: Vec<(AdvisoryHogKind, String, PathBuf, String)> = Vec::new();
+    let mut seen_vhdx: HashSet<String> = HashSet::new();
+
+    // 1. Windows root system files (`hiberfil.sys`, `pagefile.sys`, `swapfile.sys`) & `Windows.old`
+    if let Some(vol) = sys_volume_root {
+        for (file, name, guidance) in [
+            (
+                "hiberfil.sys",
+                "Windows Hibernation File (hiberfil.sys)",
+                "Stores RAM state for Hibernation / Fast Startup. Manage with `powercfg /h off` (Admin) if hibernation is unused.",
+            ),
+            (
+                "pagefile.sys",
+                "Windows Virtual Memory (pagefile.sys)",
+                "System paging file managed by Windows. Adjust only in System Properties → Performance → Virtual Memory.",
+            ),
+            (
+                "swapfile.sys",
+                "Windows Store App Swap (swapfile.sys)",
+                "Managed by Windows for suspended modern/UWP apps. Never delete manually.",
+            ),
+        ] {
+            let p = vol.join(file);
+            if let Some(size_bytes) = probe_file_size_raw(&p) {
+                hogs.push(AdvisorySpaceHog {
+                    kind: AdvisoryHogKind::WindowsSystemFile,
+                    name: name.into(),
+                    path: normalize_display_path(&p),
+                    size_bytes,
+                    is_dir: false,
+                    guidance: guidance.into(),
+                });
+            }
+        }
+        let win_old = vol.join("Windows.old");
+        if is_plain_dir(&win_old) {
+            dir_probes.push((
+                AdvisoryHogKind::WindowsUpgradeBackup,
+                "Previous Windows Installation (Windows.old)".into(),
+                win_old,
+                "Allows rolling back a recent Windows feature update. Remove safely via Windows Disk Cleanup → Clean up system files.".into(),
+            ));
+        }
+    }
+
+    // 2. WSL2 & Docker Desktop `.vhdx` virtual disks
+    if let Some(local) = local_app_data {
+        // Docker Desktop WSL2 virtual disks
+        for (rel, label) in [
+            (r"Docker\wsl\disk\docker_data.vhdx", "Docker Desktop Data Disk (docker_data.vhdx)"),
+            (r"Docker\wsl\data\ext4.vhdx", "Docker Desktop Data Disk (ext4.vhdx)"),
+            (r"Docker\wsl\main\ext4.vhdx", "Docker Desktop Distro Disk (main/ext4.vhdx)"),
+        ] {
+            let p = local.join(rel);
+            if let Some(size_bytes) = probe_file_size_raw(&p) {
+                let norm = normalize_display_path(&p);
+                if seen_vhdx.insert(norm.to_string_lossy().to_ascii_lowercase()) {
+                    hogs.push(AdvisorySpaceHog {
+                        kind: AdvisoryHogKind::DockerVirtualDisk,
+                        name: label.into(),
+                        path: norm,
+                        size_bytes,
+                        is_dir: false,
+                        guidance: "Reclaim space safely with `docker system prune` and `wsl --shutdown` + `Optimize-VHD`.".into(),
+                    });
+                }
+            }
+        }
+
+        // WSL2 distros installed via Microsoft Store (`Packages\*\LocalState\ext4.vhdx`)
+        for pkg in child_directories(&local.join("Packages")) {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                break;
+            }
+            let vhdx = pkg.join(r"LocalState\ext4.vhdx");
+            if let Some(size_bytes) = probe_file_size_raw(&vhdx) {
+                let norm = normalize_display_path(&vhdx);
+                if seen_vhdx.insert(norm.to_string_lossy().to_ascii_lowercase()) {
+                    let pkg_label = pkg
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .and_then(|n| n.split('_').next())
+                        .unwrap_or("WSL2 Distro");
+                    hogs.push(AdvisorySpaceHog {
+                        kind: AdvisoryHogKind::WslVirtualDisk,
+                        name: format!("WSL2 Disk ({pkg_label})"),
+                        path: norm,
+                        size_bytes,
+                        is_dir: false,
+                        guidance: "Contains a Linux filesystem. Back up first; compact with `wsl --shutdown` or unregister via `wsl --unregister`.".into(),
+                    });
+                }
+            }
+        }
+
+        // Modern WSL2 distros under `%LOCALAPPDATA%\wsl\*\ext4.vhdx`
+        for distro in child_directories(&local.join("wsl")) {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                break;
+            }
+            let vhdx = distro.join("ext4.vhdx");
+            if let Some(size_bytes) = probe_file_size_raw(&vhdx) {
+                let norm = normalize_display_path(&vhdx);
+                if seen_vhdx.insert(norm.to_string_lossy().to_ascii_lowercase()) {
+                    let label = distro
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "WSL2".into());
+                    hogs.push(AdvisorySpaceHog {
+                        kind: AdvisoryHogKind::WslVirtualDisk,
+                        name: format!("WSL2 Disk ({label})"),
+                        path: norm,
+                        size_bytes,
+                        is_dir: false,
+                        guidance: "Contains a Linux filesystem. Manage or compact via `wsl --list -v` and `wsl --shutdown`.".into(),
+                    });
+                }
+            }
+        }
+    }
+
+    // Custom-location WSL2 distros registered in Lxss (e.g. `wsl --import` on D:\ or E:\)
+    for root in extra_wsl_roots {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            break;
+        }
+        let vhdx = root.join("ext4.vhdx");
+        if let Some(size_bytes) = probe_file_size_raw(&vhdx) {
+            let norm = normalize_display_path(&vhdx);
+            if seen_vhdx.insert(norm.to_string_lossy().to_ascii_lowercase()) {
+                let label = root
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "WSL2".into());
+                hogs.push(AdvisorySpaceHog {
+                    kind: AdvisoryHogKind::WslVirtualDisk,
+                    name: format!("WSL2 Disk ({label})"),
+                    path: norm,
+                    size_bytes,
+                    is_dir: false,
+                    guidance: "Contains a Linux filesystem. Manage or compact via `wsl --list -v` and `wsl --shutdown`.".into(),
+                });
+            }
+        }
+    }
+
+    // 3. Android AVD emulator images & Large AI/ML Model Stores (read-only advisory!)
+    if let Some(home) = user_profile {
+        let avd_root = home.join(r".android\avd");
+        for avd in child_directories(&avd_root) {
+            if avd
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("avd"))
+            {
+                let label = avd
+                    .file_stem()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "Android AVD".into());
+                dir_probes.push((
+                    AdvisoryHogKind::AndroidEmulatorImage,
+                    format!("Android Emulator ({label})"),
+                    avd,
+                    "Managed virtual device disk. Remove unused emulators in Android Studio → Device Manager.".into(),
+                ));
+            }
+        }
+
+        let hf_hub = env_path("HF_HOME")
+            .map(|p| p.join("hub"))
+            .unwrap_or_else(|| home.join(r".cache\huggingface\hub"));
+        if is_plain_dir(&hf_hub) {
+            dir_probes.push((
+                AdvisoryHogKind::MlModelStore,
+                "HuggingFace Model Hub Cache".into(),
+                hf_hub,
+                "Downloaded AI model weights & snapshots. Manage safely with `huggingface-cli delete-cache`.".into(),
+            ));
+        }
+
+        let ollama_models = env_path("OLLAMA_MODELS")
+            .unwrap_or_else(|| home.join(r".ollama\models"));
+        if is_plain_dir(&ollama_models) {
+            dir_probes.push((
+                AdvisoryHogKind::MlModelStore,
+                "Ollama Local Model Store".into(),
+                ollama_models,
+                "Local LLM weights managed by Ollama. Remove unused models with `ollama rm <model>`.".into(),
+            ));
+        }
+
+        let lmstudio_models = home.join(r".lmstudio\models");
+        if is_plain_dir(&lmstudio_models) {
+            dir_probes.push((
+                AdvisoryHogKind::MlModelStore,
+                "LM Studio Local Models".into(),
+                lmstudio_models,
+                "Local GGUF/MLX weights managed by LM Studio. Delete unused models inside LM Studio.".into(),
+            ));
+        }
+    }
+
+    // Measure advisory directory probes in parallel (zero filename String allocations).
+    let measured_dirs: Vec<AdvisorySpaceHog> = dir_probes
+        .into_par_iter()
+        .filter_map(|(kind, name, path, guidance)| {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return None;
+            }
+            let (size_bytes, _, _) = measure_dir_tree_with_alloc_fast(&path, cancel);
+            (size_bytes > 0).then(|| AdvisorySpaceHog {
+                kind,
+                name,
+                path: normalize_display_path(&path),
+                size_bytes,
+                is_dir: true,
+                guidance,
+            })
+        })
+        .collect();
+
+    hogs.extend(measured_dirs);
+    hogs.sort_unstable_by(|a, b| {
+        b.size_bytes
+            .cmp(&a.size_bytes)
+            .then_with(|| cmp_ascii_ignore_case(&a.name, &b.name))
+    });
+    hogs
+}
+
+/// Computes transparent Disk Space Accounting comparing a volume's reported used space against
+/// scanned visible bytes, clearly explaining any unaccounted system/protected gigabytes.
+pub fn compute_disk_space_accounting(
+    root: &Path,
+    scanned_bytes: u64,
+    scanned_allocated_bytes: u64,
+) -> Option<DiskSpaceAccounting> {
+    let norm = normalize_display_path(root);
+    let vol_root = volume_root(&norm)?;
+    let drive = list_drives()
+        .into_iter()
+        .find(|d| d.root.eq_ignore_ascii_case(&vol_root))?;
+    let is_full_volume = super::scanner::extract_drive_root_letter(&norm).is_some();
+    Some(build_disk_space_accounting(
+        &drive.root,
+        drive.total_bytes,
+        drive.used_bytes,
+        drive.free_bytes,
+        scanned_bytes,
+        scanned_allocated_bytes,
+        is_elevated(),
+        is_full_volume,
+    ))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Pure deterministic builder separated from live Win32 drive queries for unit testing"
+)]
+fn build_disk_space_accounting(
+    volume_root: &str,
+    volume_total_bytes: u64,
+    volume_used_bytes: u64,
+    volume_free_bytes: u64,
+    scanned_bytes: u64,
+    scanned_allocated_bytes: u64,
+    elevated: bool,
+    is_full_volume: bool,
+) -> DiskSpaceAccounting {
+    let accounted = scanned_allocated_bytes.max(scanned_bytes);
+    let unaccounted_system_bytes = volume_used_bytes.saturating_sub(accounted);
+
+    let explanation = if !is_full_volume {
+        format!(
+            "Subfolder scan on {volume_root}: remaining volume space belongs to other folders on this drive and system metadata."
+        )
+    } else if unaccounted_system_bytes == 0 {
+        format!(
+            "All used space on {volume_root} is fully accounted for by scanned files and allocated clusters."
+        )
+    } else if elevated {
+        "Includes NTFS metadata ($MFT/$LogFile), Volume Shadow Copies (System Volume Information), hard-linked/WinSxS stores, or reserved system files."
+            .into()
+    } else {
+        "Includes protected system folders (System Volume Information / Shadow Copies, WindowsApps, other user profiles) and root files like hiberfil.sys/pagefile.sys. Run as Administrator for direct NTFS $MFT visibility."
+            .into()
+    };
+
+    DiskSpaceAccounting {
+        volume_root: volume_root.to_owned(),
+        volume_total_bytes,
+        volume_used_bytes,
+        volume_free_bytes,
+        scanned_bytes,
+        scanned_allocated_bytes,
+        unaccounted_system_bytes,
+        elevated,
+        explanation,
+    }
+}
+
+/// Runs a unified read-only Deep Analysis combining Advisory Space Hogs and Disk Space Accounting.
+pub fn scan_deep_analysis(
+    volume_or_root: Option<&Path>,
+    scanned_bytes: Option<u64>,
+    scanned_allocated_bytes: Option<u64>,
+    cancel: Option<&AtomicBool>,
+) -> DeepAnalysisSnapshot {
+    let started = Instant::now();
+    let advisory_hogs = scan_advisory_space_hogs(cancel);
+    let cancelled = cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+    let total_advisory_bytes = advisory_hogs
+        .iter()
+        .fold(0u64, |acc, h| acc.saturating_add(h.size_bytes));
+
+    let accounting = if let (Some(sb), Some(sa)) = (scanned_bytes, scanned_allocated_bytes) {
+        let target = volume_or_root
+            .map(Path::to_path_buf)
+            .or_else(|| system_volume().map(PathBuf::from));
+        target
+            .as_deref()
+            .and_then(|root| compute_disk_space_accounting(root, sb, sa))
+    } else if let Some(root) = volume_or_root
+        .map(Path::to_path_buf)
+        .or_else(|| system_volume().map(PathBuf::from))
+    {
+        compute_disk_space_accounting(&root, total_advisory_bytes, total_advisory_bytes)
+    } else {
+        None
+    };
+
+    DeepAnalysisSnapshot {
+        advisory_hogs,
+        total_advisory_bytes,
+        accounting,
+        duration_ms: started.elapsed().as_millis() as u64,
+        cancelled,
+    }
 }
 
 #[cfg(test)]
@@ -3419,7 +4136,10 @@ mod tests {
         );
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Compact test fixture builder for CleanCategory unit tests"
+    )]
     fn synthetic_cat(
         id: &str,
         group: CleanGroup,
@@ -3693,6 +4413,227 @@ mod tests {
         assert_eq!(
             describe_target_label(Path::new(r"C:\Users\alice\AppData\Local\D3DSCache")),
             "D3DSCache"
+        );
+    }
+
+    #[test]
+    fn inspect_category_items_lists_files_and_dirs_sorted_and_honors_limit_and_cancel() {
+        let root = make_temp_dir("inspect-items");
+        let sub = root.join("sub_cache");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(root.join("small.dat"), vec![1u8; 512]).unwrap();
+        fs::write(root.join("big.dat"), vec![2u8; 8192]).unwrap();
+        fs::write(sub.join("nested_a.bin"), vec![3u8; 3000]).unwrap();
+        fs::write(sub.join("nested_b.bin"), vec![4u8; 2000]).unwrap();
+
+        let cat = synthetic_cat(
+            "browser-cache",
+            CleanGroup::BrowsersApps,
+            vec![root.clone()],
+            13_512,
+            4,
+            false,
+            false,
+            false,
+        );
+
+        let full = inspect_category_items(&cat, None, None);
+        assert!(!full.cancelled);
+        assert!(!full.truncated);
+        assert_eq!(full.total_items, 3);
+        assert_eq!(full.items.len(), 3);
+        assert_eq!(full.total_bytes, 8192 + 5000 + 512);
+        // Sorted descending: big.dat (8192), sub_cache (5000, 2 files), small.dat (512)
+        assert_eq!(full.items[0].name, "big.dat");
+        assert_eq!(full.items[0].size_bytes, 8192);
+        assert!(!full.items[0].is_dir);
+        assert_eq!(full.items[1].name, "sub_cache");
+        assert_eq!(full.items[1].size_bytes, 5000);
+        assert_eq!(full.items[1].file_count, 2);
+        assert!(full.items[1].is_dir);
+        assert_eq!(full.items[2].name, "small.dat");
+
+        // Verify limit & truncation flag
+        let limited = inspect_category_items(&cat, Some(2), None);
+        assert!(limited.truncated);
+        assert_eq!(limited.total_items, 3);
+        assert_eq!(limited.items.len(), 2);
+        assert_eq!(limited.total_bytes, full.total_bytes);
+
+        // Verify pre-cancel returns immediately with cancelled=true
+        let cancel = AtomicBool::new(true);
+        let cancelled = inspect_category_items(&cat, None, Some(&cancel));
+        assert!(cancelled.cancelled);
+        assert!(cancelled.items.is_empty());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn inspect_category_items_handles_recycle_bin_and_skips_reparse_points() {
+        let rb = synthetic_cat(
+            "recycle-bin",
+            CleanGroup::WindowsSystem,
+            Vec::new(),
+            12_345,
+            3,
+            true,
+            true,
+            false,
+        );
+        let rb_insp = inspect_category_items(&rb, None, None);
+        assert!(rb_insp.note.is_some());
+        assert_eq!(rb_insp.total_bytes, 12_345);
+
+        let root = make_temp_dir("inspect-reparse");
+        let external = make_temp_dir("inspect-reparse-ext");
+        fs::write(external.join("secret.bin"), vec![9u8; 50_000]).unwrap();
+        fs::write(root.join("cache.bin"), vec![1u8; 1024]).unwrap();
+        let junc = root.join("linked_ext");
+        make_junction(&junc, &external);
+
+        let cat = synthetic_cat(
+            "app-caches",
+            CleanGroup::BrowsersApps,
+            vec![root.clone()],
+            1024,
+            1,
+            false,
+            false,
+            false,
+        );
+        let insp = inspect_category_items(&cat, None, None);
+        assert_eq!(insp.items.len(), 1);
+        assert_eq!(insp.items[0].name, "cache.bin");
+        assert_eq!(insp.total_bytes, 1024);
+
+        let _ = fs::remove_dir(&junc);
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&external);
+    }
+
+    #[test]
+    fn advisory_space_hogs_detects_system_wsl_docker_avd_and_ml_stores() {
+        let sys_vol = make_temp_dir("adv-sys");
+        let local = make_temp_dir("adv-local");
+        let home = make_temp_dir("adv-home");
+
+        fs::write(sys_vol.join("hiberfil.sys"), vec![0u8; 8192]).unwrap();
+        fs::create_dir_all(sys_vol.join("Windows.old")).unwrap();
+        fs::write(sys_vol.join("Windows.old").join("old.dll"), vec![1u8; 4096]).unwrap();
+
+        let docker_disk = local.join(r"Docker\wsl\disk");
+        fs::create_dir_all(&docker_disk).unwrap();
+        fs::write(docker_disk.join("docker_data.vhdx"), vec![2u8; 16_384]).unwrap();
+
+        let wsl_pkg = local.join(r"Packages\CanonicalGroupLimited.Ubuntu_79rhkp1fndgsc\LocalState");
+        fs::create_dir_all(&wsl_pkg).unwrap();
+        fs::write(wsl_pkg.join("ext4.vhdx"), vec![3u8; 12_288]).unwrap();
+
+        let avd = home.join(r".android\avd\Pixel_9.avd");
+        fs::create_dir_all(&avd).unwrap();
+        fs::write(avd.join("userdata-qemu.img"), vec![4u8; 6144]).unwrap();
+
+        let lm = home.join(r".lmstudio\models");
+        fs::create_dir_all(&lm).unwrap();
+        fs::write(lm.join("model.gguf"), vec![5u8; 2048]).unwrap();
+
+        let custom_wsl = make_temp_dir("advisory_custom_wsl");
+        fs::write(custom_wsl.join("ext4.vhdx"), vec![6u8; 20_480]).unwrap();
+
+        let hogs = scan_advisory_space_hogs_in_roots(
+            Some(&sys_vol),
+            Some(&local),
+            Some(&home),
+            &[wsl_pkg.clone(), custom_wsl.clone()],
+            None,
+        );
+
+        // `wsl_pkg` must be deduplicated against the Packages scan; `custom_wsl` must be included!
+        assert_eq!(
+            hogs.iter()
+                .filter(|h| h.kind == AdvisoryHogKind::WslVirtualDisk)
+                .count(),
+            2
+        );
+        assert!(hogs.iter().any(|h| h.kind == AdvisoryHogKind::WslVirtualDisk && h.size_bytes == 20_480));
+        assert!(hogs.iter().any(|h| h.kind == AdvisoryHogKind::DockerVirtualDisk && h.size_bytes == 16_384));
+        assert!(hogs.iter().any(|h| h.kind == AdvisoryHogKind::WslVirtualDisk && h.size_bytes == 12_288));
+        assert!(hogs.iter().any(|h| h.kind == AdvisoryHogKind::WindowsSystemFile && h.size_bytes == 8192));
+        assert!(hogs.iter().any(|h| h.kind == AdvisoryHogKind::AndroidEmulatorImage && h.size_bytes == 6144));
+        assert!(hogs.iter().any(|h| h.kind == AdvisoryHogKind::WindowsUpgradeBackup && h.size_bytes == 4096));
+        assert!(hogs.iter().any(|h| h.kind == AdvisoryHogKind::MlModelStore && h.size_bytes == 2048));
+        // Must be sorted descending by size_bytes
+        assert!(hogs.windows(2).all(|w| w[0].size_bytes >= w[1].size_bytes));
+        assert!(hogs.iter().all(|h| !h.guidance.is_empty()));
+
+        let _ = fs::remove_dir_all(&custom_wsl);
+        let _ = fs::remove_dir_all(&sys_vol);
+        let _ = fs::remove_dir_all(&local);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn disk_space_accounting_reconciles_used_scanned_and_unaccounted_bytes() {
+        let acct = build_disk_space_accounting(
+            r"C:\",
+            500_000_000_000,
+            300_000_000_000,
+            200_000_000_000,
+            240_000_000_000,
+            245_000_000_000,
+            false,
+            true,
+        );
+        assert_eq!(acct.unaccounted_system_bytes, 55_000_000_000);
+        assert!(acct.explanation.contains("Administrator"));
+
+        let acct_admin = build_disk_space_accounting(
+            r"C:\",
+            500_000_000_000,
+            300_000_000_000,
+            200_000_000_000,
+            280_000_000_000,
+            285_000_000_000,
+            true,
+            true,
+        );
+        assert_eq!(acct_admin.unaccounted_system_bytes, 15_000_000_000);
+        assert!(acct_admin.explanation.contains("Shadow Copies"));
+
+        // Never underflows if allocated > used
+        let acct_zero = build_disk_space_accounting(
+            r"D:\",
+            100_000,
+            50_000,
+            50_000,
+            60_000,
+            65_000,
+            true,
+            true,
+        );
+        assert_eq!(acct_zero.unaccounted_system_bytes, 0);
+    }
+
+    #[test]
+    fn dev_ml_caches_is_moderate_and_excluded_from_default_one_click_safe() {
+        let ml_cat = synthetic_cat(
+            "dev-ml-caches",
+            CleanGroup::GpuDev,
+            Vec::new(),
+            500_000_000,
+            120,
+            true,
+            false,
+            false,
+        );
+        assert_eq!(ml_cat.safety_tier(), CleanSafetyTier::Moderate);
+        assert!(!ml_cat.is_one_click_recommended());
+        assert!(recommended_one_click_ids(std::slice::from_ref(&ml_cat), false, false, true).is_empty());
+        assert_eq!(
+            recommended_one_click_ids(&[ml_cat], true, false, true),
+            vec!["dev-ml-caches"]
         );
     }
 }
