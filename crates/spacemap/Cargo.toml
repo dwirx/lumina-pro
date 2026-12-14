@@ -1,0 +1,22 @@
+[package]
+name = "spacemap"
+version = "0.1.0"
+edition = "2021"
+description = "Disk space map core for Lumina Pro: cushion treemap, rings, bands, age and change colouring, filters, clean-up ideas and scan snapshots"
+publish = false
+
+[dependencies]
+blake3 = "1"
+egui = "0.29"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[target.'cfg(not(any(windows, target_os = "macos")))'.dev-dependencies]
+eframe = { version = "0.29", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+
+[target.'cfg(any(windows, target_os = "macos"))'.dev-dependencies]
+eframe = { version = "0.29", default-features = false, features = ["default_fonts", "glow"] }
