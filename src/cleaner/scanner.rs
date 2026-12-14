@@ -63,6 +63,30 @@ struct FlatFile {
 }
 
 impl DiskTree {
+    /// Converts the scan into the compact tree used by the Space explorer (map, rings, bands,
+    /// age and change colouring). Folders are added before their contents.
+    pub fn to_space_tree(&self) -> spacemap::SpaceTree {
+        let root_name = self.root.to_string_lossy().into_owned();
+        let mut b = spacemap::SpaceTreeBuilder::new(self.root.clone(), &root_name)
+            .scan_ms(self.duration_ms);
+        b.reserve(self.dirs.len() + self.files.len());
+        let mut ids: Vec<u32> = vec![0; self.dirs.len()];
+        let mut queue = std::collections::VecDeque::from([0u32]);
+        while let Some(d) = queue.pop_front() {
+            let node = &self.dirs[d as usize];
+            let id = ids[d as usize];
+            for sub in &node.subdirs {
+                ids[*sub as usize] = b.add_dir(id, &self.dirs[*sub as usize].name, 0);
+                queue.push_back(*sub);
+            }
+            for f in &node.direct_files {
+                let file = &self.files[*f as usize];
+                b.add_file(id, &file.name, file.size_bytes, file.allocated_bytes, file.modified_unix);
+            }
+        }
+        b.finish()
+    }
+
     /// Returns the normalized root path that was scanned.
     pub fn root(&self) -> &Path {
         &self.root
@@ -510,14 +534,16 @@ fn filetime_to_unix(low: u32, high: u32) -> u64 {
     secs.saturating_sub(WINDOWS_EPOCH_DIFF_SECS)
 }
 
-/// Fast 4 KB cluster-aligned allocation estimate for the Win32 `FindFirstFileExW` fallback.
+/// Allocated bytes for a file seen by the Win32 `FindFirstFileExW` scanners: the size rounded up
+/// to 4 KB clusters, or, for NTFS-compressed, sparse and cloud placeholder (OneDrive
+/// online-only) files, what the file system reports with `GetCompressedFileSizeW`. The name is
+/// only built for those rare files.
+#[cfg(windows)]
 #[inline]
-fn estimate_allocated_bytes(size: u64) -> u64 {
-    if size == 0 {
-        0
-    } else {
-        size.div_ceil(4096).saturating_mul(4096)
-    }
+fn windows_allocated_bytes(dir: &Path, name: impl FnOnce() -> String, size: u64, attrs: u32) -> u64 {
+    spacemap::sizes::windows_allocated(size, attrs, || {
+        spacemap::sizes::compressed_file_size(&dir.join(name()))
+    })
 }
 
 /// Returns the drive letter (e.g. `'C'`) when `path` is a Windows volume root such as `C:\`.
@@ -1536,14 +1562,16 @@ pub(crate) fn enumerate_dir_fast(dir: &Path, cancel: Option<&AtomicBool>) -> Vec
                 data.ftLastWriteTime.dwLowDateTime,
                 data.ftLastWriteTime.dwHighDateTime,
             );
+            let name = decode_wide_name(&data.cFileName);
+            let allocated_bytes = if is_dir {
+                0
+            } else {
+                windows_allocated_bytes(dir, || name.clone(), size_bytes, attrs)
+            };
             entries.push(FastDirEntry {
-                name: decode_wide_name(&data.cFileName),
+                name,
                 size_bytes,
-                allocated_bytes: if is_dir {
-                    0
-                } else {
-                    estimate_allocated_bytes(size_bytes)
-                },
+                allocated_bytes,
                 modified_unix,
                 attrs,
                 is_dir,
@@ -1586,7 +1614,7 @@ pub(crate) fn enumerate_dir_fast(dir: &Path, cancel: Option<&AtomicBool>) -> Vec
             allocated_bytes: if is_dir {
                 0
             } else {
-                estimate_allocated_bytes(size_bytes)
+                spacemap::sizes::allocated(&meta, &entry.path())
             },
             modified_unix,
             attrs: 0,
@@ -1655,7 +1683,12 @@ pub(crate) fn measure_dir_tree_with_alloc_fast(
                         let size =
                             ((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64);
                         direct_bytes = direct_bytes.saturating_add(size);
-                        direct_alloc = direct_alloc.saturating_add(estimate_allocated_bytes(size));
+                        direct_alloc = direct_alloc.saturating_add(windows_allocated_bytes(
+                            dir,
+                            || decode_wide_name(&data.cFileName),
+                            size,
+                            attrs,
+                        ));
                         direct_files += 1;
                     }
                 }
@@ -1881,8 +1914,14 @@ fn enumerate_dir_entries(
 
         if !is_dot_or_dotdot(&data.cFileName) {
             let attrs = data.dwFileAttributes;
-            // CRITICAL SAFETY: Skip symlinks, junctions, mount points, and cloud reparse points.
-            if (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) == 0 {
+            // CRITICAL SAFETY: never descend into symlinks, junctions or mount points. Cloud
+            // placeholder *files* (OneDrive online-only) are counted: a file has no children,
+            // and it keeps its file size while taking (almost) nothing on disk.
+            let is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
+            let cloud_file = is_reparse
+                && (attrs & FILE_ATTRIBUTE_DIRECTORY.0) == 0
+                && spacemap::sizes::is_cloud_reparse_tag(data.dwReserved0);
+            if !is_reparse || cloud_file {
                 let name = decode_wide_name(&data.cFileName);
                 let modified_unix = filetime_to_unix(
                     data.ftLastWriteTime.dwLowDateTime,
@@ -1894,10 +1933,11 @@ fn enumerate_dir_entries(
                     let size =
                         ((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64);
                     direct_bytes = direct_bytes.saturating_add(size);
+                    let allocated_bytes = windows_allocated_bytes(dir_path, || name.clone(), size, attrs);
                     files.push(RawFile {
                         name,
                         size_bytes: size,
-                        allocated_bytes: estimate_allocated_bytes(size),
+                        allocated_bytes,
                         modified_unix,
                     });
                 }
@@ -1954,7 +1994,7 @@ fn enumerate_dir_entries(
             files.push(RawFile {
                 name,
                 size_bytes: size,
-                allocated_bytes: estimate_allocated_bytes(size),
+                allocated_bytes: spacemap::sizes::allocated(&meta, &entry.path()),
                 modified_unix,
             });
         }
@@ -2066,6 +2106,16 @@ mod tests {
         assert_eq!(tree.engine(), ScanEngineKind::Win32Parallel);
         assert_eq!(tree.total_bytes(), 500 + 4096 + 8192 + 100);
         assert!(tree.total_allocated_bytes() >= tree.total_bytes());
+
+        // The Space explorer tree carries the same totals and paths.
+        let space = tree.to_space_tree();
+        assert_eq!(space.root().size, tree.total_bytes());
+        assert_eq!(space.root().on_disk, tree.total_allocated_bytes());
+        assert_eq!(space.root().files, tree.total_files());
+        assert_eq!(space.len() as u64, tree.total_files() + tree.total_dirs() + 1);
+        for (i, node) in space.nodes().iter().enumerate().skip(1) {
+            assert!((node.parent as usize) < i, "parents come before children");
+        }
         assert_eq!(tree.total_files(), 4);
         assert_eq!(tree.total_dirs(), 3);
 
