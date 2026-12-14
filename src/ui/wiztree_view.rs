@@ -68,7 +68,7 @@ struct DiskScanJob {
     root: PathBuf,
     progress: Arc<Mutex<ScanProgress>>,
     cancel: Arc<AtomicBool>,
-    rx: Receiver<Result<DiskTree, CleanerError>>,
+    rx: Receiver<Result<(DiskTree, Arc<spacemap::SpaceTree>), CleanerError>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -91,6 +91,10 @@ pub struct WizTreeViewState {
     finder: super::finder_panel::FinderPanel,
     root_view: RootView,
     select_items: bool,
+
+    // Space explorer (cushion map, rings, bands, age / change colours, clean-up ideas)
+    space: spacemap::ui::SpaceExplorer,
+    space_open: bool,
 
     // Tree View navigation & filter
     current_dir: PathBuf,
@@ -150,6 +154,8 @@ impl WizTreeViewState {
             map_first: true,
             root_view: RootView::Map,
             select_items: false,
+            space: spacemap::ui::SpaceExplorer::new(),
+            space_open: true,
             current_dir: default_root,
             tree_filter: String::new(),
             cached_children_dir: None,
@@ -236,7 +242,12 @@ impl WizTreeViewState {
         let _ = thread::Builder::new()
             .name("wiztree-scan-worker".to_owned())
             .spawn(move || {
-                let res = cleaner::scan_disk_tree(&scan_root, worker_progress, worker_cancel);
+                // The explorer's tree is built here too, off the UI thread.
+                let res = cleaner::scan_disk_tree(&scan_root, worker_progress, worker_cancel)
+                    .map(|tree| {
+                        let space = Arc::new(tree.to_space_tree());
+                        (tree, space)
+                    });
                 let _ = tx.send(res);
                 repaint_ctx.request_repaint();
             });
@@ -269,7 +280,10 @@ impl WizTreeViewState {
 
     /// Navigates up one directory level when Tree View is active (wired to Backspace).
     pub fn navigate_up(&mut self) {
-        if self.finder_open || (self.active_tab != WizTreeSubTab::TreeView && !self.map_first) {
+        if self.space_open
+            || self.finder_open
+            || (self.active_tab != WizTreeSubTab::TreeView && !self.map_first)
+        {
             return;
         }
         if let Some(tree) = &self.disk_tree {
@@ -298,7 +312,8 @@ impl WizTreeViewState {
                 let scanned_root = job.root.clone();
                 self.scan_job = None;
                 match res {
-                    Ok(tree) => {
+                    Ok((tree, space)) => {
+                        self.space.set_tree(space, ctx);
                         let fps = files_per_sec(tree.total_files(), tree.duration_ms());
                         let summary = format!(
                             "Scanned {} [{}] | {} files | {} in {} ({}/s)",
@@ -413,6 +428,41 @@ impl WizTreeViewState {
 }
 
 // ---------------------------------------------------------------------------
+// Space explorer (diskray-style views)
+// ---------------------------------------------------------------------------
+
+fn render_space_explorer(ui: &mut Ui, state: &mut WizTreeViewState, outcome: &mut WizTreeOutcome) {
+    // Fill the rest of the card. Inside a scroll area the available height is unbounded, so fall
+    // back to the rest of the window there.
+    let avail = ui.available_height();
+    let height = if avail.is_finite() && avail < 10_000.0 {
+        avail
+    } else {
+        ui.ctx().screen_rect().bottom() - ui.cursor().top() - 14.0
+    }
+    .max(420.0);
+    let size = egui::vec2(ui.available_width(), height);
+    let action = ui
+        .allocate_ui_with_layout(size, egui::Layout::top_down(egui::Align::Min), |ui| {
+            ui.set_min_size(size);
+            state.space.show(ui)
+        })
+        .inner;
+    match action {
+        Some(spacemap::ui::ExplorerAction::Open(path))
+        | Some(spacemap::ui::ExplorerAction::Reveal(path)) => {
+            if let Err(err) = cleaner::open_in_explorer(&path) {
+                outcome.feedback = Some(WizTreeFeedback::Error(format!(
+                    "Could not open {}: {err}",
+                    path.display()
+                )));
+            }
+        }
+        None => {}
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Top-Level Render Entry Point
 // ---------------------------------------------------------------------------
 
@@ -456,18 +506,30 @@ pub fn render_wiztree_view(
 
             // 2. WizTree 3-View Sub-Bar (Tree View | File View | File Types) + Treemap Toggle
             ui.horizontal_wrapped(|ui| {
-                if ui.selectable_label(!state.finder_open && state.map_first, "Disk map").clicked() {
+                if ui.selectable_label(state.space_open, "Space explorer").on_hover_text("Cushion map, rings and bands; colour by folder, age or change since the last scan; clean-up ideas").clicked() {
+                    state.space_open = true;
+                    state.finder_open = false;
+                }
+                if ui.selectable_label(!state.space_open && !state.finder_open && state.map_first, "Disk map").clicked() {
                     state.map_first = true;
                     state.finder_open = false;
+                    state.space_open = false;
                 }
-                if ui.selectable_label(!state.finder_open && !state.map_first, "Detailed tables").clicked() {
+                if ui.selectable_label(!state.space_open && !state.finder_open && !state.map_first, "Detailed tables").clicked() {
                     state.map_first = false;
                     state.finder_open = false;
+                    state.space_open = false;
                 }
-                if ui.add_enabled(!state.analyze_tools.busy(), egui::SelectableLabel::new(state.finder_open, "File finder")).clicked() {
+                if ui.add_enabled(!state.analyze_tools.busy(), egui::SelectableLabel::new(!state.space_open && state.finder_open, "File finder")).clicked() {
                     state.finder_open = true;
+                    state.space_open = false;
                 }
             });
+            if state.space_open {
+                ui.add_space(6.0);
+                render_space_explorer(ui, state, &mut outcome);
+                return;
+            }
             if state.finder_open {
                 let scanning = state.is_scanning();
                 if let Some(index) = &state.disk_tree {
@@ -2386,6 +2448,7 @@ mod tests {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
         let tree = cleaner::scan_disk_tree(&root, Default::default(), Default::default()).unwrap();
         let mut state = WizTreeViewState::new();
+        state.space_open = false; // these tests cover the classic Disk map
         state.target_root.clone_from(&root);
         state.disk_tree = Some(Arc::new(tree));
         let ctx = Context::default();
@@ -2460,6 +2523,7 @@ mod tests {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
         let tree = cleaner::scan_disk_tree(&root, Default::default(), Default::default()).unwrap();
         let mut state = WizTreeViewState::new();
+        state.space_open = false; // these tests cover the classic Disk map
         state.current_dir.clone_from(&root);
         state.target_root.clone_from(&root);
         state.disk_tree = Some(Arc::new(tree));
@@ -2495,11 +2559,16 @@ mod tests {
     fn rescan_keeps_the_current_folder_and_a_disconnected_scan_ends() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut state = WizTreeViewState::new();
+        state.space_open = false; // these tests cover the classic Disk map
+        // Keep test scans out of the user's real snapshot folder.
+        state.space.persist_snapshots = false;
+        state.space.snapshot_base = Some(std::env::temp_dir().join("lumina-test-snapshots"));
         state.target_root.clone_from(&root);
         state.current_dir = root.join("ui");
         let (tx, rx) = mpsc::channel();
         let tree = cleaner::scan_disk_tree(&root, Default::default(), Default::default()).unwrap();
-        tx.send(Ok(tree)).unwrap();
+        let space = Arc::new(tree.to_space_tree());
+        tx.send(Ok((tree, space))).unwrap();
         state.scan_job = Some(DiskScanJob {
             root: root.clone(),
             progress: Default::default(),
@@ -2509,6 +2578,9 @@ mod tests {
         let ctx = Context::default();
         assert!(matches!(state.poll_scan(&ctx), Some(WizTreeFeedback::Success(_))));
         assert_eq!(state.current_dir, root.join("ui"));
+        // The Space explorer received the same scan.
+        let space = state.space.tree().expect("space explorer tree");
+        assert_eq!(space.root().size, state.disk_tree.as_ref().unwrap().total_bytes());
         let (tx, rx) = mpsc::channel();
         drop(tx);
         state.scan_job = Some(DiskScanJob {
@@ -2553,6 +2625,7 @@ mod tests {
     #[test]
     fn wiztree_state_extension_jump_and_clear_work() {
         let mut state = WizTreeViewState::new();
+        state.space_open = false; // these tests cover the classic Disk map
         assert_eq!(state.active_tab, WizTreeSubTab::TreeView);
         assert!(state.show_treemap);
 
@@ -2598,6 +2671,7 @@ mod tests {
     #[test]
     fn set_current_dir_resets_cache_and_selection() {
         let mut state = WizTreeViewState::new();
+        state.space_open = false; // these tests cover the classic Disk map
         state.selected_path = Some(PathBuf::from(r"C:\test.bin"));
         state.confirm_recycle_path = Some(PathBuf::from(r"C:\test.bin"));
         state.cached_children_dir = Some(PathBuf::from(r"C:\"));
