@@ -32,10 +32,10 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Run unit tests
-        run: cargo test --all-targets
+        run: cargo test --workspace --all-targets
 
       - name: Run Clippy lints
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Build release binary
         run: cargo build --release --locked
@@ -47,3 +47,33 @@ jobs:
           path: target/release/lumina-pro.exe
           retention-days: 7
           if-no-files-found: error
+
+  spacemap-cross-platform:
+    name: Space explorer core (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Linux windowing headers (demo example)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libgl1-mesa-dev
+
+      - name: Test spacemap
+        run: cargo test -p spacemap --all-targets
+
+      - name: Clippy spacemap
+        run: cargo clippy -p spacemap --all-targets -- -D warnings

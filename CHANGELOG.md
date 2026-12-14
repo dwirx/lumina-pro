@@ -4,6 +4,28 @@ All notable changes to **Lumina Pro (`lumina-pro`)** are documented in this file
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Space explorer** (Analyze → *Space explorer*, now the default Analyze view), built in the new platform-neutral `crates/spacemap` crate:
+  - **Map**: squarified treemap with a soft relief (dimmed van Wijk cushions) rendered once into a texture; eight hues of equal perceived intensity (OKLCH), one per top-level folder; one pixel between files; small files and gathered "N small items" tiles hatched; names and sizes in black or white chosen by background luminance.
+  - **Merged headers**: a folder weighing 90 % or more of its parent joins the parent's header (`SteamLibrary › steamapps › common`); each segment is clickable.
+  - **Hover**: the branch under the cursor stays sharp while the rest fades; tooltip with path, size and size on disk, share of the scan, change since the last scan and age.
+  - **Views**: Map, **Rings** (sunburst, one ring per level, four levels) and **Bands** (one row per level).
+  - **Colour**: By folder, **By age** (grey for recent to bright amber past five years; the age is also written in large boxes) and **Change over time** (new / grew / shrank against a saved snapshot, with the total delta). Legend in the map corner.
+  - **Displayed size** setting: file size or size on disk, switched instantly.
+  - **Tree** on the right, collapsible, following the map, with the parents of the shown folder pinned at the top.
+  - **Search / filter**: `steam`, `*.mp4|*.mkv`, `>1GB`, `>2y`, `-tmp` (Ctrl+F); matches stay lit, the rest fades; item count and size shown.
+  - **Clean-up ideas**: files of 1 GB and more, nothing changed for 2 years, archives and disk images, previous Windows, Downloads, duplicate big files (same size + BLAKE3 of first/last MiB).
+  - **Scan snapshots** saved per scanned root under `%LOCALAPPDATA%\LuminaPro\snapshots` (last 12 kept) so Change over time works across runs.
+
+### Changed
+
+- The Win32 scanners now measure real **size on disk** for NTFS-compressed, sparse and cloud placeholder files (`GetCompressedFileSizeW`) instead of always rounding the size to 4 KB clusters, and count **OneDrive online-only files** (cloud reparse tags) at their file size with nothing on disk. Directory reparse points (junctions, symlinks, mount points) are still never followed.
+- The non-Windows scanner paths use allocated blocks from `stat`.
+- The repository is now a Cargo workspace (`lumina-pro` + `crates/spacemap`); CI also runs the spacemap tests on Linux and macOS.
+
 ## [0.2.0-beta.16] - 2026-12-15
 
 ### Added

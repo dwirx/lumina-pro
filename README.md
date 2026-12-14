@@ -143,6 +143,25 @@ Built for maximum Windows scanning speed and visual clarity:
 
 ---
 
+#### Space explorer (diskray-style)
+
+The default Analyze view after a scan. Everything except the drawing lives in [`crates/spacemap`](crates/spacemap) and is unit tested on Windows, Linux and macOS.
+
+| | |
+| --- | --- |
+| **Map** | Treemap with soft cushion relief drawn once into a texture, eight equal-intensity hues (one per top-level folder), 1 px between files, small files hatched, black or white labels by background. A folder of ≥ 90 % of its parent joins the parent's header (`Program Files (x86) › Steam › steamapps`). Hovering keeps the branch under the cursor sharp and fades the rest. |
+| **Rings / Bands** | Sunburst with one ring per level (four levels) or an icicle with one row per level. |
+| **Color** | *By folder*, *By age* (grey = recent → bright amber = five years or more, age also written in big boxes) or *Change over time* (new / grew / shrank since a saved scan, total delta in the legend). |
+| **Displayed size** | File size or size on disk (NTFS compression, sparse files, OneDrive online-only files), switched instantly from ⚙ or the sidebar. |
+| **Tree** | Collapsible, follows the map; the parents of what is shown stay pinned at the top (click to go back up). |
+| **Filter** | `steam` (name or a folder above it), `*.mp4\|*.mkv` (globs, `\|` = or), `>1GB` / `<10MB`, `>2y` / `<30d` (`h d w m y`; lowercase `m` = months, `M` = MB), `-tmp` to exclude. Terms are combined with AND. |
+| **Clean-up ideas** | Files ≥ 1 GB, nothing changed for 2 years, archives & disk images, previous Windows, Downloads, duplicate big files. Clicking one lights it up and fades the rest. |
+| **Snapshots** | Each scan is saved to `%LOCALAPPDATA%\LuminaPro\snapshots\<root>\<time>.snap` (folders + files ≥ 1 MiB, last 12 kept); the default baseline is the newest scan at least a day older. |
+
+Mouse & keys: click selects, double-click opens a folder (zoom) or a file, right-click for Open / Show in folder / Copy path, Backspace or Alt+↑ goes up, Alt+←/→ back/forward, Ctrl+F search, Esc clears the highlight.
+
+A standalone demo (any OS) scans a folder: `cargo run -p spacemap --release --example explorer -- <folder>`.
+
 ### 5. Live System Status
 
 - Health shows CPU and memory headroom. Thermal shows the Windows thermal-zone temperature and a supported GPU sensor. Battery capacity and charge state use hardware readings when available.
