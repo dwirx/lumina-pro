@@ -38,7 +38,8 @@ pub struct DiskTree {
 
 #[derive(Debug, Clone)]
 struct DirArenaNode {
-    name: String,
+    /// Shared with the Space explorer's tree (no second copy of every name).
+    name: Arc<str>,
     parent: u32,
     size_bytes: u64,
     allocated_bytes: u64,
@@ -55,7 +56,7 @@ struct DirArenaNode {
 #[derive(Debug, Clone)]
 struct FlatFile {
     parent_dir: u32,
-    name: String,
+    name: Arc<str>,
     size_bytes: u64,
     allocated_bytes: u64,
     modified_unix: u64,
@@ -76,12 +77,12 @@ impl DiskTree {
             let node = &self.dirs[d as usize];
             let id = ids[d as usize];
             for sub in &node.subdirs {
-                ids[*sub as usize] = b.add_dir(id, &self.dirs[*sub as usize].name, 0);
+                ids[*sub as usize] = b.add_dir(id, Arc::clone(&self.dirs[*sub as usize].name), 0);
                 queue.push_back(*sub);
             }
             for f in &node.direct_files {
                 let file = &self.files[*f as usize];
-                b.add_file(id, &file.name, file.size_bytes, file.allocated_bytes, file.modified_unix);
+                b.add_file(id, Arc::clone(&file.name), file.size_bytes, file.allocated_bytes, file.modified_unix);
             }
         }
         b.finish()
@@ -122,13 +123,13 @@ impl DiskTree {
     }
 
     pub(super) fn indexed_names(&self) -> impl Iterator<Item = &str> + '_ {
-        self.files.iter().map(|file| file.name.as_str())
+        self.files.iter().map(|file| &*file.name)
     }
 
     pub(super) fn indexed_file(&self, index: usize) -> FileSearchItem {
         let file = &self.files[index];
         FileSearchItem {
-            name: file.name.clone(),
+            name: file.name.to_string(),
             path: self.reconstruct_file_path(file),
             size_bytes: file.size_bytes,
             allocated_bytes: file.allocated_bytes,
@@ -168,8 +169,8 @@ impl DiskTree {
         for &sub_idx in &node.subdirs {
             let sub = &self.dirs[sub_idx as usize];
             entries.push(DiskEntry {
-                name: sub.name.clone(),
-                path: normalized_dir.join(&sub.name),
+                name: sub.name.to_string(),
+                path: normalized_dir.join(&*sub.name),
                 size_bytes: sub.size_bytes,
                 allocated_bytes: sub.allocated_bytes,
                 file_count: sub.file_count,
@@ -182,8 +183,8 @@ impl DiskTree {
         for &file_idx in &node.direct_files {
             let file = &self.files[file_idx as usize];
             entries.push(DiskEntry {
-                name: file.name.clone(),
-                path: normalized_dir.join(&file.name),
+                name: file.name.to_string(),
+                path: normalized_dir.join(&*file.name),
                 size_bytes: file.size_bytes,
                 allocated_bytes: file.allocated_bytes,
                 file_count: 1,
@@ -294,7 +295,7 @@ impl DiskTree {
             let path = cached_path.unwrap_or_else(|| self.reconstruct_file_path(file));
             let ext = extract_extension(&file.name);
             results.push(FileSearchItem {
-                name: file.name.clone(),
+                name: file.name.to_string(),
                 path,
                 size_bytes: file.size_bytes,
                 allocated_bytes: file.allocated_bytes,
@@ -339,7 +340,7 @@ impl DiskTree {
             let Some(node) = self.dirs.get(cur as usize) else {
                 break;
             };
-            chain.push(node.name.as_str());
+            chain.push(&*node.name);
             cur = node.parent;
             hops += 1;
         }
@@ -352,7 +353,7 @@ impl DiskTree {
 
     fn reconstruct_file_path(&self, file: &FlatFile) -> PathBuf {
         let mut path = self.reconstruct_dir_path(file.parent_dir);
-        path.push(&file.name);
+        path.push(&*file.name);
         path
     }
 }
@@ -645,6 +646,54 @@ fn relative_segments(root: &Path, target: &Path) -> Option<Vec<String>> {
     Some(segments)
 }
 
+/// A small in-memory scan for UI tests: `files` are `("Folder/name.ext", bytes)` under `root`.
+#[cfg(test)]
+pub(crate) fn disk_tree_for_tests(root: &Path, files: &[(&str, u64)]) -> DiskTree {
+    use crate::cleaner::mft::MftRecordSummary;
+    let mut records = Vec::new();
+    let mut dirs: HashMap<String, u64> = HashMap::new();
+    let mut next = NTFS_ROOT_RECORD_ID + 1000;
+    #[allow(clippy::explicit_counter_loop)] // next is also bumped for every new folder
+    for (rel, bytes) in files {
+        let mut parent = NTFS_ROOT_RECORD_ID;
+        let parts: Vec<&str> = rel.split('/').collect();
+        for depth in 0..parts.len() - 1 {
+            let key = parts[..=depth].join("/");
+            parent = *dirs.entry(key).or_insert_with(|| {
+                next += 1;
+                records.push(MftRecordSummary {
+                    record_id: next,
+                    parent_id: parent,
+                    name: parts[depth].into(),
+                    size_bytes: 0,
+                    allocated_bytes: 0,
+                    modified_unix: 1_700_000_000,
+                    is_dir: true,
+                });
+                next
+            });
+        }
+        next += 1;
+        records.push(MftRecordSummary {
+            record_id: next,
+            parent_id: parent,
+            name: parts[parts.len() - 1].into(),
+            size_bytes: *bytes,
+            allocated_bytes: bytes.div_ceil(4096) * 4096,
+            modified_unix: 1_700_000_000,
+            is_dir: false,
+        });
+    }
+    build_disk_tree_from_mft(
+        root.to_path_buf(),
+        MftScanOutput {
+            records,
+            duration_ms: 1,
+        },
+        1,
+    )
+}
+
 /// Builds a complete [`DiskTree`] from raw [`MftScanOutput`] in a fast, cycle-safe,
 /// iterative O(N) bottom-up pass.
 pub(crate) fn build_disk_tree_from_mft(
@@ -655,7 +704,7 @@ pub(crate) fn build_disk_tree_from_mft(
     let root_name = root.to_string_lossy().into_owned();
     let mut dirs = Vec::new();
     dirs.push(DirArenaNode {
-        name: root_name,
+        name: root_name.into(),
         parent: u32::MAX,
         size_bytes: 0,
         allocated_bytes: 0,
@@ -680,7 +729,7 @@ pub(crate) fn build_disk_tree_from_mft(
             {
                 slot.insert(idx);
                 dirs.push(DirArenaNode {
-                    name: rec.name.clone(),
+                    name: rec.name.as_str().into(),
                     parent: u32::MAX,
                     size_bytes: 0,
                     allocated_bytes: 0,
@@ -739,7 +788,7 @@ pub(crate) fn build_disk_tree_from_mft(
                         .unwrap_or(FileCategory::Other);
                     files.push(FlatFile {
                         parent_dir: parent_idx,
-                        name: rec.name,
+                        name: rec.name.into(),
                         size_bytes: rec.size_bytes,
                         allocated_bytes: rec.allocated_bytes,
                         modified_unix: rec.modified_unix,
@@ -1112,7 +1161,7 @@ fn flatten_recursive_tree(root: RecursiveDir) -> (Vec<DirArenaNode>, Vec<FlatFil
     let mut bfs_order = Vec::new();
 
     dirs.push(DirArenaNode {
-        name: root.name,
+        name: root.name.into(),
         parent: u32::MAX,
         size_bytes: 0,
         allocated_bytes: 0,
@@ -1135,7 +1184,7 @@ fn flatten_recursive_tree(root: RecursiveDir) -> (Vec<DirArenaNode>, Vec<FlatFil
                 .unwrap_or(FileCategory::Other);
             files.push(FlatFile {
                 parent_dir: dir_idx,
-                name: rf.name,
+                name: rf.name.into(),
                 size_bytes: rf.size_bytes,
                 allocated_bytes: rf.allocated_bytes,
                 modified_unix: rf.modified_unix,
@@ -1146,7 +1195,7 @@ fn flatten_recursive_tree(root: RecursiveDir) -> (Vec<DirArenaNode>, Vec<FlatFil
             let child_idx = dirs.len() as u32;
             dirs[dir_idx as usize].subdirs.push(child_idx);
             dirs.push(DirArenaNode {
-                name: sub.name,
+                name: sub.name.into(),
                 parent: dir_idx,
                 size_bytes: 0,
                 allocated_bytes: 0,
@@ -1676,7 +1725,12 @@ pub(crate) fn measure_dir_tree_with_alloc_fast(
             }
             if !is_dot_or_dotdot(&data.cFileName) {
                 let attrs = data.dwFileAttributes;
-                if (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) == 0 {
+                if (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) == 0
+                    || spacemap::sizes::reparse_rule(
+                        data.dwReserved0,
+                        (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0,
+                    ) != spacemap::sizes::ReparseRule::Skip
+                {
                     if (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
                         subdirs.push(dir.join(decode_wide_name(&data.cFileName)));
                     } else {
@@ -1914,14 +1968,15 @@ fn enumerate_dir_entries(
 
         if !is_dot_or_dotdot(&data.cFileName) {
             let attrs = data.dwFileAttributes;
-            // CRITICAL SAFETY: never descend into symlinks, junctions or mount points. Cloud
-            // placeholder *files* (OneDrive online-only) are counted: a file has no children,
-            // and it keeps its file size while taking (almost) nothing on disk.
+            // CRITICAL SAFETY: never descend into symlinks, junctions or mount points. Files
+            // stored as reparse points (OneDrive online-only, CompactOS/WOF, dedup) are counted,
+            // and OneDrive folders are entered; the MFT reader applies the same rule.
             let is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
-            let cloud_file = is_reparse
-                && (attrs & FILE_ATTRIBUTE_DIRECTORY.0) == 0
-                && spacemap::sizes::is_cloud_reparse_tag(data.dwReserved0);
-            if !is_reparse || cloud_file {
+            let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
+            if !is_reparse
+                || spacemap::sizes::reparse_rule(data.dwReserved0, is_dir)
+                    != spacemap::sizes::ReparseRule::Skip
+            {
                 let name = decode_wide_name(&data.cFileName);
                 let modified_unix = filetime_to_unix(
                     data.ftLastWriteTime.dwLowDateTime,

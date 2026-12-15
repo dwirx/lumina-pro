@@ -124,6 +124,11 @@ struct ParsedRecord {
     modified_unix: u64,
     is_dir: bool,
     is_reparse: bool,
+    /// Tag from the `$REPARSE_POINT` attribute (0 when unknown).
+    reparse_tag: u32,
+    /// Allocation of the `WofCompressedData` stream (CompactOS-compressed files keep their
+    /// data there while the main stream is empty and sparse).
+    wof_allocated_bytes: u64,
 }
 
 /// Converts a Windows `FILETIME` (100-ns intervals since 1601-01-01 UTC) to Unix seconds.
@@ -493,6 +498,8 @@ fn parse_fixed_mft_record(record: &[u8], record_id: u64) -> Option<ParsedRecord>
     let mut fn_allocated_bytes = 0u64;
     let mut modified_unix = 0u64;
     let mut si_modified_set = false;
+    let mut reparse_tag = 0u32;
+    let mut wof_allocated_bytes = 0u64;
 
     let mut offset = first_attr_offset;
 
@@ -617,8 +624,20 @@ fn parse_fixed_mft_record(record: &[u8], record_id: u64) -> Option<ParsedRecord>
                     }
                 }
             }
+            ATTR_TYPE_DATA if non_resident != 0 && attr_name_is(attr, WOF_STREAM_NAME) => {
+                // Allocation of the compressed copy (resident copies take no clusters).
+                if attr.len() >= 64 && read_u64_le(attr, 0x10).unwrap_or(1) == 0 {
+                    wof_allocated_bytes = read_u64_le(attr, 0x28).unwrap_or(0);
+                }
+            }
             ATTR_TYPE_REPARSE_POINT => {
                 is_reparse = true;
+                if non_resident == 0 && attr.len() >= 24 {
+                    let val_off = read_u16_le(attr, 0x14).unwrap_or(0) as usize;
+                    if let Some(tag) = read_u32_le(attr, val_off) {
+                        reparse_tag = tag;
+                    }
+                }
             }
             _ => {}
         }
@@ -640,7 +659,30 @@ fn parse_fixed_mft_record(record: &[u8], record_id: u64) -> Option<ParsedRecord>
         modified_unix,
         is_dir,
         is_reparse,
+        reparse_tag,
+        wof_allocated_bytes,
     })
+}
+
+/// Name of the stream where Windows Overlay Filter (CompactOS) keeps a compressed file's data.
+const WOF_STREAM_NAME: &str = "WofCompressedData";
+
+/// Whether an attribute header carries the given (UTF-16) attribute name.
+fn attr_name_is(attr: &[u8], want: &str) -> bool {
+    let len = usize::from(attr[0x09]);
+    if len == 0 || len != want.len() {
+        return false;
+    }
+    let off = read_u16_le(attr, 0x0A).unwrap_or(0) as usize;
+    let Some(bytes) = off.checked_add(len * 2).and_then(|end| attr.get(off..end)) else {
+        return false;
+    };
+    bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes(*c))
+        .eq(want.encode_utf16())
 }
 
 /// Merges extension MFT records (`base_record_id != 0`) into their base records, filters out
@@ -666,6 +708,12 @@ fn finalize_parsed_records(
                 if ext.is_reparse {
                     base.is_reparse = true;
                 }
+                if ext.reparse_tag != 0 {
+                    base.reparse_tag = ext.reparse_tag;
+                }
+                if ext.wof_allocated_bytes != 0 {
+                    base.wof_allocated_bytes = ext.wof_allocated_bytes;
+                }
                 if ext.name_priority > base.name_priority {
                     base.name = ext.name;
                     base.parent_id = ext.parent_id;
@@ -689,8 +737,12 @@ fn finalize_parsed_records(
 
     let mut summaries = Vec::with_capacity(base_records.len());
     for rec in base_records {
-        // Skip reparse points (symlinks, junctions, mount points, cloud placeholders).
-        if rec.is_reparse {
+        // Skip links (symlinks, junctions, mount points); keep files stored as reparse points
+        // (cloud placeholders, CompactOS, dedup) and OneDrive folders, like the Win32 walk.
+        if rec.is_reparse
+            && spacemap::sizes::reparse_rule(rec.reparse_tag, rec.is_dir)
+                == spacemap::sizes::ReparseRule::Skip
+        {
             continue;
         }
         // Skip NTFS internal metafiles (0..16, including root record 5 which is ".").
@@ -708,9 +760,15 @@ fn finalize_parsed_records(
         let (size_bytes, allocated_bytes) = if rec.is_dir {
             (0, 0)
         } else if rec.has_unnamed_data {
-            (rec.size_bytes, rec.allocated_bytes)
+            (
+                rec.size_bytes,
+                rec.allocated_bytes + rec.wof_allocated_bytes,
+            )
         } else {
-            (rec.fn_size_bytes, rec.fn_allocated_bytes)
+            (
+                rec.fn_size_bytes,
+                rec.fn_allocated_bytes + rec.wof_allocated_bytes,
+            )
         };
 
         summaries.push(MftRecordSummary {
@@ -1294,6 +1352,41 @@ mod tests {
             self.cursor += aligned_len;
         }
 
+        fn push_reparse_point(&mut self, tag: u32) {
+            let mut payload = [0u8; 8];
+            payload[0..4].copy_from_slice(&tag.to_le_bytes());
+            self.push_resident_attr(ATTR_TYPE_REPARSE_POINT, 0, &payload);
+        }
+
+        /// A named non-resident `$DATA` stream (such as `WofCompressedData`).
+        fn push_named_non_resident_data(
+            &mut self,
+            name: &str,
+            allocated_size: u64,
+            data_size: u64,
+        ) {
+            let units: Vec<u16> = name.encode_utf16().collect();
+            let name_off = 64usize;
+            let mapping_off = (name_off + units.len() * 2).div_ceil(8) * 8;
+            let aligned_len = (mapping_off + 1).div_ceil(8) * 8;
+            let start = self.cursor;
+            assert!(start + aligned_len + 4 <= 1024);
+            self.buf[start..start + 4].copy_from_slice(&ATTR_TYPE_DATA.to_le_bytes());
+            self.buf[start + 4..start + 8].copy_from_slice(&(aligned_len as u32).to_le_bytes());
+            self.buf[start + 8] = 1;
+            self.buf[start + 9] = units.len() as u8;
+            self.buf[start + 10..start + 12].copy_from_slice(&(name_off as u16).to_le_bytes());
+            self.buf[start + 32..start + 34].copy_from_slice(&(mapping_off as u16).to_le_bytes());
+            self.buf[start + 40..start + 48].copy_from_slice(&allocated_size.to_le_bytes());
+            self.buf[start + 48..start + 56].copy_from_slice(&data_size.to_le_bytes());
+            self.buf[start + 56..start + 64].copy_from_slice(&data_size.to_le_bytes());
+            for (i, u) in units.iter().enumerate() {
+                let at = start + name_off + i * 2;
+                self.buf[at..at + 2].copy_from_slice(&u.to_le_bytes());
+            }
+            self.cursor += aligned_len;
+        }
+
         fn build(mut self) -> [u8; 1024] {
             // Write end-of-attributes marker
             self.buf[self.cursor..self.cursor + 4].copy_from_slice(&ATTR_TYPE_END.to_le_bytes());
@@ -1451,6 +1544,46 @@ mod tests {
 
         let parsed2 = parse_raw_mft_record(&raw2, 41, 512).expect("valid file record");
         assert_eq!(parsed2.name, "Long Document Name.pdf");
+    }
+
+    #[test]
+    fn reparse_records_follow_the_win32_rule_and_wof_streams_count_on_disk() {
+        const REPARSE: u32 = FILE_ATTR_REPARSE_POINT_U32;
+        let record = |usn: u16, dir: bool, name: &str, tag: u32| {
+            let flags = MFT_FLAG_IN_USE | if dir { MFT_FLAG_DIRECTORY } else { 0 };
+            let mut b = SyntheticRecordBuilder::new(flags, 0, usn);
+            b.push_standard_info(0, REPARSE);
+            b.push_file_name(NTFS_ROOT_RECORD_ID, name, 1, REPARSE);
+            if !dir {
+                b.push_resident_data(&[7; 10]);
+            }
+            b.push_reparse_point(tag);
+            b
+        };
+        let symlink = record(0x21, false, "link.txt", 0xA000_000C);
+        let junction = record(0x22, true, "Junction", 0xA000_0003);
+        let cloud_file = record(0x23, false, "online.docx", 0x9000_001A);
+        let onedrive = record(0x24, true, "OneDrive", 0x9000_601A);
+        // CompactOS: the main stream is empty, the data lives compressed in WofCompressedData.
+        let mut wof = SyntheticRecordBuilder::new(MFT_FLAG_IN_USE, 0, 0x25);
+        wof.push_standard_info(0, REPARSE);
+        wof.push_file_name(NTFS_ROOT_RECORD_ID, "notepad.exe", 1, REPARSE);
+        wof.push_non_resident_data(0, 0, 360_000, ATTR_FLAG_SPARSE, Some(0), &[0x00]);
+        wof.push_named_non_resident_data(WOF_STREAM_NAME, 163_840, 150_000);
+        wof.push_reparse_point(0x8000_0017);
+
+        let bases: Vec<ParsedRecord> = [symlink, junction, cloud_file, onedrive, wof]
+            .into_iter()
+            .enumerate()
+            .map(|(i, b)| parse_raw_mft_record(&b.build(), 300 + i as u64, 512).unwrap())
+            .collect();
+        assert_eq!(bases[0].reparse_tag, 0xA000_000C);
+        let finalized = finalize_parsed_records(bases, Vec::new());
+        let names: Vec<&str> = finalized.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["online.docx", "OneDrive", "notepad.exe"]);
+        let wof = finalized.iter().find(|r| r.name == "notepad.exe").unwrap();
+        assert_eq!(wof.size_bytes, 360_000);
+        assert_eq!(wof.allocated_bytes, 163_840);
     }
 
     #[test]

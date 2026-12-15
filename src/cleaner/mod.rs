@@ -35,6 +35,8 @@ pub use drives::{
     relaunch_as_admin_for_tab,
 };
 pub use scanner::{scan_disk_tree, DiskTree};
+#[cfg(test)]
+pub(crate) use scanner::disk_tree_for_tests;
 pub use targets::{
     clean_categories, clean_categories_detailed, compute_disk_space_accounting,
     inspect_category_items, open_windows_disk_cleanup, recommended_one_click_ids,

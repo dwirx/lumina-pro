@@ -22,6 +22,9 @@ pub fn round_to_cluster(size: u64, cluster: u64) -> u64 {
 /// Windows file attribute bits that matter for allocation.
 pub mod attrs {
     pub const SPARSE_FILE: u32 = 0x0000_0200;
+    /// Reparse points that are files: cloud placeholders, WOF (CompactOS) compressed files,
+    /// deduplicated files. Their real allocation is only known to the file system.
+    pub const REPARSE_POINT: u32 = 0x0000_0400;
     pub const COMPRESSED: u32 = 0x0000_0800;
     pub const OFFLINE: u32 = 0x0000_1000;
     pub const RECALL_ON_OPEN: u32 = 0x0004_0000;
@@ -35,6 +38,40 @@ pub fn is_cloud_reparse_tag(tag: u32) -> bool {
     tag & 0xFFFF_0FFF == 0x9000_001A
 }
 
+/// Name-surrogate reparse tags (symbolic links, junctions, mount points, WSL symlinks) point
+/// somewhere else: following them would count space twice or leave the volume.
+pub fn is_name_surrogate(tag: u32) -> bool {
+    tag & 0x2000_0000 != 0
+}
+
+/// What a scan does with a reparse point, shared by the Win32 walk and the NTFS MFT reader so
+/// both engines count the same files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReparseRule {
+    /// Not counted, not entered (links, and anything unknown).
+    Skip,
+    /// A file stored differently (cloud placeholder, WOF/CompactOS compression, deduplication):
+    /// it is a real file of this folder, so it is counted.
+    CountFile,
+    /// A cloud-synced folder (OneDrive and other Cloud Files providers): an ordinary folder whose
+    /// contents may be online-only. Entered like any folder.
+    EnterFolder,
+}
+
+pub fn reparse_rule(tag: u32, is_dir: bool) -> ReparseRule {
+    if tag == 0 || is_name_surrogate(tag) {
+        ReparseRule::Skip
+    } else if is_dir {
+        if is_cloud_reparse_tag(tag) {
+            ReparseRule::EnterFolder
+        } else {
+            ReparseRule::Skip
+        }
+    } else {
+        ReparseRule::CountFile
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AllocStrategy {
     /// Size rounded up to the cluster size.
@@ -45,7 +82,13 @@ pub enum AllocStrategy {
 
 pub fn windows_strategy(file_attrs: u32) -> AllocStrategy {
     use attrs::*;
-    if file_attrs & (SPARSE_FILE | COMPRESSED | OFFLINE | RECALL_ON_OPEN | RECALL_ON_DATA_ACCESS)
+    if file_attrs
+        & (SPARSE_FILE
+            | COMPRESSED
+            | REPARSE_POINT
+            | OFFLINE
+            | RECALL_ON_OPEN
+            | RECALL_ON_DATA_ACCESS)
         != 0
     {
         AllocStrategy::AskFileSystem
@@ -159,6 +202,25 @@ mod tests {
         assert!(!is_cloud_reparse_tag(0xA000_000C)); // symlink
         assert!(!is_cloud_reparse_tag(0xA000_0003)); // mount point / junction
         assert!(!is_cloud_reparse_tag(0x8000_0013)); // dedup
+    }
+
+    #[test]
+    fn reparse_rules_match_windows_conventions() {
+        use ReparseRule::*;
+        assert_eq!(reparse_rule(0xA000_000C, false), Skip); // symlink to a file
+        assert_eq!(reparse_rule(0xA000_000C, true), Skip); // symlink to a folder
+        assert_eq!(reparse_rule(0xA000_0003, true), Skip); // junction / mount point
+        assert_eq!(reparse_rule(0xA000_001D, false), Skip); // WSL symlink
+        assert_eq!(reparse_rule(0x9000_001A, false), CountFile); // OneDrive online-only file
+        assert_eq!(reparse_rule(0x9000_601A, true), EnterFolder); // OneDrive folder
+        assert_eq!(reparse_rule(0x8000_0017, false), CountFile); // WOF (CompactOS)
+        assert_eq!(reparse_rule(0x8000_0013, false), CountFile); // deduplicated file
+        assert_eq!(reparse_rule(0x8000_0013, true), Skip);
+        assert_eq!(reparse_rule(0, false), Skip); // unknown tag: be safe
+        assert_eq!(
+            windows_strategy(attrs::REPARSE_POINT),
+            AllocStrategy::AskFileSystem
+        );
     }
 
     #[test]
