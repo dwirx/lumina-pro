@@ -26,6 +26,8 @@ pub struct Preferences {
     pub operations: bool,
     pub run_in_background: bool,
     pub start_minimized: bool,
+    /// Space explorer view settings (`view=map;color=age;…`), opaque to Local Storage.
+    pub space_explorer: String,
 }
 
 impl Default for Preferences {
@@ -37,6 +39,7 @@ impl Default for Preferences {
             operations: true,
             run_in_background: true,
             start_minimized: false,
+            space_explorer: String::new(),
         }
     }
 }
@@ -301,6 +304,16 @@ impl Database {
                 "ALTER TABLE preferences ADD COLUMN start_minimized INTEGER NOT NULL DEFAULT 0;",
             )?;
         }
+        let has_space: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info('preferences') WHERE name = 'space_explorer')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_space {
+            conn.execute_batch(
+                "ALTER TABLE preferences ADD COLUMN space_explorer TEXT NOT NULL DEFAULT '';",
+            )?;
+        }
         Ok(Self {
             conn,
             path: path.to_owned(),
@@ -309,7 +322,8 @@ impl Database {
 
     fn preferences(&self) -> rusqlite::Result<Preferences> {
         self.conn.query_row(
-            "SELECT start_page, keep_days, scans, operations, run_in_background, start_minimized
+            "SELECT start_page, keep_days, scans, operations, run_in_background, start_minimized,
+                    space_explorer
              FROM preferences WHERE id = 1",
             [],
             |row| {
@@ -320,6 +334,7 @@ impl Database {
                     operations: row.get(3)?,
                     run_in_background: row.get(4)?,
                     start_minimized: row.get(5)?,
+                    space_explorer: row.get(6)?,
                 })
             },
         )
@@ -336,13 +351,21 @@ impl Database {
             [30, 90, 365].contains(&value.keep_days),
             "Invalid retention period"
         );
+        anyhow::ensure!(
+            value.space_explorer.len() <= 256
+                && value
+                    .space_explorer
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"=;_-".contains(&b)),
+            "Invalid Space explorer settings"
+        );
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
             "UPDATE preferences
              SET start_page = ?1, keep_days = ?2, scans = ?3, operations = ?4,
-                 run_in_background = ?5, start_minimized = ?6
+                 run_in_background = ?5, start_minimized = ?6, space_explorer = ?7
              WHERE id = 1",
             params![
                 value.start_page,
@@ -350,7 +373,8 @@ impl Database {
                 value.scans,
                 value.operations,
                 value.run_in_background,
-                value.start_minimized
+                value.start_minimized,
+                value.space_explorer
             ],
         )?;
         prune_rows(&tx)?;
@@ -573,6 +597,11 @@ mod tests {
         assert_eq!((state.scans, state.operations), (0, 0));
         let state = db.request(&query, Change::Compact).unwrap();
         assert_eq!(state.preferences, prefs);
+        let bad = Preferences {
+            space_explorer: "view=map'; DROP TABLE activity; --".into(),
+            ..prefs.clone()
+        };
+        assert!(db.save_preferences(bad).is_err());
     }
 
     #[test]
@@ -617,9 +646,15 @@ mod tests {
         assert!(loaded.run_in_background);
         assert!(!loaded.start_minimized);
 
+        assert_eq!(
+            loaded.space_explorer, "",
+            "older databases get the default view"
+        );
+
         let updated = Preferences {
             run_in_background: false,
             start_minimized: true,
+            space_explorer: "view=rings;color=age;size=disk;tree=0;open=1".into(),
             ..loaded
         };
         let saved = db.save_preferences(updated.clone()).unwrap();

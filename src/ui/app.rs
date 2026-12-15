@@ -611,6 +611,8 @@ impl BrightnessApp {
         }
         let mut cleaner_tab = CleanerTab::new();
         cleaner_tab.attach_storage(storage.clone());
+        cleaner_tab.apply_space_settings(&preferences.space_explorer);
+        cleaner_tab.set_space_history_policy(preferences.scans, preferences.keep_days);
         apps_tab.storage = storage.clone();
         cleaner_tab.set_initial_view(initial_sub_view, initial_scan_path);
         if chosen_tab.is_some_and(|tab| tab.trim().eq_ignore_ascii_case("system-cleanup")) {
@@ -1098,6 +1100,21 @@ impl BrightnessApp {
         if let Some(store) = &self.storage {
             let prefs = self.storage_tab.current_preferences();
             self.pref_save_rx = Some(store.save_preferences(prefs));
+        }
+    }
+
+    /// The Space explorer follows Local Storage (history on/off, retention) and its view settings
+    /// are saved with the other preferences.
+    fn sync_space_explorer_preferences(&mut self) {
+        let prefs = self.storage_tab.preferences();
+        self.cleaner_tab
+            .set_space_history_policy(prefs.scans, prefs.keep_days);
+        if let Some(settings) = self.cleaner_tab.take_space_settings_change() {
+            self.storage_tab.set_space_explorer(settings);
+            if let Some(store) = &self.storage {
+                self.pref_save_rx =
+                    Some(store.save_preferences(self.storage_tab.current_preferences()));
+            }
         }
     }
 
@@ -2259,6 +2276,7 @@ impl eframe::App for BrightnessApp {
         if let Some(feedback) = self.cleaner_tab.poll_jobs(ctx) {
             self.apply_cleaner_feedback(ctx, feedback);
         }
+        self.sync_space_explorer_preferences();
 
         let main_visible = !self.hidden_in_background
             && ctx.input(|input| input.viewport().minimized != Some(true));

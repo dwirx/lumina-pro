@@ -21,6 +21,8 @@ pub struct AnalyzeTools {
     recycle_errors: Vec<String>,
     users_job: Option<(PathBuf, Receiver<FileUsers>)>,
     users: Option<(PathBuf, FileUsers)>,
+    /// Bumped on every selection change so other views (the Space explorer) can mirror it.
+    generation: u64,
 }
 
 impl AnalyzeTools {
@@ -30,6 +32,7 @@ impl AnalyzeTools {
 
     pub fn reset(&mut self) {
         self.selected.clear();
+        self.generation = self.generation.wrapping_add(1);
         self.review.clear();
         self.recycle_errors.clear();
         self.users = None;
@@ -37,6 +40,36 @@ impl AnalyzeTools {
 
     pub fn review_one(&mut self, path: PathBuf) {
         self.review = vec![path];
+    }
+
+    /// Opens the usual Recycle Bin confirmation for several items at once.
+    pub fn review_many(&mut self, mut paths: Vec<PathBuf>) {
+        paths.sort();
+        paths.dedup();
+        self.review = paths;
+    }
+
+    /// Items waiting in the Recycle Bin confirmation.
+    #[cfg(test)]
+    pub fn reviewing(&self) -> &[PathBuf] {
+        &self.review
+    }
+
+    pub fn selection_generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn selected_paths(&self) -> Vec<PathBuf> {
+        let mut v: Vec<PathBuf> = self.selected.iter().cloned().collect();
+        v.sort();
+        v
+    }
+
+    /// Replaces the selection (from another view of the same scan).
+    pub fn set_selection(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
+        self.selected = paths.into_iter().collect();
+        self.review.clear();
+        self.generation = self.generation.wrapping_add(1);
     }
 
     pub fn checkbox(&mut self, ui: &mut Ui, path: &Path, safe: bool, enabled: bool) -> bool {
@@ -56,6 +89,7 @@ impl AnalyzeTools {
                 self.selected.remove(path);
             }
             self.review.clear();
+            self.generation = self.generation.wrapping_add(1);
         }
         changed
     }
@@ -92,6 +126,7 @@ impl AnalyzeTools {
                 {
                     self.selected.clear();
                     self.review.clear();
+                    self.generation = self.generation.wrapping_add(1);
                 }
             });
         }
@@ -220,7 +255,9 @@ impl AnalyzeTools {
                     for (path, result) in results {
                         match result {
                             Ok(()) => {
-                                self.selected.remove(&path);
+                                if self.selected.remove(&path) {
+                                    self.generation = self.generation.wrapping_add(1);
+                                }
                                 moved.push(path);
                             }
                             Err(error) => self

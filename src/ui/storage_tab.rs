@@ -151,6 +151,15 @@ impl StorageTab {
         self.preferences.clone()
     }
 
+    pub fn preferences(&self) -> &Preferences {
+        &self.preferences
+    }
+
+    /// Keeps the Space explorer's view settings with the other preferences (saved by the caller).
+    pub fn set_space_explorer(&mut self, settings: String) {
+        self.preferences.space_explorer = settings;
+    }
+
     pub fn refresh(&mut self, ctx: &egui::Context) {
         self.reload_summary();
         if self.section == Section::Overview {
@@ -680,7 +689,8 @@ impl StorageTab {
         card(ui, |ui| {
             ui.label(RichText::new("Recording and retention").strong());
             ui.add_enabled_ui(!pending && !self.confirm_store, |ui| {
-                ui.checkbox(&mut self.preferences.scans, "Record scan history");
+                ui.checkbox(&mut self.preferences.scans, "Record scan history")
+                    .on_hover_text("Also keeps one size snapshot per drive per day for the Space explorer's Change over time (the last six, within the retention period).");
                 ui.checkbox(&mut self.preferences.operations, "Record operation logs");
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Keep activity");
@@ -760,6 +770,12 @@ impl StorageTab {
                         self.confirm_store = false;
                         let scans = std::mem::take(&mut self.clear_scan);
                         let operations = std::mem::take(&mut self.clear_log);
+                        if scans {
+                            // Space explorer snapshots are scan history too.
+                            if let Some(base) = spacemap::snapshot::base_dir() {
+                                spacemap::snapshot::clear_all(&base);
+                            }
+                        }
                         self.query(Change::Clear { scans, operations });
                     }
                 });

@@ -330,6 +330,18 @@ impl CleanerTab {
         self.system_cleanup_open = true;
     }
 
+    pub(super) fn apply_space_settings(&mut self, settings: &str) {
+        self.wiztree.apply_space_settings(settings);
+    }
+
+    pub(super) fn take_space_settings_change(&mut self) -> Option<String> {
+        self.wiztree.take_space_settings_change()
+    }
+
+    pub(super) fn set_space_history_policy(&mut self, record_scans: bool, keep_days: u32) {
+        self.wiztree.set_history_policy(record_scans, keep_days);
+    }
+
     pub(super) fn attach_storage(&mut self, store: Option<crate::backend::local_storage::LocalStorage>) {
         self.project_purge.storage = store.clone();
         self.storage = store;

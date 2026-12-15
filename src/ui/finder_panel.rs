@@ -28,6 +28,8 @@ pub(super) struct FinderPanel {
     job: Option<Job>,
     latest: Option<(Options, ResultSet)>,
     message: Option<(String, bool)>,
+    /// Start as soon as the panel is shown (set by the Space explorer's "Verify by hash").
+    autostart: bool,
 }
 
 impl FinderPanel {
@@ -40,7 +42,19 @@ impl FinderPanel {
             job: None,
             latest: None,
             message: None,
+            autostart: false,
         }
+    }
+
+    /// Prepares an exact-duplicate search of files of at least `min_bytes` and runs it when the
+    /// panel next shows (the Space explorer's likely copies, confirmed by hash).
+    pub fn preset_exact(&mut self, min_bytes: u64) {
+        if let Some(job) = self.job.take() {
+            job.stop.store(true, Ordering::Relaxed);
+        }
+        self.mode = Mode::Exact;
+        self.min_mb = min_bytes.div_ceil(1024 * 1024);
+        self.autostart = true;
     }
 
     pub fn reset(&mut self) {
@@ -142,6 +156,10 @@ impl FinderPanel {
     }
 
     pub fn show(&mut self, ui: &mut Ui, index: &Arc<DiskTree>, scanning: bool) {
+        if self.autostart && !scanning && self.job.is_none() {
+            self.autostart = false;
+            self.start(ui, Arc::clone(index));
+        }
         ui.add_space(5.0);
         ui.horizontal(|ui| {
             let (icon, _) = ui.allocate_exact_size(Vec2::splat(35.0), Sense::hover());

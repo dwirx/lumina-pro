@@ -95,6 +95,10 @@ pub struct WizTreeViewState {
     // Space explorer (cushion map, rings, bands, age / change colours, clean-up ideas)
     space: spacemap::ui::SpaceExplorer,
     space_open: bool,
+    /// Selection generation of `analyze_tools` last mirrored into the explorer.
+    space_selection_gen: u64,
+    /// View settings changed since the host last persisted them.
+    space_settings_dirty: bool,
 
     // Tree View navigation & filter
     current_dir: PathBuf,
@@ -154,8 +158,10 @@ impl WizTreeViewState {
             map_first: true,
             root_view: RootView::Map,
             select_items: false,
-            space: spacemap::ui::SpaceExplorer::new(),
+            space: new_space_explorer(),
             space_open: true,
+            space_selection_gen: 0,
+            space_settings_dirty: false,
             current_dir: default_root,
             tree_filter: String::new(),
             cached_children_dir: None,
@@ -181,6 +187,31 @@ impl WizTreeViewState {
             cached_treemap_title: String::new(),
             cached_treemap_items: Vec::new(),
         }
+    }
+
+    /// Space explorer settings to store with Lumina's preferences (view, colour, size, panels).
+    pub fn space_settings(&self) -> String {
+        format!("{};open={}", self.space.settings(), u8::from(self.space_open))
+    }
+
+    pub fn apply_space_settings(&mut self, text: &str) {
+        self.space.apply_settings(text);
+        if text.split(';').any(|p| p.trim() == "open=0") {
+            self.space_open = false;
+        }
+        self.space_settings_dirty = false;
+    }
+
+    /// The settings text when it changed since the last call.
+    pub fn take_space_settings_change(&mut self) -> Option<String> {
+        std::mem::take(&mut self.space_settings_dirty).then(|| self.space_settings())
+    }
+
+    /// Follows Lumina's Local Storage preferences: no snapshots when scan history is off, and the
+    /// same retention period.
+    pub fn set_history_policy(&mut self, record_scans: bool, keep_days: u32) {
+        self.space.persist_snapshots = record_scans;
+        self.space.snapshot_keep_days = Some(keep_days);
     }
 
     pub fn is_scanning(&self) -> bool {
@@ -431,7 +462,35 @@ impl WizTreeViewState {
 // Space explorer (diskray-style views)
 // ---------------------------------------------------------------------------
 
+/// The explorer wired to Lumina: its marks are Lumina's Analyze selection, its Recycle Bin
+/// requests go through the same confirmation, and duplicates are confirmed by the File finder.
+fn new_space_explorer() -> spacemap::ui::SpaceExplorer {
+    let mut space = spacemap::ui::SpaceExplorer::new();
+    space.set_checkable(is_safe_to_recycle);
+    space.verify_duplicates_externally = true;
+    space.palette = spacemap::ui::Palette {
+        panel_bg: theme::SURFACE_ALT,
+        muted: theme::TEXT_SECONDARY,
+        accent: theme::CLEANER_ACCENT_LIGHT,
+        active_bg: theme::CONTROL_BG_HOVER,
+        hover_bg: theme::CARD_BG_HOVER,
+        check: theme::ACCENT_LIGHT,
+        danger: theme::STATUS_ERR,
+    };
+    space
+}
+
+/// Lumina's selection (table checkboxes, earlier marks) is the explorer's selection too.
+fn sync_space_selection(state: &mut WizTreeViewState) {
+    let generation = state.analyze_tools.selection_generation();
+    if generation != state.space_selection_gen {
+        state.space.set_checked_paths(&state.analyze_tools.selected_paths());
+        state.space_selection_gen = generation;
+    }
+}
+
 fn render_space_explorer(ui: &mut Ui, state: &mut WizTreeViewState, outcome: &mut WizTreeOutcome) {
+    sync_space_selection(state);
     // Fill the rest of the card. Inside a scroll area the available height is unbounded, so fall
     // back to the rest of the window there.
     let avail = ui.available_height();
@@ -442,15 +501,25 @@ fn render_space_explorer(ui: &mut Ui, state: &mut WizTreeViewState, outcome: &mu
     }
     .max(420.0);
     let size = egui::vec2(ui.available_width(), height);
-    let action = ui
+    let actions = ui
         .allocate_ui_with_layout(size, egui::Layout::top_down(egui::Align::Min), |ui| {
             ui.set_min_size(size);
             state.space.show(ui)
         })
         .inner;
+    for action in actions {
+        apply_space_action(state, action, outcome);
+    }
+}
+
+fn apply_space_action(
+    state: &mut WizTreeViewState,
+    action: spacemap::ui::ExplorerAction,
+    outcome: &mut WizTreeOutcome,
+) {
+    use spacemap::ui::ExplorerAction;
     match action {
-        Some(spacemap::ui::ExplorerAction::Open(path))
-        | Some(spacemap::ui::ExplorerAction::Reveal(path)) => {
+        ExplorerAction::Open(path) | ExplorerAction::Reveal(path) => {
             if let Err(err) = cleaner::open_in_explorer(&path) {
                 outcome.feedback = Some(WizTreeFeedback::Error(format!(
                     "Could not open {}: {err}",
@@ -458,7 +527,106 @@ fn render_space_explorer(ui: &mut Ui, state: &mut WizTreeViewState, outcome: &mu
                 )));
             }
         }
-        None => {}
+        ExplorerAction::Checked(paths) => {
+            state
+                .analyze_tools
+                .set_selection(paths.into_iter().filter(|p| is_safe_to_recycle(p)));
+            state.space_selection_gen = state.analyze_tools.selection_generation();
+        }
+        ExplorerAction::Recycle(paths) => {
+            if state.analyze_tools.busy() || state.is_scanning() {
+                outcome.feedback = Some(WizTreeFeedback::Info(
+                    "Wait for the current scan or Recycle Bin move to finish".into(),
+                ));
+                return;
+            }
+            let total = paths.len();
+            let safe: Vec<PathBuf> = paths.into_iter().filter(|p| is_safe_to_recycle(p)).collect();
+            if safe.len() < total {
+                outcome.feedback = Some(WizTreeFeedback::Info(format!(
+                    "{} protected Windows item(s) left out",
+                    total - safe.len()
+                )));
+            }
+            if !safe.is_empty() {
+                state.analyze_tools.review_many(safe);
+            }
+        }
+        ExplorerAction::VerifyDuplicates { min_bytes } => {
+            if state.analyze_tools.busy() {
+                return;
+            }
+            state.finder.preset_exact(min_bytes);
+            state.finder_open = true;
+            state.space_open = false;
+            state.space_settings_dirty = true;
+        }
+        ExplorerAction::SettingsChanged => state.space_settings_dirty = true,
+    }
+}
+
+/// Recycle Bin review, selection bar and file details shared by the Space explorer and the
+/// tables. Items that were moved leave every view of the scan, the explorer included.
+fn run_analyze_tools(
+    ui: &mut Ui,
+    ctx: &Context,
+    state: &mut WizTreeViewState,
+    outcome: &mut WizTreeOutcome,
+) {
+    if let Some(path) = state.confirm_recycle_path.take() {
+        state.analyze_tools.review_one(path);
+    }
+    let scanning = state.is_scanning();
+    let (selection, directory) = if state.space_open {
+        (
+            state.space.focused_path(),
+            state.space.view_root_path().unwrap_or_else(|| state.current_dir.clone()),
+        )
+    } else {
+        (state.selected_path.clone(), state.current_dir.clone())
+    };
+    let moved = state
+        .analyze_tools
+        .show(ui, selection.as_deref(), &directory, scanning);
+    on_recycled(ctx, state, moved, outcome);
+}
+
+/// Items that reached the Recycle Bin leave every view of the scan without a rescan.
+fn on_recycled(
+    ctx: &Context,
+    state: &mut WizTreeViewState,
+    moved: Vec<PathBuf>,
+    outcome: &mut WizTreeOutcome,
+) {
+    if moved.is_empty() {
+        return;
+    }
+    outcome.drives_changed = true;
+    outcome.feedback = Some(WizTreeFeedback::Success(format!(
+        "{} moved to Recycle Bin",
+        moved.len()
+    )));
+    state.space.remove_paths(&moved, ctx);
+    state.recycled_paths.extend(moved);
+    state.recycled_generation = state.recycled_generation.wrapping_add(1);
+    if state.is_recycled(&state.current_dir) {
+        if let Some(root) = state.disk_tree.as_ref().map(|tree| tree.root()) {
+            let dir = state
+                .current_dir
+                .ancestors()
+                .take_while(|path| is_path_within_root(path, root))
+                .find(|path| !state.is_recycled(path))
+                .unwrap_or(root)
+                .to_path_buf();
+            state.set_current_dir(dir);
+        }
+    }
+    if state
+        .selected_path
+        .as_ref()
+        .is_some_and(|path| state.is_recycled(path))
+    {
+        state.selected_path = None;
     }
 }
 
@@ -505,6 +673,7 @@ pub fn render_wiztree_view(
             ui.add_space(8.0);
 
             // 2. WizTree 3-View Sub-Bar (Tree View | File View | File Types) + Treemap Toggle
+            let space_was_open = state.space_open;
             ui.horizontal_wrapped(|ui| {
                 if ui.selectable_label(state.space_open, "Space explorer").on_hover_text("Cushion map, rings and bands; colour by folder, age or change since the last scan; clean-up ideas").clicked() {
                     state.space_open = true;
@@ -525,8 +694,12 @@ pub fn render_wiztree_view(
                     state.space_open = false;
                 }
             });
+            if state.space_open != space_was_open {
+                state.space_settings_dirty = true;
+            }
             if state.space_open {
                 ui.add_space(6.0);
+                run_analyze_tools(ui, ctx, state, &mut outcome);
                 render_space_explorer(ui, state, &mut outcome);
                 return;
             }
@@ -541,43 +714,7 @@ pub fn render_wiztree_view(
                 render_sub_tab_bar(ui, state);
             }
 
-            if let Some(path) = state.confirm_recycle_path.take() {
-                state.analyze_tools.review_one(path);
-            }
-            let scanning = state.is_scanning();
-            let moved = state.analyze_tools.show(
-                ui,
-                state.selected_path.as_deref(),
-                &state.current_dir,
-                scanning,
-            );
-            if !moved.is_empty() {
-                outcome.drives_changed = true;
-                outcome.feedback = Some(WizTreeFeedback::Success(format!(
-                    "{} moved to Recycle Bin",
-                    moved.len()
-                )));
-                state.recycled_paths.extend(moved);
-                state.recycled_generation = state.recycled_generation.wrapping_add(1);
-                if state.is_recycled(&state.current_dir) {
-                    if let Some(root) = state.disk_tree.as_ref().map(|tree| tree.root()) {
-                        let dir = state.current_dir
-                            .ancestors()
-                            .take_while(|path| is_path_within_root(path, root))
-                            .find(|path| !state.is_recycled(path))
-                            .unwrap_or(root)
-                            .to_path_buf();
-                        state.set_current_dir(dir);
-                    }
-                }
-                if state
-                    .selected_path
-                    .as_ref()
-                    .is_some_and(|path| state.is_recycled(path))
-                {
-                    state.selected_path = None;
-                }
-            }
+            run_analyze_tools(ui, ctx, state, &mut outcome);
 
             ui.add_space(6.0);
 
@@ -2428,6 +2565,129 @@ fn format_duration_ms(ms: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use spacemap::ui::ExplorerAction;
+
+    /// A finished scan of D:\ installed in both the tables and the Space explorer.
+    fn scanned_state(ctx: &Context) -> WizTreeViewState {
+        let mut state = WizTreeViewState::new();
+        state.space.persist_snapshots = false;
+        state.space.snapshot_base = Some(std::env::temp_dir().join("lumina-test-space-wiring"));
+        let tree = cleaner::disk_tree_for_tests(
+            Path::new(r"D:\"),
+            &[
+                ("Games/big.pak", 900 << 20),
+                ("Games/small.pak", 50 << 20),
+                ("Videos/a.mkv", 64 << 20),
+                ("Backups/a.mkv", 64 << 20),
+                ("Windows/System32/kernel.dll", 30 << 20),
+            ],
+        );
+        let space = Arc::new(tree.to_space_tree());
+        state.space.set_tree(Arc::clone(&space), ctx);
+        state.target_root = PathBuf::from(r"D:\");
+        state.current_dir = PathBuf::from(r"D:\");
+        state.disk_tree = Some(Arc::new(tree));
+        state
+    }
+
+    #[test]
+    fn space_explorer_shares_names_and_totals_with_the_scan() {
+        let ctx = Context::default();
+        let state = scanned_state(&ctx);
+        let disk = state.disk_tree.as_ref().unwrap();
+        let space = state.space.tree().unwrap();
+        assert_eq!(space.root().size, disk.total_bytes());
+        assert_eq!(space.root().on_disk, disk.total_allocated_bytes());
+        assert_eq!(space.root().files, disk.total_files());
+        let big = space.find_path(Path::new(r"D:\Games\big.pak")).expect("same paths");
+        assert_eq!(space.node(big).size, 900 << 20);
+    }
+
+    #[test]
+    fn space_explorer_marks_are_luminas_selection_both_ways() {
+        let ctx = Context::default();
+        let mut state = scanned_state(&ctx);
+        let mut outcome = WizTreeOutcome::default();
+        let big = PathBuf::from(r"D:\Games\big.pak");
+        let kernel = PathBuf::from(r"D:\Windows\System32\kernel.dll");
+
+        // Explorer -> Lumina: protected Windows files never enter the selection.
+        apply_space_action(
+            &mut state,
+            ExplorerAction::Checked(vec![big.clone(), kernel.clone()]),
+            &mut outcome,
+        );
+        assert_eq!(state.analyze_tools.selected_paths(), vec![big.clone()]);
+
+        // Lumina -> explorer (a table checkbox, "Clear selection"…), without an echo back.
+        let video = PathBuf::from(r"D:\Videos\a.mkv");
+        state.analyze_tools.set_selection([video.clone()]);
+        sync_space_selection(&mut state);
+        assert_eq!(state.space.checked_paths(), vec![video.clone()]);
+        state.analyze_tools.set_selection(Vec::new());
+        sync_space_selection(&mut state);
+        assert_eq!(state.space.checked_count(), 0);
+    }
+
+    #[test]
+    fn space_explorer_recycle_goes_through_luminas_review_and_updates_every_view() {
+        let ctx = Context::default();
+        let mut state = scanned_state(&ctx);
+        let mut outcome = WizTreeOutcome::default();
+        let big = PathBuf::from(r"D:\Games\big.pak");
+        let kernel = PathBuf::from(r"D:\Windows\System32\kernel.dll");
+
+        apply_space_action(
+            &mut state,
+            ExplorerAction::Recycle(vec![big.clone(), kernel]),
+            &mut outcome,
+        );
+        // Nothing is deleted yet: the usual two-step confirmation shows the safe item only.
+        assert_eq!(state.analyze_tools.reviewing(), std::slice::from_ref(&big));
+        assert!(matches!(outcome.feedback, Some(WizTreeFeedback::Info(ref m)) if m.contains("protected")));
+        let before = state.space.tree().unwrap().root().size;
+
+        // Once Windows moved it, the map, the tables and the totals drop it without a rescan.
+        on_recycled(&ctx, &mut state, vec![big.clone()], &mut outcome);
+        assert_eq!(state.space.tree().unwrap().root().size, before - (900 << 20));
+        assert!(state.is_recycled(&big));
+        assert!(outcome.drives_changed);
+        assert!(state.space.tree().unwrap().find_path(&big).is_none());
+    }
+
+    #[test]
+    fn space_explorer_settings_history_and_duplicate_check_use_lumina() {
+        let ctx = Context::default();
+        let mut state = scanned_state(&ctx);
+        let mut outcome = WizTreeOutcome::default();
+
+        // Saved with Lumina's preferences and restored at start-up.
+        assert_eq!(state.take_space_settings_change(), None);
+        state.apply_space_settings("view=bands;color=age;size=disk;tree=0;open=0");
+        assert!(!state.space_open);
+        assert_eq!(
+            state.space_settings(),
+            "view=bands;color=age;size=disk;tree=0;open=0"
+        );
+        apply_space_action(&mut state, ExplorerAction::SettingsChanged, &mut outcome);
+        assert!(state.take_space_settings_change().is_some());
+        assert_eq!(state.take_space_settings_change(), None);
+
+        // Local Storage's "Record scan history" and retention drive the snapshots.
+        state.set_history_policy(false, 30);
+        assert!(!state.space.persist_snapshots);
+        assert_eq!(state.space.snapshot_keep_days, Some(30));
+
+        // Likely duplicates are confirmed by Lumina's File finder (full hash), not re-read here.
+        assert!(state.space.verify_duplicates_externally);
+        state.space_open = true;
+        apply_space_action(
+            &mut state,
+            ExplorerAction::VerifyDuplicates { min_bytes: 32 << 20 },
+            &mut outcome,
+        );
+        assert!(state.finder_open && !state.space_open);
+    }
 
     fn sample_entry(name: &str, is_dir: bool) -> DiskEntry {
         DiskEntry {
