@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+Space explorer (diskray-style) work since `v0.2.0-beta.16` (`c048588`).
+
 ### Added
 
 - **Space explorer** (Analyze → *Space explorer*, now the default Analyze view), built in the new platform-neutral `crates/spacemap` crate:
@@ -17,23 +19,42 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - **Displayed size** setting: file size or size on disk, switched instantly.
   - **Tree** on the right, collapsible, following the map, with the parents of the shown folder pinned at the top.
   - **Search / filter**: `steam`, `*.mp4|*.mkv`, `>1GB`, `>2y`, `-tmp` (Ctrl+F); matches stay lit, the rest fades; item count and size shown.
-  - **Clean-up ideas**: files of 1 GB and more, nothing changed for 2 years, archives and disk images, previous Windows, Downloads, duplicate big files (same size + BLAKE3 of first/last MiB).
-  - **Scan snapshots** saved per scanned root under `%LOCALAPPDATA%\LuminaPro\snapshots` (last 12 kept) so Change over time works across runs.
-
-- **Space explorer integration with Lumina**:
-  - Marked items (`M`, Ctrl/Shift+click, **Select all** with diskray's limit of 200) are Lumina's Analyze selection; Del, the sidebar and the context menu send them to Lumina's Recycle Bin review, which keeps its protected-path rules. Recycled items disappear from the map, the tables and the totals without a rescan.
-  - Duplicate big files are listed by size only ("Likely duplicates"); **Verify duplicates by hash** opens Lumina's File finder with Exact duplicates.
-  - View, colour, displayed size, tree and open state are stored in Lumina's SQLite preferences. Snapshots follow *Record scan history*, the retention setting and *Clear scan history*, keep one per day and at most six.
-  - Theme colours and the byte format match the rest of Lumina.
+  - **Clean-up ideas**: files of 1 GB and more, nothing changed for 2 years, archives and disk images, previous Windows, Downloads, likely duplicate big files.
+  - **Selection**: `M`, Ctrl+click or Shift+click marks items; **Select all** marks the filter or idea matches, 200 at most (diskray's limit), and for duplicates only the extra copies.
+  - **Scan snapshots** saved per scanned root under `%LOCALAPPDATA%\LuminaPro\snapshots` so Change over time works across runs: one per day, the last six days.
+  - Mouse and keys: double-click opens a folder (zoom) or a file; right-click for Open / Show in folder / Copy path / selection / Recycle Bin; Enter zooms into the selected folder; Backspace or Alt+↑ goes up; Alt+←/→ back/forward; Esc clears the highlight.
+- A standalone demo (any OS): `cargo run -p spacemap --release --example explorer -- <folder>`.
 
 ### Changed
 
-- Turbo MFT and the Win32 scanner apply the same reparse-point rule: junctions, symlinks and other name surrogates are skipped, cloud folders are entered, and OneDrive placeholders, WOF-compressed (Compact OS) and deduplicated files are counted. Turbo MFT adds the allocation of the `WofCompressedData` stream to size on disk.
-- The Space explorer tree stores children in one flat array and shares file and folder names with the scan result instead of copying them, which lowers its memory overhead.
-
+- **Integration with Lumina**:
+  - Marked items in the Space explorer are Lumina's Analyze selection, mirrored both ways with the tables and the Disk map.
+  - Del, the sidebar's *Move to Recycle Bin…* and the context menu open Lumina's usual Recycle Bin review, which keeps its protected-path rules. Recycled items disappear from the map, the tables and the totals without a rescan.
+  - Likely duplicates are grouped by size only, without reading files; **Verify duplicates by hash** opens Lumina's File finder (Exact duplicates, full BLAKE3) on the scanned drive and starts it.
+  - View, colour, displayed size, tree and open state are stored in Lumina's SQLite preferences (new `space_explorer` column, added without breaking older databases).
+  - Snapshots follow Local Storage's *Record scan history* switch and retention setting, and *Clear scan history* deletes them.
+  - Theme colours and the byte format (e.g. `1.25 TB`) match the rest of Lumina.
+  - The Space explorer tree stores children in one flat array and shares file and folder names with the scan result instead of copying them, which lowers its memory overhead.
 - The Win32 scanners now measure real **size on disk** for NTFS-compressed, sparse and cloud placeholder files (`GetCompressedFileSizeW`) instead of always rounding the size to 4 KB clusters, and count **OneDrive online-only files** (cloud reparse tags) at their file size with nothing on disk. Directory reparse points (junctions, symlinks, mount points) are still never followed.
 - The non-Windows scanner paths use allocated blocks from `stat`.
 - The repository is now a Cargo workspace (`lumina-pro` + `crates/spacemap`); CI also runs the spacemap tests on Linux and macOS.
+
+### Fixed
+
+- Turbo MFT and the Win32 scanner now apply the same reparse-point rule: junctions, symlinks and other name surrogates are skipped, cloud folders are entered, and OneDrive placeholders, WOF-compressed (Compact OS) and deduplicated files are counted.
+- Turbo MFT now adds the allocation of the `WofCompressedData` stream to size on disk, so Compact OS files no longer look smaller on disk than in the Win32 scan.
+- The Space explorer sidebar scrolls, so the clean-up ideas, selection and snapshot controls stay reachable in small windows.
+
+### Known limitations
+
+- The Space explorer still builds its own tree from the scan result; only file and folder names are shared, so memory use is lower but not minimal.
+- For tiny files stored inside their MFT record, size on disk can differ between the Win32 scan and Turbo MFT.
+- ProjFS and other non-cloud reparse folders are skipped.
+- Items moved to the Recycle Bin cannot be restored from within Lumina.
+- *Restore defaults* in the Storage tab also resets the saved Space explorer settings.
+- Tested on Windows builds under Wine only, not yet on real Windows.
+
+> Note: the message of commit `a1eef1f` lost the text `$REPARSE_POINT` (the shell expanded it); it should read "Turbo MFT reads the `$REPARSE_POINT` tag".
 
 ## [0.2.0-beta.16] - 2026-12-15
 
