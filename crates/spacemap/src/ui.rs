@@ -54,13 +54,56 @@ pub enum ExplorerAction {
     Open(PathBuf),
     /// Show a file or folder in the file manager.
     Reveal(PathBuf),
+    /// The items marked for a batch action changed (the host mirrors them in its own selection).
+    Checked(Vec<PathBuf>),
+    /// Send these to the Recycle Bin. The host asks for confirmation first, then calls
+    /// [`SpaceExplorer::remove_paths`] with what was really moved.
+    Recycle(Vec<PathBuf>),
+    /// Confirm the likely duplicates by a full hash with the host's own finder.
+    VerifyDuplicates { min_bytes: u64 },
+    /// View, colour, displayed size or the tree panel changed: persist [`SpaceExplorer::settings`].
+    SettingsChanged,
 }
+
+/// Colours of the explorer's own chrome (the map colours themselves are fixed). Hosts pass their
+/// theme so the panels match the rest of the app.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Palette {
+    pub panel_bg: Color32,
+    pub muted: Color32,
+    pub accent: Color32,
+    pub active_bg: Color32,
+    pub hover_bg: Color32,
+    /// Outline and tick of items marked for a batch action.
+    pub check: Color32,
+    pub danger: Color32,
+}
+
+impl Default for Palette {
+    fn default() -> Self {
+        Self {
+            panel_bg: Color32::from_rgb(30, 32, 38),
+            muted: Color32::from_rgb(150, 154, 162),
+            accent: Color32::from_rgb(110, 160, 255),
+            active_bg: Color32::from_rgb(52, 64, 92),
+            hover_bg: Color32::from_rgb(42, 45, 53),
+            check: Color32::from_rgb(255, 184, 77),
+            danger: Color32::from_rgb(240, 120, 110),
+        }
+    }
+}
+
+/// Most items "Select all" puts in the selection at once (as diskray).
+pub const SELECT_ALL_MAX: usize = 200;
+
+type Checkable = Arc<dyn Fn(&std::path::Path) -> bool + Send + Sync>;
 
 struct IdeaEntry {
     kind: IdeaKind,
     items: usize,
     reclaim: (u64, u64),
     selection: Arc<Selection>,
+    to_select: Arc<Vec<NodeId>>,
 }
 
 enum Work {
@@ -100,6 +143,12 @@ pub struct SpaceExplorer {
     pub persist_snapshots: bool,
     /// Overrides [`snapshot::base_dir`].
     pub snapshot_base: Option<PathBuf>,
+    /// Snapshot retention in days (the host's history setting). `None`: the last six days kept.
+    pub snapshot_keep_days: Option<u32>,
+    /// Duplicates: list same-size files without reading them and let the host confirm them by
+    /// hash ([`ExplorerAction::VerifyDuplicates`]) instead of sampling files here.
+    pub verify_duplicates_externally: bool,
+    pub palette: Palette,
 
     view_root: NodeId,
     back: Vec<NodeId>,
@@ -141,6 +190,11 @@ pub struct SpaceExplorer {
     expanded: HashSet<NodeId>,
     context_node: Option<NodeId>,
     last_map: Option<(ERect, f32)>,
+
+    /// Items marked for a batch action (M, Ctrl+click), in marking order.
+    checked: Vec<NodeId>,
+    checkable: Option<Checkable>,
+    actions: Vec<ExplorerAction>,
 }
 
 impl Default for SpaceExplorer {
@@ -151,9 +205,6 @@ impl Default for SpaceExplorer {
 
 const SIDEBAR_W: f32 = 232.0;
 const TREE_W: f32 = 300.0;
-const PANEL_BG: Color32 = Color32::from_rgb(30, 32, 38);
-const MUTED: Color32 = Color32::from_rgb(150, 154, 162);
-const ACCENT: Color32 = Color32::from_rgb(110, 160, 255);
 
 fn c32(c: Rgb) -> Color32 {
     Color32::from_rgb(c[0], c[1], c[2])
@@ -169,6 +220,9 @@ impl SpaceExplorer {
             tree_panel_open: true,
             persist_snapshots: true,
             snapshot_base: None,
+            snapshot_keep_days: None,
+            verify_duplicates_externally: false,
+            palette: Palette::default(),
             view_root: ROOT,
             back: Vec::new(),
             forward: Vec::new(),
@@ -205,6 +259,9 @@ impl SpaceExplorer {
             expanded: HashSet::new(),
             context_node: None,
             last_map: None,
+            checked: Vec::new(),
+            checkable: None,
+            actions: Vec::new(),
         }
     }
 
@@ -259,36 +316,12 @@ impl SpaceExplorer {
         self.tx = Some(tx.clone());
         self.rx = Some(rx);
 
-        self.ideas_pending = true;
-        {
-            let tree = Arc::clone(&tree);
-            let tx = tx.clone();
-            let ctx = ctx.clone();
-            let _ = std::thread::Builder::new()
-                .name("spacemap-ideas".into())
-                .spawn(move || {
-                    let list = ideas::compute(
-                        &tree,
-                        SizeMode::Logical,
-                        tree.scanned_at(),
-                        &ideas::sample_hash,
-                    );
-                    let entries = list
-                        .into_iter()
-                        .map(|i| IdeaEntry {
-                            kind: i.kind,
-                            items: i.items(),
-                            reclaim: (i.reclaim_logical, i.reclaim_on_disk),
-                            selection: Arc::new(i.selection),
-                        })
-                        .collect();
-                    let _ = tx.send(Work::Ideas(entries));
-                    ctx.request_repaint();
-                });
-        }
+        self.checked.clear();
+        self.spawn_ideas(Arc::clone(&tree), ctx);
 
         let base = self.snapshot_base.clone().or_else(snapshot::base_dir);
         let persist = self.persist_snapshots;
+        let keep_days = self.snapshot_keep_days;
         self.diff_pending = base.is_some();
         if let Some(base) = base {
             let ctx = ctx.clone();
@@ -309,7 +342,7 @@ impl SpaceExplorer {
                         }
                     }
                     let status = if persist {
-                        match snapshot::save(&tree, &base) {
+                        match snapshot::save_with(&tree, &base, keep_days) {
                             Ok(_) => "This scan was saved for future comparisons.".to_owned(),
                             Err(e) => format!("Could not save this scan: {e}"),
                         }
@@ -330,6 +363,246 @@ impl SpaceExplorer {
                     ctx.request_repaint();
                 });
         }
+    }
+
+    fn spawn_ideas(&mut self, tree: Arc<SpaceTree>, ctx: &Context) {
+        let Some(tx) = self.tx.clone() else { return };
+        self.ideas_pending = true;
+        let external = self.verify_duplicates_externally;
+        let ctx = ctx.clone();
+        let _ = std::thread::Builder::new()
+            .name("spacemap-ideas".into())
+            .spawn(move || {
+                let hash: &dyn Fn(&std::path::Path, u64) -> Option<[u8; 32]> = if external {
+                    &ideas::same_size
+                } else {
+                    &ideas::sample_hash
+                };
+                let list = ideas::compute(&tree, SizeMode::Logical, tree.scanned_at(), hash);
+                let entries = list
+                    .into_iter()
+                    .map(|i| IdeaEntry {
+                        kind: i.kind,
+                        items: i.items(),
+                        reclaim: (i.reclaim_logical, i.reclaim_on_disk),
+                        to_select: Arc::new(i.to_select),
+                        selection: Arc::new(i.selection),
+                    })
+                    .collect();
+                let _ = tx.send(Work::Ideas(entries));
+                ctx.request_repaint();
+            });
+    }
+
+    // ------------------------------------------------------------ host integration
+
+    /// Only paths this accepts can be marked or sent to the Recycle Bin (the host's safety rules).
+    pub fn set_checkable(&mut self, f: impl Fn(&std::path::Path) -> bool + Send + Sync + 'static) {
+        self.checked.clear();
+        self.checkable = Some(Arc::new(f));
+    }
+
+    fn can_check(&self, tree: &SpaceTree, id: NodeId) -> bool {
+        id != ROOT && self.checkable.as_ref().is_none_or(|f| f(&tree.path(id)))
+    }
+
+    /// Folder shown in the views.
+    pub fn view_root_path(&self) -> Option<PathBuf> {
+        self.tree.as_ref().map(|t| t.path(self.view_root))
+    }
+
+    /// Item last clicked (focused), if any.
+    pub fn focused_path(&self) -> Option<PathBuf> {
+        let (t, id) = (self.tree.as_ref()?, self.selected?);
+        Some(t.path(id))
+    }
+
+    pub fn checked_count(&self) -> usize {
+        self.checked.len()
+    }
+
+    pub fn checked_paths(&self) -> Vec<PathBuf> {
+        self.tree
+            .as_ref()
+            .map(|t| self.checked.iter().map(|id| t.path(*id)).collect())
+            .unwrap_or_default()
+    }
+
+    /// Mirrors the host's selection (no [`ExplorerAction::Checked`] is sent back).
+    pub fn set_checked_paths(&mut self, paths: &[PathBuf]) {
+        let Some(tree) = self.tree.clone() else {
+            return;
+        };
+        self.checked = paths.iter().filter_map(|p| tree.find_path(p)).collect();
+        self.checked.dedup();
+    }
+
+    fn checked_changed(&mut self) {
+        let paths = self.checked_paths();
+        self.actions.push(ExplorerAction::Checked(paths));
+    }
+
+    /// Marks or unmarks one item (M, Ctrl+click, Shift+click).
+    pub fn toggle_checked(&mut self, id: NodeId) {
+        let Some(tree) = self.tree.clone() else {
+            return;
+        };
+        if let Some(i) = self.checked.iter().position(|c| *c == id) {
+            self.checked.remove(i);
+        } else if self.can_check(&tree, id) {
+            self.checked.push(id);
+        } else {
+            return;
+        }
+        self.checked_changed();
+    }
+
+    pub fn clear_checked(&mut self) {
+        if !self.checked.is_empty() {
+            self.checked.clear();
+            self.checked_changed();
+        }
+    }
+
+    /// "Select all": marks what the filter or the clean-up idea lights up, at most
+    /// [`SELECT_ALL_MAX`] items; for duplicates only the extra copies. Returns how many were added.
+    pub fn check_all_matches(&mut self) -> usize {
+        let Some(tree) = self.tree.clone() else {
+            return 0;
+        };
+        let from_idea = self
+            .active_idea
+            .and_then(|k| self.ideas.iter().find(|i| i.kind == k))
+            .map(|i| Arc::clone(&i.to_select));
+        let candidates: Vec<NodeId> = match (from_idea, &self.selection) {
+            (Some(list), _) => list.to_vec(),
+            (None, Some(sel)) => sel.items.clone(),
+            (None, None) => return 0,
+        };
+        let mut added = 0;
+        for id in candidates {
+            if self.checked.len() >= SELECT_ALL_MAX {
+                break;
+            }
+            if !self.checked.contains(&id) && self.can_check(&tree, id) {
+                self.checked.push(id);
+                added += 1;
+            }
+        }
+        if added > 0 {
+            self.checked_changed();
+        }
+        added
+    }
+
+    /// Bytes of the marked items (an item inside a marked folder is not counted twice).
+    pub fn checked_bytes(&self) -> u64 {
+        let Some(tree) = &self.tree else { return 0 };
+        self.checked
+            .iter()
+            .filter(|id| {
+                !tree
+                    .ancestors(**id)
+                    .skip(1)
+                    .any(|a| self.checked.contains(&a))
+            })
+            .map(|id| tree.node(*id).bytes(self.size_mode))
+            .sum()
+    }
+
+    fn request_recycle(&mut self, ids: Vec<NodeId>) {
+        let Some(tree) = self.tree.clone() else {
+            return;
+        };
+        let paths: Vec<PathBuf> = ids
+            .into_iter()
+            .filter(|id| self.can_check(&tree, *id))
+            .map(|id| tree.path(id))
+            .collect();
+        if !paths.is_empty() {
+            self.actions.push(ExplorerAction::Recycle(paths));
+        }
+    }
+
+    /// Takes deleted or moved items out of the map without a rescan. Returns how many were found.
+    pub fn remove_paths(&mut self, paths: &[PathBuf], ctx: &Context) -> usize {
+        let Some(arc) = self.tree.as_mut() else {
+            return 0;
+        };
+        let t = Arc::make_mut(arc);
+        let n = paths.iter().filter(|p| t.remove_path(p)).count();
+        if n == 0 {
+            return 0;
+        }
+        let tree = Arc::clone(arc);
+        while !tree.contains(self.view_root) {
+            self.view_root = tree.node(self.view_root).parent;
+        }
+        self.back.retain(|id| tree.contains(*id));
+        self.forward.retain(|id| tree.contains(*id));
+        self.checked.retain(|id| tree.contains(*id));
+        if self.selected.is_some_and(|id| !tree.contains(id)) {
+            self.selected = None;
+        }
+        self.hovered = None;
+        self.tree_hover = None;
+        self.context_node = None;
+        self.map_key = None;
+        self.seg_key = None;
+        self.tex_key = None;
+        if self.active_idea.is_some() {
+            self.clear_selection();
+            self.query_text.clear();
+        } else if !self.query_text.trim().is_empty() {
+            self.apply_query();
+        }
+        self.spawn_ideas(tree, ctx);
+        n
+    }
+
+    /// View settings as a short text the host stores with its own preferences.
+    pub fn settings(&self) -> String {
+        let view = match self.view {
+            ViewKind::Map => "map",
+            ViewKind::Rings => "rings",
+            ViewKind::Bands => "bands",
+        };
+        let color = match self.color {
+            ColorMode::Folder => "folder",
+            ColorMode::Age => "age",
+            ColorMode::Change => "change",
+        };
+        let size = match self.size_mode {
+            SizeMode::Logical => "file",
+            SizeMode::OnDisk => "disk",
+        };
+        format!(
+            "view={view};color={color};size={size};tree={}",
+            u8::from(self.tree_panel_open)
+        )
+    }
+
+    /// Restores [`Self::settings`]; unknown or damaged parts are ignored.
+    pub fn apply_settings(&mut self, text: &str) {
+        for part in text.split(';') {
+            let Some((k, v)) = part.split_once('=') else {
+                continue;
+            };
+            match (k.trim(), v.trim()) {
+                ("view", "map") => self.view = ViewKind::Map,
+                ("view", "rings") => self.view = ViewKind::Rings,
+                ("view", "bands") => self.view = ViewKind::Bands,
+                ("color", "folder") => self.color = ColorMode::Folder,
+                ("color", "age") => self.color = ColorMode::Age,
+                ("color", "change") => self.color = ColorMode::Change,
+                ("size", "file") => self.size_mode = SizeMode::Logical,
+                ("size", "disk") => self.size_mode = SizeMode::OnDisk,
+                ("tree", "0") => self.tree_panel_open = false,
+                ("tree", "1") => self.tree_panel_open = true,
+                _ => {}
+            }
+        }
+        self.on_size_mode_changed();
     }
 
     fn poll(&mut self) {
@@ -537,12 +810,14 @@ impl SpaceExplorer {
 
     // ------------------------------------------------------------ main entry
 
-    pub fn show(&mut self, ui: &mut Ui) -> Option<ExplorerAction> {
+    /// Draws the explorer. Returns what the host should do (open, recycle, persist settings…).
+    pub fn show(&mut self, ui: &mut Ui) -> Vec<ExplorerAction> {
         self.poll();
         let Some(tree) = self.tree.clone() else {
             ui.label("Scan a drive or folder to explore its space.");
-            return None;
+            return std::mem::take(&mut self.actions);
         };
+        let settings_before = self.settings();
         if let Some(t) = self.query_dirty_at {
             if t.elapsed() >= Duration::from_millis(220) {
                 self.apply_query();
@@ -627,7 +902,13 @@ impl SpaceExplorer {
         self.status_bar(&mut child, &tree);
 
         ui.allocate_rect(avail, Sense::hover());
-        action
+        if let Some(a) = action {
+            self.actions.push(a);
+        }
+        if self.settings() != settings_before {
+            self.actions.push(ExplorerAction::SettingsChanged);
+        }
+        std::mem::take(&mut self.actions)
     }
 
     fn keyboard(&mut self, ui: &mut Ui) {
@@ -640,6 +921,13 @@ impl SpaceExplorer {
                 i.modifiers.alt && i.key_pressed(egui::Key::ArrowLeft),
                 i.modifiers.alt && i.key_pressed(egui::Key::ArrowRight),
                 i.key_pressed(egui::Key::Escape),
+            )
+        });
+        let (mark, delete, enter) = ui.input(|i| {
+            (
+                i.key_pressed(egui::Key::M) && !i.modifiers.any(),
+                i.key_pressed(egui::Key::Delete),
+                i.key_pressed(egui::Key::Enter),
             )
         });
         if find {
@@ -660,6 +948,26 @@ impl SpaceExplorer {
         if esc && self.selection.is_some() {
             self.clear_selection();
             self.query_text.clear();
+        }
+        if mark {
+            if let Some(id) = self.selected {
+                self.toggle_checked(id);
+            }
+        }
+        if delete {
+            // Del acts on the whole selection when the focused item is part of it (or none is).
+            let ids = match self.selected {
+                Some(id) if !self.checked.contains(&id) => vec![id],
+                _ => self.checked.clone(),
+            };
+            self.request_recycle(ids);
+        }
+        if enter {
+            if let Some(id) = self.selected {
+                if self.tree.as_ref().is_some_and(|t| t.node(id).is_dir) {
+                    self.navigate(id);
+                }
+            }
         }
     }
 
@@ -684,7 +992,7 @@ impl SpaceExplorer {
             let mut nav = None;
             for (i, id) in chain.iter().enumerate() {
                 if i > 0 {
-                    ui.label(RichText::new("›").color(MUTED));
+                    ui.label(RichText::new("›").color(self.palette.muted));
                 }
                 let name = if *id == ROOT { tree.root_path().to_string_lossy().into_owned() } else { tree.node(*id).name.to_string() };
                 let last = i + 1 == chain.len();
@@ -698,7 +1006,7 @@ impl SpaceExplorer {
                 self.forward.clear();
                 self.view_root = id;
             }
-            ui.label(RichText::new(format::bytes(tree.node(self.view_root).bytes(self.size_mode))).color(MUTED));
+            ui.label(RichText::new(format::bytes(tree.node(self.view_root).bytes(self.size_mode))).color(self.palette.muted));
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.menu_button("⚙", |ui| {
@@ -775,6 +1083,13 @@ impl SpaceExplorer {
                     ))
                     .strong(),
                 );
+                if ui
+                    .button("Select all")
+                    .on_hover_text("Add the matches to the selection (200 at most; for duplicates, the extra copies only)")
+                    .clicked()
+                {
+                    self.check_all_matches();
+                }
                 if ui.button("×").on_hover_text("Clear (Esc)").clicked() {
                     self.clear_selection();
                     self.query_text.clear();
@@ -799,7 +1114,7 @@ impl SpaceExplorer {
                 tree.scan_ms() as f64 / 1000.0,
                 self.size_mode.label().to_lowercase()
             ))
-            .color(MUTED)
+            .color(self.palette.muted)
             .small(),
         );
     }
@@ -809,7 +1124,7 @@ impl SpaceExplorer {
     fn sidebar(&mut self, ui: &mut Ui, tree: &SpaceTree) {
         let rect = ui.max_rect();
         ui.painter()
-            .rect_filled(rect, Rounding::same(6.0), PANEL_BG);
+            .rect_filled(rect, Rounding::same(6.0), self.palette.panel_bg);
         let inner = rect.shrink(8.0);
         let mut ui = ui.new_child(
             UiBuilder::new()
@@ -819,12 +1134,36 @@ impl SpaceExplorer {
         let ui = &mut ui;
         ScrollArea::vertical().id_salt("spacemap-sidebar-scroll").show(ui, |ui| {
             ui.set_width(inner.width());
+            if !self.checked.is_empty() {
+                ui.label(RichText::new("Selection").strong());
+                ui.label(
+                    RichText::new(format!(
+                        "{} items · {}",
+                        format::count(self.checked.len() as u64),
+                        format::bytes(self.checked_bytes())
+                    ))
+                    .color(self.palette.check),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .button("Move to Recycle Bin…")
+                        .on_hover_text("Del · asks for confirmation first")
+                        .clicked()
+                    {
+                        self.request_recycle(self.checked.clone());
+                    }
+                    if ui.button("Clear").clicked() {
+                        self.clear_checked();
+                    }
+                });
+                ui.add_space(10.0);
+            }
             ui.label(RichText::new("Clean-up ideas").strong());
             ui.add_space(2.0);
             if self.ideas_pending {
                 ui.horizontal(|ui| {
                     ui.add(egui::Spinner::new());
-                    ui.label(RichText::new("Looking for ideas…").color(MUTED));
+                    ui.label(RichText::new("Looking for ideas…").color(self.palette.muted));
                 });
             }
             let mut toggle = None;
@@ -839,16 +1178,21 @@ impl SpaceExplorer {
                 let active = self.active_idea == Some(idea.kind);
                 let (r, resp) = ui.allocate_exact_size(Vec2::new(inner.width(), 34.0), Sense::click());
                 let bg = if active {
-                    Color32::from_rgb(52, 64, 92)
+                    self.palette.active_bg
                 } else if resp.hovered() {
-                    Color32::from_rgb(42, 45, 53)
+                    self.palette.hover_bg
                 } else {
                     Color32::TRANSPARENT
                 };
                 ui.painter().rect_filled(r, Rounding::same(4.0), bg);
                 let size_txt = format::bytes(bytes);
                 let font = FontId::proportional(13.0);
-                let title = fit_text(ui, idea.kind.title(), &font, r.width() - text_width(ui, &size_txt, &font) - 20.0).unwrap_or_default();
+                let title_text = if idea.kind == IdeaKind::Duplicates && self.verify_duplicates_externally {
+                    "Likely duplicates"
+                } else {
+                    idea.kind.title()
+                };
+                let title = fit_text(ui, title_text, &font, r.width() - text_width(ui, &size_txt, &font) - 20.0).unwrap_or_default();
                 let p = ui.painter();
                 p.text(r.left_top() + Vec2::new(6.0, 3.0), Align2::LEFT_TOP, title, font, Color32::from_gray(225));
                 p.text(r.right_top() + Vec2::new(-6.0, 3.0), Align2::RIGHT_TOP, size_txt, FontId::proportional(13.0), Color32::from_gray(225));
@@ -857,9 +1201,10 @@ impl SpaceExplorer {
                     Align2::LEFT_TOP,
                     format!("{} items", format::count(idea.items as u64)),
                     FontId::proportional(11.0),
-                    MUTED,
+                    self.palette.muted,
                 );
                 let tip = match idea.kind {
+                    IdeaKind::Duplicates if self.verify_duplicates_externally => "Big files of exactly the same size: likely copies. Verify by hash confirms them.",
                     IdeaKind::Duplicates => "Same size and same content (first and last MiB compared). The size is what removing all but one copy frees.",
                     IdeaKind::Sleeping => "Files not modified for two years or more.",
                     IdeaKind::PreviousWindows => "Windows.old and upgrade leftovers. Remove them with Disk Cleanup.",
@@ -870,10 +1215,21 @@ impl SpaceExplorer {
                 }
             }
             if !self.ideas_pending && self.ideas.iter().all(|i| i.items == 0) {
-                ui.label(RichText::new("Nothing stands out here.").color(MUTED));
+                ui.label(RichText::new("Nothing stands out here.").color(self.palette.muted));
             }
             if let Some(k) = toggle {
                 self.toggle_idea(k);
+            }
+            if self.verify_duplicates_externally
+                && self.ideas.iter().any(|i| i.kind == IdeaKind::Duplicates && i.items > 0)
+                && ui
+                    .button("Verify duplicates by hash")
+                    .on_hover_text("Opens the File finder: same size, sampled hash, then a full hash")
+                    .clicked()
+            {
+                self.actions.push(ExplorerAction::VerifyDuplicates {
+                    min_bytes: ideas::DUPLICATE_MIN,
+                });
             }
 
             ui.add_space(12.0);
@@ -881,11 +1237,11 @@ impl SpaceExplorer {
             if self.diff_pending {
                 ui.horizontal(|ui| {
                     ui.add(egui::Spinner::new());
-                    ui.label(RichText::new("Comparing with the last scan…").color(MUTED));
+                    ui.label(RichText::new("Comparing with the last scan…").color(self.palette.muted));
                 });
             }
             if self.snapshots.is_empty() && !self.diff_pending {
-                ui.label(RichText::new("No earlier scan of this folder yet. Scan it again later to see what is new or grew.").color(MUTED).small());
+                ui.label(RichText::new("No earlier scan of this folder yet. Scan it again later to see what is new or grew.").color(self.palette.muted).small());
             } else if !self.snapshots.is_empty() {
                 let now = tree.scanned_at();
                 let label = |ts: u64| format!("{} ({} ago)", format::date(ts), format::age(now.saturating_sub(ts)));
@@ -912,7 +1268,7 @@ impl SpaceExplorer {
                 }
             }
             if !self.snapshot_status.is_empty() {
-                ui.label(RichText::new(&self.snapshot_status).color(MUTED).small());
+                ui.label(RichText::new(&self.snapshot_status).color(self.palette.muted).small());
             }
 
             ui.add_space(12.0);
@@ -1206,7 +1562,22 @@ impl SpaceExplorer {
             }
         }
         if let Some(sel) = self.selected.and_then(|n| self.node_rect_px(n)) {
-            painter.rect_stroke(to_pt(sel), Rounding::ZERO, Stroke::new(2.0_f32, ACCENT));
+            painter.rect_stroke(
+                to_pt(sel),
+                Rounding::ZERO,
+                Stroke::new(2.0_f32, self.palette.accent),
+            );
+        }
+        for c in &self.checked {
+            if let Some(r) = self.node_rect_px(*c) {
+                let r = to_pt(r);
+                painter.rect_filled(r, Rounding::ZERO, self.palette.check.gamma_multiply(0.18));
+                painter.rect_stroke(
+                    r.shrink(1.0),
+                    Rounding::ZERO,
+                    Stroke::new(2.0_f32, self.palette.check),
+                );
+            }
         }
 
         if let (Some(n), Some(_)) = (hit_node, pointer) {
@@ -1225,6 +1596,8 @@ impl SpaceExplorer {
                 } else {
                     action = Some(ExplorerAction::Open(tree.path(n)));
                 }
+            } else if resp.clicked() && marks_on_click(&resp) {
+                self.toggle_checked(header_click.unwrap_or(n));
             } else if resp.clicked() {
                 if let Some(id) = header_click {
                     self.navigate(id);
@@ -1305,6 +1678,45 @@ impl SpaceExplorer {
                     .copy_text(tree.path(n).to_string_lossy().into_owned());
                 ui.close_menu();
             }
+            ui.separator();
+            let can = self.can_check(tree, n);
+            let marked = self.checked.contains(&n);
+            let label = if marked {
+                "Remove from selection (M)"
+            } else {
+                "Add to selection (M)"
+            };
+            if ui
+                .add_enabled(can || marked, egui::Button::new(label))
+                .clicked()
+            {
+                self.toggle_checked(n);
+                ui.close_menu();
+            }
+            let recycle_label = if marked && self.checked.len() > 1 {
+                format!(
+                    "Move {} selected items to Recycle Bin… (Del)",
+                    self.checked.len()
+                )
+            } else {
+                "Move to Recycle Bin… (Del)".to_owned()
+            };
+            if ui
+                .add_enabled(
+                    can,
+                    egui::Button::new(RichText::new(recycle_label).color(self.palette.danger)),
+                )
+                .on_disabled_hover_text("Protected system location")
+                .clicked()
+            {
+                let ids = if marked {
+                    self.checked.clone()
+                } else {
+                    vec![n]
+                };
+                self.request_recycle(ids);
+                ui.close_menu();
+            }
         });
         action
     }
@@ -1350,7 +1762,7 @@ impl SpaceExplorer {
         }
         ui.label(
             RichText::new("Double-click: open · Click: select · Right-click: more · Backspace: up")
-                .color(MUTED)
+                .color(self.palette.muted)
                 .small(),
         );
     }
@@ -1540,7 +1952,14 @@ impl SpaceExplorer {
                 }
             }
             if Some(s.node) == self.selected {
-                painter.rect_stroke(r, Rounding::ZERO, Stroke::new(2.0_f32, ACCENT));
+                painter.rect_stroke(r, Rounding::ZERO, Stroke::new(2.0_f32, self.palette.accent));
+            }
+            if self.checked.contains(&s.node) {
+                painter.rect_stroke(
+                    r.shrink(1.0),
+                    Rounding::ZERO,
+                    Stroke::new(2.0_f32, self.palette.check),
+                );
             }
         }
         self.segment_interaction(resp, tree, hit, Pos2::new(f32::NAN, f32::NAN), 0.0)
@@ -1566,6 +1985,8 @@ impl SpaceExplorer {
                 } else {
                     action = Some(ExplorerAction::Open(tree.path(s.node)));
                 }
+            } else if resp.clicked() && marks_on_click(&resp) {
+                self.toggle_checked(s.node);
             } else if resp.clicked() {
                 self.select_node(s.node);
             }
@@ -1707,7 +2128,7 @@ impl SpaceExplorer {
 
     fn tree_panel(&mut self, ui: &mut Ui, tree: &SpaceTree, rect: ERect) -> Option<ExplorerAction> {
         ui.painter()
-            .rect_filled(rect, Rounding::same(6.0), PANEL_BG);
+            .rect_filled(rect, Rounding::same(6.0), self.palette.panel_bg);
         if !self.tree_panel_open {
             let r = ERect::from_min_size(rect.min + Vec2::new(2.0, 4.0), Vec2::new(22.0, 22.0));
             if ui
@@ -1767,7 +2188,7 @@ impl SpaceExplorer {
                 while let Some((id, depth)) = stack.pop() {
                     rows += 1;
                     if rows > 4000 {
-                        ui.label(RichText::new("… more rows hidden").color(MUTED));
+                        ui.label(RichText::new("… more rows hidden").color(self.palette.muted));
                         break;
                     }
                     let resp = self.tree_row(ui, tree, id, depth, width, false, false);
@@ -1784,6 +2205,8 @@ impl SpaceExplorer {
                         } else {
                             action = Some(ExplorerAction::Open(tree.path(id)));
                         }
+                    } else if resp.clicked() && marks_on_click(&resp) {
+                        self.toggle_checked(id);
                     } else if resp.clicked() {
                         self.selected = Some(id);
                         if tree.node(id).is_dir && !self.expanded.remove(&id) {
@@ -1826,9 +2249,23 @@ impl SpaceExplorer {
         let lit = !self.faded(id);
         let hl = self.hovered.is_some_and(|h| h == id) || resp.hovered();
         if self.selected == Some(id) || current {
-            p.rect_filled(r, Rounding::same(3.0), Color32::from_rgb(52, 64, 92));
+            p.rect_filled(r, Rounding::same(3.0), self.palette.active_bg);
         } else if hl {
-            p.rect_filled(r, Rounding::same(3.0), Color32::from_rgb(44, 47, 56));
+            p.rect_filled(r, Rounding::same(3.0), self.palette.hover_bg);
+        }
+        if self.checked.contains(&id) {
+            p.rect_filled(
+                r,
+                Rounding::same(3.0),
+                self.palette.check.gamma_multiply(0.16),
+            );
+            p.text(
+                Pos2::new(r.min.x + 1.0, r.center().y),
+                Align2::LEFT_CENTER,
+                "✔",
+                FontId::proportional(10.0),
+                self.palette.check,
+            );
         }
         let text_col = if lit {
             Color32::from_gray(225)
@@ -1852,7 +2289,11 @@ impl SpaceExplorer {
                     Pos2::new(x + 1.0, cy + 4.0),
                 ]
             };
-            p.add(egui::Shape::convex_polygon(tri, MUTED, Stroke::NONE));
+            p.add(egui::Shape::convex_polygon(
+                tri,
+                self.palette.muted,
+                Stroke::NONE,
+            ));
         }
         let bytes = node.bytes(self.size_mode);
         let parent_bytes = if node.parent == NO_PARENT {
@@ -1900,7 +2341,11 @@ impl SpaceExplorer {
             node.name.to_string()
         };
         if let Some(fit) = fit_text(ui, &name, &font, bar.min.x - name_x - 6.0) {
-            let col = if pinned && !current { ACCENT } else { text_col };
+            let col = if pinned && !current {
+                self.palette.accent
+            } else {
+                text_col
+            };
             p.text(
                 Pos2::new(name_x, r.center().y),
                 Align2::LEFT_CENTER,
@@ -1911,6 +2356,11 @@ impl SpaceExplorer {
         }
         resp
     }
+}
+
+/// Ctrl+click (Cmd on macOS) or Shift+click marks an item instead of focusing it.
+fn marks_on_click(resp: &egui::Response) -> bool {
+    resp.ctx.input(|i| i.modifiers.command || i.modifiers.shift)
 }
 
 fn tile_is_faded(ex: &SpaceExplorer, t: &map::Tile) -> bool {
@@ -2062,6 +2512,137 @@ mod tests {
         ex.set_hovered(Some(games));
         frame(&ctx, &mut ex, None);
         assert_eq!(ex.hovered, Some(games));
+    }
+
+    fn ready(ctx: &Context, ex: &mut SpaceExplorer, tree: Arc<SpaceTree>) {
+        frame(ctx, ex, Some(tree));
+        for _ in 0..400 {
+            frame(ctx, ex, None);
+            if ex.ideas_ready() && ex.diff_ready() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("background work did not finish");
+    }
+
+    fn quiet_explorer(tag: &str) -> SpaceExplorer {
+        let mut ex = SpaceExplorer::new();
+        ex.persist_snapshots = false;
+        ex.snapshot_base =
+            Some(std::env::temp_dir().join(format!("spacemap-ui-{tag}-{}", std::process::id())));
+        ex
+    }
+
+    #[test]
+    fn marking_select_all_and_recycle_follow_the_host_rules() {
+        let ctx = Context::default();
+        let mut ex = quiet_explorer("mark");
+        // The host protects Photos (think C:\Windows): it can be seen but not marked.
+        ex.set_checkable(|p| !p.to_string_lossy().contains("Photos"));
+        let tree = Arc::new(sample());
+        ready(&ctx, &mut ex, Arc::clone(&tree));
+        let big = tree.find_rel("Games/Steam/big.pak").unwrap();
+        let photo = tree.find_rel("Photos/a.jpg").unwrap();
+
+        ex.toggle_checked(big);
+        ex.toggle_checked(photo); // refused
+        assert_eq!(ex.checked_count(), 1);
+        assert_eq!(
+            ex.actions.pop(),
+            Some(ExplorerAction::Checked(vec![tree.path(big)]))
+        );
+        assert!(ex.actions.is_empty(), "a refused mark sends nothing");
+        assert_eq!(ex.checked_bytes(), 900);
+
+        // Select all takes the filter's matches the host allows.
+        ex.clear_checked();
+        ex.set_query(">20B");
+        let added = ex.check_all_matches();
+        let names: Vec<String> = ex
+            .checked_paths()
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(added, names.len());
+        assert!(names.contains(&"Steam".to_owned()) || names.contains(&"big.pak".to_owned()));
+        assert!(!names.iter().any(|n| n == "a.jpg" || n == "Photos"));
+
+        // Del asks the host to recycle the selection; nothing is removed until the host says so.
+        ex.actions.clear();
+        ex.request_recycle(ex.checked.clone());
+        let Some(ExplorerAction::Recycle(paths)) = ex.actions.pop() else {
+            panic!("no recycle request")
+        };
+        assert_eq!(paths.len(), added);
+        assert_eq!(ex.tree().unwrap().root().size, 1300);
+
+        // The host moved them: they leave the map, totals and the selection without a rescan.
+        let moved = ex.remove_paths(&paths, &ctx);
+        assert_eq!(moved, paths.len());
+        let t = ex.tree().unwrap();
+        assert!(t.root().size < 1300);
+        assert_eq!(ex.checked_count(), 0);
+        assert!(
+            !ex.ideas_ready(),
+            "ideas are recomputed for the smaller tree"
+        );
+        frame(&ctx, &mut ex, None);
+        assert_eq!(ex.remove_paths(&paths, &ctx), 0, "already gone");
+    }
+
+    #[test]
+    fn host_selection_mirrors_without_echo_and_settings_round_trip() {
+        let ctx = Context::default();
+        let mut ex = quiet_explorer("mirror");
+        let tree = Arc::new(sample());
+        ready(&ctx, &mut ex, Arc::clone(&tree));
+        let notes = tree.path(tree.find_rel("notes.txt").unwrap());
+        ex.set_checked_paths(&[notes.clone(), PathBuf::from("/elsewhere/x")]);
+        assert_eq!(ex.checked_paths(), vec![notes]);
+        assert!(ex.actions.is_empty());
+
+        ex.view = ViewKind::Rings;
+        ex.color = ColorMode::Age;
+        ex.size_mode = SizeMode::OnDisk;
+        ex.tree_panel_open = false;
+        let saved = ex.settings();
+        let mut other = SpaceExplorer::new();
+        other.apply_settings(&saved);
+        assert_eq!(other.settings(), saved);
+        assert_eq!(other.view, ViewKind::Rings);
+        other.apply_settings("view=nonsense;garbage;color=change");
+        assert_eq!(other.view, ViewKind::Rings);
+        assert_eq!(other.color, ColorMode::Change);
+
+        // A frame where nothing changes asks the host for nothing.
+        let input = egui::RawInput {
+            screen_rect: Some(ERect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            ..Default::default()
+        };
+        let mut got = vec![ExplorerAction::SettingsChanged];
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| got = ex.show(ui));
+        });
+        assert!(got.is_empty(), "{got:?}");
+    }
+
+    #[test]
+    fn external_duplicate_check_reads_no_files_and_offers_verification() {
+        let ctx = Context::default();
+        let mut ex = quiet_explorer("dups");
+        ex.verify_duplicates_externally = true;
+        let mut b = crate::tree::SpaceTreeBuilder::new("/nowhere", "N").scanned_at(1_000);
+        b.add_file(ROOT, "a.mkv", 64 << 20, 64 << 20, 10);
+        b.add_file(ROOT, "b.mkv", 64 << 20, 64 << 20, 20);
+        ready(&ctx, &mut ex, Arc::new(b.finish()));
+        let dup = ex
+            .ideas
+            .iter()
+            .find(|i| i.kind == IdeaKind::Duplicates)
+            .unwrap();
+        assert_eq!(dup.items, 2, "same size is enough for a likely copy");
+        assert_eq!(dup.to_select.len(), 1, "the older file is the original");
     }
 
     #[test]
