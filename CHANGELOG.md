@@ -20,7 +20,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - **Clean-up ideas**: files of 1 GB and more, nothing changed for 2 years, archives and disk images, previous Windows, Downloads, duplicate big files (same size + BLAKE3 of first/last MiB).
   - **Scan snapshots** saved per scanned root under `%LOCALAPPDATA%\LuminaPro\snapshots` (last 12 kept) so Change over time works across runs.
 
+- **Space explorer integration with Lumina**:
+  - Marked items (`M`, Ctrl/Shift+click, **Select all** with diskray's limit of 200) are Lumina's Analyze selection; Del, the sidebar and the context menu send them to Lumina's Recycle Bin review, which keeps its protected-path rules. Recycled items disappear from the map, the tables and the totals without a rescan.
+  - Duplicate big files are listed by size only ("Likely duplicates"); **Verify duplicates by hash** opens Lumina's File finder with Exact duplicates.
+  - View, colour, displayed size, tree and open state are stored in Lumina's SQLite preferences. Snapshots follow *Record scan history*, the retention setting and *Clear scan history*, keep one per day and at most six.
+  - Theme colours and the byte format match the rest of Lumina.
+
 ### Changed
+
+- Turbo MFT and the Win32 scanner apply the same reparse-point rule: junctions, symlinks and other name surrogates are skipped, cloud folders are entered, and OneDrive placeholders, WOF-compressed (Compact OS) and deduplicated files are counted. Turbo MFT adds the allocation of the `WofCompressedData` stream to size on disk.
+- The Space explorer tree stores children in one flat array and shares file and folder names with the scan result instead of copying them, which lowers its memory overhead.
 
 - The Win32 scanners now measure real **size on disk** for NTFS-compressed, sparse and cloud placeholder files (`GetCompressedFileSizeW`) instead of always rounding the size to 4 KB clusters, and count **OneDrive online-only files** (cloud reparse tags) at their file size with nothing on disk. Directory reparse points (junctions, symlinks, mount points) are still never followed.
 - The non-Windows scanner paths use allocated blocks from `stat`.

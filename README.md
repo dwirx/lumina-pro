@@ -156,9 +156,13 @@ The default Analyze view after a scan. Everything except the drawing lives in [`
 | **Tree** | Collapsible, follows the map; the parents of what is shown stay pinned at the top (click to go back up). |
 | **Filter** | `steam` (name or a folder above it), `*.mp4\|*.mkv` (globs, `\|` = or), `>1GB` / `<10MB`, `>2y` / `<30d` (`h d w m y`; lowercase `m` = months, `M` = MB), `-tmp` to exclude. Terms are combined with AND. |
 | **Clean-up ideas** | Files ≥ 1 GB, nothing changed for 2 years, archives & disk images, previous Windows, Downloads, duplicate big files. Clicking one lights it up and fades the rest. |
-| **Snapshots** | Each scan is saved to `%LOCALAPPDATA%\LuminaPro\snapshots\<root>\<time>.snap` (folders + files ≥ 1 MiB, last 12 kept); the default baseline is the newest scan at least a day older. |
+| **Snapshots** | Each scan is saved to `%LOCALAPPDATA%\LuminaPro\snapshots\<root>\<time>.snap` (folders + files ≥ 1 MiB): one per day, the last six days, and nothing older than Local Storage's retention. Snapshots follow Local Storage's *Record scan history* switch, and *Clear scan history* deletes them. The default baseline is the newest scan at least a day older. |
+| **Selection** | `M`, Ctrl+click or Shift+click marks items (outlined in the map, ✔ in the tree). **Select all** marks the filter or idea matches, 200 at most; for duplicates only the extra copies. The marks are Lumina's Analyze selection, shared with the tables and the Disk map. |
+| **Recycle Bin** | Del, the sidebar's *Move to Recycle Bin…* or the context menu opens Lumina's usual review (*Review Recycle Bin move* → *Move to Recycle Bin*). Protected Windows paths are refused, and moved items leave the map, the tables and the totals without a rescan. |
+| **Duplicates** | The idea lists *likely* duplicates by size without reading files; **Verify duplicates by hash** opens Lumina's File finder (Exact duplicates, full BLAKE3) on the scanned drive. |
+| **Look & settings** | Uses Lumina's theme colours and byte format (e.g. `1.25 TB`). View, colour, displayed size, tree and whether the explorer is open are saved in Lumina's preferences. |
 
-Mouse & keys: click selects, double-click opens a folder (zoom) or a file, right-click for Open / Show in folder / Copy path, Backspace or Alt+↑ goes up, Alt+←/→ back/forward, Ctrl+F search, Esc clears the highlight.
+Mouse & keys: click selects, double-click opens a folder (zoom) or a file, right-click for Open / Show in folder / Copy path / selection / Recycle Bin, `M` marks, Del reviews the Recycle Bin move, Enter zooms into the selected folder, Backspace or Alt+↑ goes up, Alt+←/→ back/forward, Ctrl+F search, Esc clears the highlight.
 
 A standalone demo (any OS) scans a folder: `cargo run -p spacemap --release --example explorer -- <folder>`.
 
