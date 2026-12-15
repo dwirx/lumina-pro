@@ -40,7 +40,7 @@ pub fn scan_path(root: &Path, cancel: Option<&AtomicBool>) -> std::io::Result<Sp
                 continue;
             }
             if m.is_dir() {
-                let child = b.add_dir(id, &name, 0);
+                let child = b.add_dir(id, name.as_str(), 0);
                 stack.push((path, child));
             } else {
                 let modified = m
@@ -48,7 +48,13 @@ pub fn scan_path(root: &Path, cancel: Option<&AtomicBool>) -> std::io::Result<Sp
                     .ok()
                     .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                     .map_or(0, |d| d.as_secs());
-                b.add_file(id, &name, m.len(), sizes::allocated(&m, &path), modified);
+                b.add_file(
+                    id,
+                    name.as_str(),
+                    m.len(),
+                    sizes::allocated(&m, &path),
+                    modified,
+                );
             }
         }
     }

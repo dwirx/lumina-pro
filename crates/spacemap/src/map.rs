@@ -109,8 +109,8 @@ pub fn merge_chain(tree: &SpaceTree, dir: NodeId, mode: SizeMode) -> Vec<NodeId>
         if total == 0 {
             break;
         }
-        let biggest = node
-            .children
+        let biggest = tree
+            .children(cur)
             .iter()
             .copied()
             .max_by_key(|c| tree.node(*c).bytes(mode));
@@ -135,8 +135,7 @@ pub fn chain_items(tree: &SpaceTree, chain: &[NodeId], mode: SizeMode) -> Vec<No
     for (k, dir) in chain.iter().enumerate() {
         let next = chain.get(k + 1).copied();
         items.extend(
-            tree.node(*dir)
-                .children
+            tree.children(*dir)
                 .iter()
                 .copied()
                 .filter(|c| Some(*c) != next),
@@ -293,7 +292,7 @@ impl Layouter<'_> {
             && depth < opts.max_depth
             && r.width() >= 28.0
             && r.height() >= opts.header_h + 10.0
-            && !node.children.is_empty();
+            && !self.tree.children(id).is_empty();
         if !can_open {
             let small = r.width() < opts.hatch_side || r.height() < opts.hatch_side;
             self.out.tiles.push(Tile {
@@ -425,7 +424,7 @@ mod tests {
         let mut b = SpaceTreeBuilder::new("/x", "x");
         b.add_file(ROOT, "huge", 1_000_000, 0, 0);
         for i in 0..500 {
-            b.add_file(ROOT, &format!("tiny{i}"), 1, 0, 0);
+            b.add_file(ROOT, format!("tiny{i}"), 1, 0, 0);
         }
         let t = b.finish();
         let l = layout(

@@ -110,11 +110,20 @@ impl eframe::App for App {
                     .fill(egui::Color32::from_rgb(20, 21, 25))
                     .inner_margin(10.0),
             )
-            .show(ctx, |ui| match self.ex.show(ui) {
-                Some(ExplorerAction::Open(p)) | Some(ExplorerAction::Reveal(p)) => {
-                    eprintln!("open {}", p.display())
+            .show(ctx, |ui| {
+                for action in self.ex.show(ui) {
+                    match action {
+                        ExplorerAction::Open(p) | ExplorerAction::Reveal(p) => {
+                            eprintln!("open {}", p.display())
+                        }
+                        // The demo never deletes: it only takes the items off the map.
+                        ExplorerAction::Recycle(paths) => {
+                            let ctx = ui.ctx().clone();
+                            self.ex.remove_paths(&paths, &ctx);
+                        }
+                        other => eprintln!("{other:?}"),
+                    }
                 }
-                None => {}
             });
 
         let Some(dir) = self.shots.clone() else {
@@ -242,9 +251,15 @@ fn retime(t: &SpaceTree, ts: u64, root: Option<&std::path::Path>) -> SpaceTree {
     for (i, n) in t.nodes().iter().enumerate().skip(1) {
         let p = map[n.parent as usize];
         map[i] = if n.is_dir {
-            b.add_dir(p, &n.name, 0)
+            b.add_dir(p, std::sync::Arc::clone(&n.name), 0)
         } else {
-            b.add_file(p, &n.name, n.size, n.on_disk, n.modified)
+            b.add_file(
+                p,
+                std::sync::Arc::clone(&n.name),
+                n.size,
+                n.on_disk,
+                n.modified,
+            )
         };
     }
     b.finish()

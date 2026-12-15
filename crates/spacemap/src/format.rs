@@ -1,6 +1,7 @@
 //! Human readable sizes, ages and counts.
 
-/// Binary units with Windows-style labels (1 KB = 1024 B), one decimal from KB up.
+/// Binary units with Windows-style labels (1 KB = 1024 B), written the way Lumina writes them
+/// everywhere else: two decimals below 10, one below 100, none above (`1.25 TB`, `91.5 GB`).
 pub fn bytes(n: u64) -> String {
     const UNITS: [&str; 6] = ["B", "KB", "MB", "GB", "TB", "PB"];
     if n < 1024 {
@@ -12,7 +13,13 @@ pub fn bytes(n: u64) -> String {
         v /= 1024.0;
         u += 1;
     }
-    format!("{v:.1} {}", UNITS[u])
+    if v < 10.0 {
+        format!("{v:.2} {}", UNITS[u])
+    } else if v < 100.0 {
+        format!("{v:.1} {}", UNITS[u])
+    } else {
+        format!("{v:.0} {}", UNITS[u])
+    }
 }
 
 /// Signed size delta such as `+91.5 GB` or `-1.2 MB`.
@@ -80,9 +87,14 @@ mod tests {
     #[test]
     fn formats() {
         assert_eq!(bytes(0), "0 B");
-        assert_eq!(bytes(1536), "1.5 KB");
+        assert_eq!(bytes(1536), "1.50 KB");
+        assert_eq!(bytes(1_374_389_534_720), "1.25 TB");
+        assert_eq!(
+            bytes(445 * 1024 * 1024 * 1024 + 300 * 1024 * 1024),
+            "445 GB"
+        );
         assert_eq!(bytes(91_500 * 1024 * 1024 * 1024 / 1000), "91.5 GB");
-        assert_eq!(delta(-2048), "-2.0 KB");
+        assert_eq!(delta(-2048), "-2.00 KB");
         assert_eq!(age(30 * DAY), "30 days");
         assert_eq!(age(150 * DAY), "5 months");
         assert_eq!(age((4.1 * YEAR as f64) as u64), "4.1 years");

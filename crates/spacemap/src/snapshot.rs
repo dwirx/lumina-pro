@@ -16,7 +16,8 @@ use crate::color::Change;
 use crate::tree::{NodeId, SizeMode, SpaceTree, NO_PARENT, ROOT};
 
 pub const MIN_FILE_BYTES: u64 = 1 << 20;
-pub const KEEP: usize = 12;
+/// Saved scans kept per drive or folder: one per day, the last six (as diskray does).
+pub const KEEP: usize = 6;
 const MAGIC: &str = "lumina-spacemap-snapshot\tv1";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -188,8 +189,14 @@ pub fn root_key(root: &Path) -> String {
     blake3::hash(s.as_bytes()).to_hex()[..16].to_owned()
 }
 
-/// Saves `tree` under `base/<root-key>/<scanned_at>.snap` atomically and prunes old ones.
+/// Saves `tree` under `base/<root-key>/<scanned_at>.snap` atomically. Keeps one snapshot per
+/// day (the newest) and the last [`KEEP`] days; `keep_days` also drops older ones (the host's
+/// history retention).
 pub fn save(tree: &SpaceTree, base: &Path) -> io::Result<PathBuf> {
+    save_with(tree, base, None)
+}
+
+pub fn save_with(tree: &SpaceTree, base: &Path, keep_days: Option<u32>) -> io::Result<PathBuf> {
     let dir = base.join(root_key(tree.root_path()));
     std::fs::create_dir_all(&dir)?;
     let path = dir.join(format!("{}.snap", tree.scanned_at()));
@@ -204,13 +211,65 @@ pub fn save(tree: &SpaceTree, base: &Path) -> io::Result<PathBuf> {
         f.sync_all()?;
     }
     std::fs::rename(&tmp, &path)?;
+    let day = tree.scanned_at() / crate::format::DAY;
     let all = list(base, tree.root_path());
-    if all.len() > KEEP {
-        for (_, old) in &all[..all.len() - KEEP] {
-            let _ = std::fs::remove_file(old);
+    let mut kept: Vec<&(u64, PathBuf)> = Vec::new();
+    for snap in all.iter().rev() {
+        let same_day_as_newer = kept
+            .last()
+            .is_some_and(|newer| newer.0 / crate::format::DAY == snap.0 / crate::format::DAY);
+        let replaced = snap.0 < tree.scanned_at() && snap.0 / crate::format::DAY == day;
+        let too_old = keep_days
+            .is_some_and(|d| snap.0 + u64::from(d) * crate::format::DAY < tree.scanned_at());
+        if same_day_as_newer || replaced || too_old || kept.len() >= KEEP {
+            let _ = std::fs::remove_file(&snap.1);
+        } else {
+            kept.push(snap);
         }
     }
     Ok(path)
+}
+
+/// Deletes every snapshot older than `keep_days` (all drives). Returns how many were removed.
+pub fn prune_older_than(base: &Path, keep_days: u32, now: u64) -> usize {
+    let cutoff = now.saturating_sub(u64::from(keep_days) * crate::format::DAY);
+    snapshot_files(base)
+        .into_iter()
+        .filter(|(ts, _)| *ts < cutoff)
+        .filter(|(_, p)| std::fs::remove_file(p).is_ok())
+        .count()
+}
+
+/// Deletes every saved snapshot (the host's "clear scan history"). Returns how many.
+pub fn clear_all(base: &Path) -> usize {
+    let n = snapshot_files(base)
+        .into_iter()
+        .filter(|(_, p)| std::fs::remove_file(p).is_ok())
+        .count();
+    for e in std::fs::read_dir(base).into_iter().flatten().flatten() {
+        let _ = std::fs::remove_dir(e.path()); // only succeeds when empty
+    }
+    n
+}
+
+fn snapshot_files(base: &Path) -> Vec<(u64, PathBuf)> {
+    std::fs::read_dir(base)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .flat_map(|e| std::fs::read_dir(e.path()).into_iter().flatten().flatten())
+        .filter_map(|e| {
+            let p = e.path();
+            let ts = p
+                .file_name()?
+                .to_str()?
+                .strip_suffix(".snap")?
+                .parse()
+                .ok()?;
+            Some((ts, p))
+        })
+        .collect()
 }
 
 /// Snapshots of `root`, oldest first, as (scanned_at, path).
@@ -423,6 +482,36 @@ mod tests {
         assert_eq!(pick_baseline(&snaps, 0), None);
         let s = load(&snaps[0].1).unwrap();
         assert_eq!(s.scanned_at, snaps[0].0);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn one_snapshot_per_day_retention_and_clearing() {
+        let base = std::env::temp_dir().join(format!("spacemap-day-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let at = |ts: u64, root: &str| {
+            let mut b = SpaceTreeBuilder::new(root, "x").scanned_at(ts);
+            b.add_file(ROOT, "f", ts, ts, 1);
+            b.finish()
+        };
+        let day = crate::format::DAY;
+        let d0 = 20_000 * day;
+        // Three scans on the same day: only the newest stays.
+        for h in [1, 5, 9] {
+            save(&at(d0 + h * 3600, "/a"), &base).unwrap();
+        }
+        let snaps = list(&base, Path::new("/a"));
+        assert_eq!(snaps.len(), 1);
+        assert_eq!(snaps[0].0, d0 + 9 * 3600);
+        // The host keeps 30 days of history: a scan 40 days later drops the old day.
+        save_with(&at(d0 + 40 * day, "/a"), &base, Some(30)).unwrap();
+        assert_eq!(list(&base, Path::new("/a")).len(), 1);
+        save(&at(d0, "/b"), &base).unwrap();
+        save(&at(d0 + 2 * day, "/b"), &base).unwrap();
+        assert_eq!(prune_older_than(&base, 30, d0 + 40 * day), 2);
+        save(&at(d0 + 41 * day, "/b"), &base).unwrap();
+        assert_eq!(clear_all(&base), 2);
+        assert!(list(&base, Path::new("/a")).is_empty());
         std::fs::remove_dir_all(&base).unwrap();
     }
 

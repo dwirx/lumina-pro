@@ -63,6 +63,9 @@ pub struct Idea {
     /// Bytes that could be reclaimed (for duplicates: all copies but one).
     pub reclaim_logical: u64,
     pub reclaim_on_disk: u64,
+    /// What "Select all" picks: the matches, or for duplicates the extra copies only (the
+    /// oldest copy of each group counts as the original).
+    pub to_select: Vec<NodeId>,
 }
 
 impl Idea {
@@ -80,6 +83,7 @@ impl Idea {
 fn from_selection(kind: IdeaKind, selection: Selection) -> Idea {
     Idea {
         kind,
+        to_select: selection.items.clone(),
         reclaim_logical: selection.bytes_logical,
         reclaim_on_disk: selection.bytes_on_disk,
         selection,
@@ -161,6 +165,14 @@ fn duplicates(tree: &SpaceTree, sample_hash: &dyn Fn(&Path, u64) -> Option<[u8; 
     let groups = duplicate_groups(tree, sample_hash);
     let all: Vec<NodeId> = groups.iter().flatten().copied().collect();
     let mut idea = from_selection(IdeaKind::Duplicates, Selection::from_nodes(tree, &all));
+    idea.to_select = groups
+        .iter()
+        .flat_map(|g| {
+            let mut g = g.clone();
+            g.sort_by_key(|id| (tree.node(*id).modified, *id));
+            g.into_iter().skip(1)
+        })
+        .collect();
     idea.reclaim_logical = groups
         .iter()
         .map(|g| tree.node(g[0]).size * (g.len() as u64 - 1))
@@ -173,6 +185,14 @@ fn duplicates(tree: &SpaceTree, sample_hash: &dyn Fn(&Path, u64) -> Option<[u8; 
         })
         .sum();
     idea
+}
+
+/// "Fingerprint" that reads nothing: groups big files by size alone. For hosts that confirm
+/// duplicates with their own full-hash finder (likely copies first, verified on request).
+pub fn same_size(_path: &Path, size: u64) -> Option<[u8; 32]> {
+    let mut out = [0u8; 32];
+    out[..8].copy_from_slice(&size.to_le_bytes());
+    Some(out)
 }
 
 /// Fingerprint of a file: BLAKE3 of its size, first MiB and last MiB.
@@ -266,6 +286,25 @@ mod tests {
         assert!(!dup
             .selection
             .is_lit(t.find_rel("Backups/same-size-other.bin").unwrap()));
+        // Select all takes the extra copy only: the Backups one is older, so it is the original.
+        assert_eq!(
+            dup.to_select,
+            vec![t.find_rel("Downloads/movie.mkv").unwrap()]
+        );
+        assert_eq!(big.to_select.len(), 3);
+    }
+
+    #[test]
+    fn size_only_grouping_lists_likely_copies_without_reading() {
+        let t = drive();
+        let ideas = compute(&t, SizeMode::Logical, 2_000_000_000, &same_size);
+        let dup = ideas
+            .iter()
+            .find(|i| i.kind == IdeaKind::Duplicates)
+            .unwrap();
+        // Three 700 MB files: two copies to verify by hash. No file was opened (paths are fake).
+        assert_eq!(dup.items(), 3);
+        assert_eq!(dup.to_select.len(), 2);
     }
 
     #[test]
