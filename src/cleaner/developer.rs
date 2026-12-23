@@ -6,7 +6,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use rayon::prelude::*;
 
 use super::cache_catalog::{
-    child_directories, editor_cache_paths, is_plain_dir, is_plain_path, EDITOR_ROOTS,
+    child_directories, editor_cache_paths, is_plain_dir, is_plain_dir_under_verified_base,
+    EDITOR_ROOTS,
 };
 use super::scanner::{enumerate_dir_fast, FastDirEntry};
 use super::targets::env_path;
@@ -46,18 +47,26 @@ fn discover_caches(
 ) -> Vec<DeveloperCache> {
     let mut categories = Vec::new();
     let mut add = |id, name, description, roots: &[(Option<&Path>, &[&str])]| {
+        let mut paths = Vec::new();
+        for &(base, leaves) in roots {
+            let Some(base) = base else {
+                continue;
+            };
+            if !is_plain_dir(base) {
+                continue;
+            }
+            for leaf in leaves {
+                let candidate = base.join(leaf);
+                if is_plain_dir_under_verified_base(base, &candidate) {
+                    paths.push(candidate);
+                }
+            }
+        }
         categories.push(DeveloperCache {
             id,
             name,
             description,
-            paths: roots
-                .iter()
-                .flat_map(|(base, leaves)| {
-                    base.iter()
-                        .flat_map(move |base| leaves.iter().map(move |leaf| base.join(leaf)))
-                })
-                .filter(|path| is_plain_dir(path))
-                .collect(),
+            paths,
         });
     };
 
@@ -296,12 +305,17 @@ fn discover_caches(
     let npm = env_path("npm_config_cache").map(|root| root.join("_cacache"));
     append(
         "dev-caches",
-        npm.into_iter().filter(|path| is_plain_path(path) && path.is_dir()).collect(),
+        npm.into_iter().filter(|path| is_plain_dir(path)).collect(),
     );
     if let Some(pip) = env_path("PIP_CACHE_DIR") {
-        let paths = ["http-v2", "http", "wheels"].into_iter().map(|leaf| pip.join(leaf))
-            .filter(|path| is_plain_path(path) && path.is_dir()).collect();
-        append("dev-pip", paths);
+        if is_plain_dir(&pip) {
+            let paths = ["http-v2", "http", "wheels"]
+                .into_iter()
+                .map(|leaf| pip.join(leaf))
+                .filter(|path| is_plain_dir_under_verified_base(&pip, path))
+                .collect();
+            append("dev-pip", paths);
+        }
     }
     if roots_only {
         for (id, variable) in [
@@ -309,7 +323,8 @@ fn discover_caches(
             ("dev-yarn", "YARN_CACHE_FOLDER"),
             ("dev-nuget", "NUGET_HTTP_CACHE_PATH"),
         ] {
-            let root = env_path(variable).filter(|path| path.parent().is_some() && is_plain_path(path) && path.is_dir());
+            let root = env_path(variable)
+                .filter(|path| path.parent().is_some() && is_plain_dir(path));
             append(id, root.into_iter().collect());
         }
     }
@@ -325,9 +340,11 @@ fn discover_caches(
                 .map(|leaf| home.join(leaf))
         }))
         .chain(local.into_iter().map(|local| local.join(r"conda\conda\pkgs")))
-        .filter(|path| is_plain_path(path) && path.is_dir())
+        .filter(|path| is_plain_dir(path))
         .collect();
-    let maven_root = home.map(|home| home.join(r".m2\repository")).filter(|path| is_plain_path(path) && path.is_dir());
+    let maven_root = home
+        .map(|home| home.join(r".m2\repository"))
+        .filter(|path| is_plain_dir(path));
     if roots_only {
         append("dev-conda", conda_roots);
         append("dev-maven", maven_root.into_iter().collect());
@@ -385,13 +402,18 @@ fn discover_caches(
             append(
                 id,
                 child_directories(&local.join(root))
-                    .flat_map(|profile| leaves.iter().map(move |leaf| profile.join(leaf)))
-                    .filter(|path| is_plain_path(path) && path.is_dir())
+                    .flat_map(|profile| {
+                        leaves
+                            .iter()
+                            .map(move |leaf| (profile.clone(), profile.join(leaf)))
+                    })
+                    .filter(|(profile, path)| is_plain_dir_under_verified_base(profile, path))
+                    .map(|(_, path)| path)
                     .collect(),
             );
         }
         let roslyn = local.join(r"Microsoft\VisualStudio\Roslyn\Cache");
-        if is_plain_path(&roslyn) && roslyn.is_dir() {
+        if is_plain_dir(&roslyn) {
             append("dev-visual-studio", vec![roslyn]);
         }
     }
@@ -399,7 +421,7 @@ fn discover_caches(
     if let Some(cloud) = cloud {
         let logs = cloud.join("logs");
         let paths = if roots_only {
-            (is_plain_path(&logs) && logs.is_dir()).then_some(logs).into_iter().collect()
+            is_plain_dir(&logs).then_some(logs).into_iter().collect()
         } else {
             old_matching_files(&logs, "log", 7, true)
         };
@@ -557,7 +579,7 @@ fn pnpm_store_paths(local: Option<&Path>) -> Vec<PathBuf> {
             }))
         })
         .flat_map(|version| [version.join("files"), version.join("index")])
-        .filter(|path| is_plain_path(path) && path.is_dir())
+        .filter(|path| is_plain_dir(path))
         .collect()
 }
 
@@ -567,6 +589,9 @@ pub(super) fn old_matching_files(
     days: u64,
     dated_folders: bool,
 ) -> Vec<PathBuf> {
+    if !is_plain_dir(root) {
+        return Vec::new();
+    }
     let now_unix = unix_now_secs();
     let folders = dated_folders
         .then(|| {
@@ -589,7 +614,6 @@ pub(super) fn old_matching_files(
         .flatten();
     std::iter::once(root.to_path_buf())
         .chain(folders)
-        .filter(|path| is_plain_path(path))
         .flat_map(|folder| {
             enumerate_dir_fast(&folder, None)
                 .into_iter()

@@ -139,6 +139,7 @@ pub struct NetworkTab {
     #[cfg(windows)]
     cached_app_view: CachedAppView,
     capture_error: Option<String>,
+    elevation_notice: Option<String>,
     application_filter: String,
     is_elevated: bool,
     cached_history: Option<CachedChart>,
@@ -177,6 +178,7 @@ impl NetworkTab {
             #[cfg(windows)]
             cached_app_view: CachedAppView::default(),
             capture_error: None,
+            elevation_notice: None,
             application_filter: String::new(),
             is_elevated: crate::cleaner::is_elevated(),
             cached_history: None,
@@ -190,6 +192,14 @@ impl NetworkTab {
 
     pub fn open_overview(&mut self) {
         self.page = Page::Overview;
+    }
+
+    pub fn open_applications(&mut self) {
+        self.page = Page::Applications;
+    }
+
+    pub fn is_applications_open(&self) -> bool {
+        self.page == Page::Applications
     }
 
     pub fn refresh(&mut self, ctx: &Context) {
@@ -792,6 +802,7 @@ impl NetworkTab {
                     self.capture = None;
                 } else {
                     self.capture_error = None;
+                    self.elevation_notice = None;
                     match ProcessTraffic::start() {
                         Ok(capture) => {
                             self.applications.clear();
@@ -849,11 +860,22 @@ impl NetworkTab {
             if !self.is_elevated
                 && action(ui, "Run as Administrator", false, true).clicked()
             {
-                match crate::cleaner::relaunch_as_admin_for_tab(Some(APPLICATIONS_TAB_ARG)) {
-                    Ok(()) => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
+                self.elevation_notice = None;
+                match super::app::relaunch_as_admin(ui.ctx(), Some(APPLICATIONS_TAB_ARG)) {
+                    Ok(()) => {
+                        self.elevation_notice = Some("Launching elevated Lumina Pro…".into());
+                    }
+                    Err(crate::types::CleanerError::Cancelled) => {
+                        self.elevation_notice =
+                            Some("Administrator elevation cancelled.".into());
+                    }
                     Err(error) => self.capture_error = Some(error.to_string()),
                 }
             }
+        }
+        if let Some(notice) = &self.elevation_notice {
+            ui.add_space(4.0);
+            ui.colored_label(theme::TEXT_SECONDARY, notice);
         }
         let running = self.capture.is_some();
         ui.add_space(6.0);

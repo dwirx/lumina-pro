@@ -3,6 +3,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use rayon::prelude::*;
+
 pub type NodeId = u32;
 pub const NO_PARENT: NodeId = u32::MAX;
 pub const ROOT: NodeId = 0;
@@ -61,6 +63,7 @@ pub struct SpaceTree {
     root_path: PathBuf,
     scanned_at: u64,
     scan_ms: u64,
+    live_dirs: u64,
 }
 
 impl SpaceTree {
@@ -78,6 +81,33 @@ impl SpaceTree {
     }
     pub fn is_empty(&self) -> bool {
         self.nodes.is_empty()
+    }
+    /// Number of directories currently in the tree (including root), excluding removed subtrees.
+    pub fn live_dir_count(&self) -> u64 {
+        self.live_dirs
+    }
+    /// Whether any node has been removed via [`Self::remove`].
+    #[inline]
+    pub fn has_removed(&self) -> bool {
+        self.live_dirs.saturating_add(self.root().files) as usize != self.nodes.len()
+    }
+    /// Per-node mask of nodes still reachable from [`ROOT`] (not removed via [`Self::remove`]).
+    pub fn live_mask(&self) -> Vec<bool> {
+        if !self.has_removed() {
+            return vec![true; self.nodes.len()];
+        }
+        let mut live = vec![false; self.nodes.len()];
+        if self.nodes.is_empty() {
+            return live;
+        }
+        let mut stack = vec![ROOT];
+        while let Some(id) = stack.pop() {
+            live[id as usize] = true;
+            if self.nodes[id as usize].is_dir {
+                stack.extend_from_slice(self.children(id));
+            }
+        }
+        live
     }
     #[inline]
     pub fn node(&self, id: NodeId) -> &Node {
@@ -161,14 +191,60 @@ impl SpaceTree {
         Some(cur)
     }
 
+    /// Finds a node by its `/`-separated relative path (ASCII case-insensitive).
+    pub fn find_rel_ignore_ascii_case(&self, rel: &str) -> Option<NodeId> {
+        let mut cur = ROOT;
+        for part in rel.split('/').filter(|s| !s.is_empty()) {
+            cur = *self
+                .children(cur)
+                .iter()
+                .find(|c| self.node(**c).name.eq_ignore_ascii_case(part))?;
+        }
+        Some(cur)
+    }
+
     /// Finds the node for an absolute path inside the root.
+    /// On Windows, falls back to ASCII case-insensitive matching so drive letter or folder case
+    /// differences across views never fail lookup.
     pub fn find_path(&self, path: &Path) -> Option<NodeId> {
-        let rel = path.strip_prefix(&self.root_path).ok()?;
-        let rel: Vec<String> = rel
-            .components()
-            .map(|c| c.as_os_str().to_string_lossy().into_owned())
-            .collect();
-        self.find_rel(&rel.join("/"))
+        if let Ok(rel) = path.strip_prefix(&self.root_path) {
+            let rel: Vec<String> = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect();
+            let joined = rel.join("/");
+            if let Some(id) = self.find_rel(&joined) {
+                return Some(id);
+            }
+            #[cfg(windows)]
+            if let Some(id) = self.find_rel_ignore_ascii_case(&joined) {
+                return Some(id);
+            }
+            return None;
+        }
+        #[cfg(windows)]
+        {
+            let root_s = self.root_path.to_string_lossy();
+            let root_trim = root_s.trim_end_matches(['\\', '/']);
+            let path_s = path.to_string_lossy();
+            let path_trim = path_s.trim_end_matches(['\\', '/']);
+            if path_trim.eq_ignore_ascii_case(root_trim) {
+                return Some(ROOT);
+            }
+            if path_s.len() > root_trim.len()
+                && path_s.is_char_boundary(root_trim.len())
+                && path_s[..root_trim.len()].eq_ignore_ascii_case(root_trim)
+            {
+                let rest = &path_s[root_trim.len()..];
+                if let Some(stripped) = rest.strip_prefix(['\\', '/']) {
+                    let normalized = stripped.replace('\\', "/");
+                    return self
+                        .find_rel(&normalized)
+                        .or_else(|| self.find_rel_ignore_ascii_case(&normalized));
+                }
+            }
+        }
+        None
     }
 
     /// Ids of every file under `id` (including `id` if it is a file).
@@ -211,10 +287,24 @@ impl SpaceTree {
         if id == ROOT || !self.contains(id) {
             return false;
         }
-        let (size, on_disk, files, parent) = {
+        let (size, on_disk, files, parent, is_dir) = {
             let n = &self.nodes[id as usize];
-            (n.size, n.on_disk, n.files, n.parent)
+            (n.size, n.on_disk, n.files, n.parent, n.is_dir)
         };
+        let removed_dirs = if is_dir {
+            let mut dirs = 0u64;
+            let mut stack = vec![id];
+            while let Some(cur) = stack.pop() {
+                if self.nodes[cur as usize].is_dir {
+                    dirs += 1;
+                    stack.extend_from_slice(self.children(cur));
+                }
+            }
+            dirs
+        } else {
+            0
+        };
+        self.live_dirs = self.live_dirs.saturating_sub(removed_dirs);
         {
             let p = &self.nodes[parent as usize];
             let start = p.first_child as usize;
@@ -370,17 +460,42 @@ impl SpaceTreeBuilder {
         }
         drop(fill);
         let nodes = &self.nodes;
-        for n in nodes {
-            let start = n.first_child as usize;
-            child_ids[start..start + n.child_count as usize]
-                .sort_by(|a, b| nodes[*b as usize].size.cmp(&nodes[*a as usize].size));
+        let sort_if_needed = |run: &mut [NodeId]| {
+            // Fast path: skip sorting when caller already emitted children largest-first.
+            let sorted = run
+                .windows(2)
+                .all(|w| nodes[w[0] as usize].size >= nodes[w[1] as usize].size);
+            if !sorted {
+                run.sort_unstable_by(|a, b| nodes[*b as usize].size.cmp(&nodes[*a as usize].size));
+            }
+        };
+        if nodes.len() >= 16_384 {
+            let mut runs: Vec<&mut [NodeId]> = Vec::new();
+            let mut tail = child_ids.as_mut_slice();
+            for n in nodes {
+                let (run, rest) = tail.split_at_mut(n.child_count as usize);
+                tail = rest;
+                if run.len() > 1 {
+                    runs.push(run);
+                }
+            }
+            runs.par_iter_mut().for_each(|run| sort_if_needed(run));
+        } else {
+            for n in nodes {
+                if n.child_count > 1 {
+                    let start = n.first_child as usize;
+                    sort_if_needed(&mut child_ids[start..start + n.child_count as usize]);
+                }
+            }
         }
+        let live_dirs = self.nodes.iter().filter(|n| n.is_dir).count() as u64;
         SpaceTree {
             child_ids,
             nodes: self.nodes,
             root_path: self.root_path,
             scanned_at: self.scanned_at,
             scan_ms: self.scan_ms,
+            live_dirs,
         }
     }
 }
@@ -479,5 +594,46 @@ pub(crate) mod tests {
         let t = b.finish();
         let id = t.children(ROOT)[0];
         assert!(Arc::ptr_eq(&t.node(id).name, &shared));
+    }
+
+    #[test]
+    fn live_dir_count_and_mask_track_removals() {
+        let mut t = sample();
+        // Root + Games + Steam + Photos = 4 dirs.
+        assert_eq!(t.live_dir_count(), 4);
+        assert!(t.live_mask().iter().all(|&b| b));
+
+        let big = t.find_rel("Games/Steam/big.pak").unwrap();
+        assert!(t.remove(big));
+        assert_eq!(t.live_dir_count(), 4, "removing a file keeps dir count");
+        let mask = t.live_mask();
+        assert!(!mask[big as usize]);
+        assert!(mask[ROOT as usize]);
+
+        let games = t.find_rel("Games").unwrap();
+        let steam = t.find_rel("Games/Steam").unwrap();
+        let readme = t.find_rel("Games/readme").unwrap();
+        assert!(t.remove(games));
+        // Games and Steam removed -> only Root + Photos remain.
+        assert_eq!(t.live_dir_count(), 2);
+        let mask = t.live_mask();
+        assert!(!mask[games as usize]);
+        assert!(!mask[steam as usize]);
+        assert!(!mask[readme as usize]);
+        assert!(mask[t.find_rel("Photos").unwrap() as usize]);
+    }
+
+    #[test]
+    fn find_rel_ignore_ascii_case_and_presorted_large_tree() {
+        let mut b = SpaceTreeBuilder::new(r"C:\Root", "C:\\Root").scanned_at(1_000);
+        let dir = b.add_dir(ROOT, "Users", 0);
+        let file = b.add_file(dir, "Report.PDF", 500, 4096, 100);
+        let t = b.finish();
+        assert_eq!(t.find_rel_ignore_ascii_case("users/report.pdf"), Some(file));
+        #[cfg(windows)]
+        {
+            assert_eq!(t.find_path(Path::new(r"c:\root\users\report.pdf")), Some(file));
+            assert_eq!(t.find_path(Path::new(r"c:\root")), Some(ROOT));
+        }
     }
 }

@@ -4,7 +4,8 @@ use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
-use crate::filter::{parse, select, Selection};
+use crate::filter::{finish_selection, Selection};
+use crate::format::YEAR;
 use crate::tree::{NodeId, SizeMode, SpaceTree};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -90,43 +91,117 @@ fn from_selection(kind: IdeaKind, selection: Selection) -> Idea {
     }
 }
 
-/// Folders whose name equals one of `names` (lowercase), topmost only.
-fn named_folders(tree: &SpaceTree, names: &[&str]) -> Vec<NodeId> {
-    tree.nodes()
-        .iter()
-        .enumerate()
-        .filter(|(_, n)| n.is_dir && names.iter().any(|w| n.name.eq_ignore_ascii_case(w)))
-        .map(|(i, _)| i as NodeId)
-        .collect()
+const ARCHIVE_EXTS: [&str; 19] = [
+    "zip", "7z", "rar", "tar", "gz", "tgz", "bz2", "xz", "zst", "cab", "iso", "img", "vhd", "vhdx",
+    "vmdk", "qcow2", "dmg", "wim", "esd",
+];
+
+#[inline]
+fn is_archive_name(name: &str) -> bool {
+    let Some((_, ext)) = name.rsplit_once('.') else {
+        return false;
+    };
+    if ext.is_empty() || ext.len() > 5 {
+        return false;
+    }
+    ARCHIVE_EXTS.iter().any(|e| ext.eq_ignore_ascii_case(e))
 }
 
-/// Computes every idea. `sample_hash` reads a fingerprint of a file (see [`sample_hash`]).
+/// Computes every idea in a single linear pass over the tree (avoiding repeated full-tree scans
+/// and per-file string allocations). `sample_hash` reads a fingerprint of a file.
 pub fn compute(
     tree: &SpaceTree,
     mode: SizeMode,
     now: u64,
     sample_hash: &dyn Fn(&Path, u64) -> Option<[u8; 32]>,
 ) -> Vec<Idea> {
-    let mut out = Vec::new();
-    for kind in IdeaKind::ALL {
-        let idea = match kind {
-            IdeaKind::BigFiles | IdeaKind::Sleeping | IdeaKind::Archives => {
-                let q = parse(kind.query().expect("query idea")).expect("built-in query parses");
-                from_selection(kind, select(tree, &q, mode, now))
+    const BIG_MIN: u64 = 1 << 30;
+    let sleep_min = 2 * YEAR;
+    let n = tree.len();
+    let live = tree.has_removed().then(|| tree.live_mask());
+    let is_live = |i: usize| live.as_ref().is_none_or(|m| m[i]);
+    let nodes = tree.nodes();
+
+    let mut big_match = vec![false; n];
+    let mut big_cnt = vec![0u64; n];
+    let mut sleep_match = vec![false; n];
+    let mut sleep_cnt = vec![0u64; n];
+    let mut arch_match = vec![false; n];
+    let mut arch_cnt = vec![0u64; n];
+    let mut prev_win = vec![false; n];
+    let mut downloads = vec![false; n];
+    let mut by_size: HashMap<u64, Vec<NodeId>> = HashMap::new();
+
+    for (i, node) in nodes.iter().enumerate() {
+        if !is_live(i) {
+            continue;
+        }
+        if node.is_dir {
+            if PREVIOUS_WINDOWS
+                .iter()
+                .any(|w| node.name.eq_ignore_ascii_case(w))
+            {
+                prev_win[i] = true;
             }
-            IdeaKind::PreviousWindows => from_selection(
-                kind,
-                Selection::from_nodes(tree, &named_folders(tree, &PREVIOUS_WINDOWS)),
-            ),
-            IdeaKind::Downloads => from_selection(
-                kind,
-                Selection::from_nodes(tree, &named_folders(tree, &["downloads"])),
-            ),
-            IdeaKind::Duplicates => duplicates(tree, sample_hash),
-        };
-        out.push(idea);
+            if node.name.eq_ignore_ascii_case("downloads") {
+                downloads[i] = true;
+            }
+        } else {
+            let b = node.bytes(mode);
+            if b >= BIG_MIN {
+                big_match[i] = true;
+                big_cnt[i] = 1;
+            }
+            if node.modified > 0 && now.saturating_sub(node.modified) >= sleep_min {
+                sleep_match[i] = true;
+                sleep_cnt[i] = 1;
+            }
+            if is_archive_name(&node.name) {
+                arch_match[i] = true;
+                arch_cnt[i] = 1;
+            }
+            if node.size >= DUPLICATE_MIN {
+                by_size.entry(node.size).or_default().push(i as NodeId);
+            }
+        }
     }
-    out
+
+    // Propagate matched file counts bottom-up and collapse folders whose every file matches.
+    for i in (1..n).rev() {
+        if !is_live(i) {
+            continue;
+        }
+        let p = nodes[i].parent as usize;
+        big_cnt[p] += big_cnt[i];
+        sleep_cnt[p] += sleep_cnt[i];
+        arch_cnt[p] += arch_cnt[i];
+    }
+    for i in 1..n {
+        if !is_live(i) {
+            continue;
+        }
+        let node = &nodes[i];
+        if node.is_dir && node.files > 0 {
+            if big_cnt[i] == node.files {
+                big_match[i] = true;
+            }
+            if sleep_cnt[i] == node.files {
+                sleep_match[i] = true;
+            }
+            if arch_cnt[i] == node.files {
+                arch_match[i] = true;
+            }
+        }
+    }
+
+    vec![
+        from_selection(IdeaKind::BigFiles, finish_selection(tree, big_match)),
+        from_selection(IdeaKind::Sleeping, finish_selection(tree, sleep_match)),
+        from_selection(IdeaKind::Archives, finish_selection(tree, arch_match)),
+        from_selection(IdeaKind::PreviousWindows, finish_selection(tree, prev_win)),
+        from_selection(IdeaKind::Downloads, finish_selection(tree, downloads)),
+        duplicates_from_buckets(tree, by_size, sample_hash),
+    ]
 }
 
 /// Groups of identical big files: same size, then same fingerprint.
@@ -134,12 +209,21 @@ pub fn duplicate_groups(
     tree: &SpaceTree,
     sample_hash: &dyn Fn(&Path, u64) -> Option<[u8; 32]>,
 ) -> Vec<Vec<NodeId>> {
+    let live = tree.has_removed().then(|| tree.live_mask());
     let mut by_size: HashMap<u64, Vec<NodeId>> = HashMap::new();
     for (i, n) in tree.nodes().iter().enumerate() {
-        if !n.is_dir && n.size >= DUPLICATE_MIN {
+        if live.as_ref().is_none_or(|m| m[i]) && !n.is_dir && n.size >= DUPLICATE_MIN {
             by_size.entry(n.size).or_default().push(i as NodeId);
         }
     }
+    duplicate_groups_from_buckets(tree, by_size, sample_hash)
+}
+
+fn duplicate_groups_from_buckets(
+    tree: &SpaceTree,
+    by_size: HashMap<u64, Vec<NodeId>>,
+    sample_hash: &dyn Fn(&Path, u64) -> Option<[u8; 32]>,
+) -> Vec<Vec<NodeId>> {
     let mut candidates: Vec<Vec<NodeId>> = by_size.into_values().filter(|v| v.len() > 1).collect();
     // Biggest first so the budget goes where it matters.
     candidates.sort_by(|a, b| tree.node(b[0]).size.cmp(&tree.node(a[0]).size));
@@ -161,8 +245,12 @@ pub fn duplicate_groups(
     groups
 }
 
-fn duplicates(tree: &SpaceTree, sample_hash: &dyn Fn(&Path, u64) -> Option<[u8; 32]>) -> Idea {
-    let groups = duplicate_groups(tree, sample_hash);
+fn duplicates_from_buckets(
+    tree: &SpaceTree,
+    by_size: HashMap<u64, Vec<NodeId>>,
+    sample_hash: &dyn Fn(&Path, u64) -> Option<[u8; 32]>,
+) -> Idea {
+    let groups = duplicate_groups_from_buckets(tree, by_size, sample_hash);
     let all: Vec<NodeId> = groups.iter().flatten().copied().collect();
     let mut idea = from_selection(IdeaKind::Duplicates, Selection::from_nodes(tree, &all));
     idea.to_select = groups
@@ -323,5 +411,35 @@ mod tests {
         assert_ne!(Some(ha), sample_hash(&dir.join("c"), n));
         assert_eq!(sample_hash(&dir.join("missing"), 1), None);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn ideas_ignore_removed_files_and_folders() {
+        let mut t = drive();
+        let dl = t.find_rel("Downloads").unwrap();
+        assert!(t.remove(dl));
+        let ideas = compute(&t, SizeMode::Logical, 2_000_000_000, &fake_hash);
+        let get = |k| ideas.iter().find(|i| i.kind == k).unwrap();
+        assert_eq!(get(IdeaKind::Downloads).items(), 0);
+        // One of the two movie.mkv copies lived in Downloads -> no duplicate pair remains.
+        assert_eq!(get(IdeaKind::Duplicates).items(), 0);
+    }
+
+    #[test]
+    fn single_pass_ideas_match_filter_queries_exactly() {
+        let t = drive();
+        let now = 2_000_000_000;
+        let list = compute(&t, SizeMode::Logical, now, &same_size);
+        for kind in [IdeaKind::BigFiles, IdeaKind::Sleeping, IdeaKind::Archives] {
+            let idea = list.iter().find(|i| i.kind == kind).unwrap();
+            let q = crate::filter::parse(kind.query().unwrap()).unwrap();
+            let expected = crate::filter::select(&t, &q, SizeMode::Logical, now);
+            assert_eq!(idea.selection.items, expected.items, "{kind:?} items");
+            assert_eq!(
+                idea.selection.bytes_logical, expected.bytes_logical,
+                "{kind:?} bytes"
+            );
+            assert_eq!(idea.selection.lit, expected.lit, "{kind:?} lit");
+        }
     }
 }

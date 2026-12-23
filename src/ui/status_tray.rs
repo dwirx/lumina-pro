@@ -6,8 +6,9 @@
 pub enum TrayAction {
     OpenCompact(Option<[i32; 2]>),
     /// Restore and focus the main Lumina Pro window, optionally navigating to a named tab
-    /// (`"controls"`, `"clean"`, `"system-cleanup"`, `"apps"`, `"optimize"`, `"analyze"`,
-    /// `"status"`, `"charging"`, `"network"`, `"storage"`).
+    /// (`"controls"`, `"clean"`, `"system-cleanup"`, `"project-purge"`, `"apps"`, `"startup"`,
+    /// `"optimize"`, `"analyze"`, `"status"`, `"charging"`, `"network"`, `"network:applications"`,
+    /// `"storage"`).
     ShowMain(Option<&'static str>),
     ToggleRunInBackground,
     ToggleKeepScreenOn,
@@ -108,7 +109,9 @@ mod native {
     };
 
     use super::TrayAction;
-    use crate::backend::background::{decode_tab_wparam, WM_TRAY_ACTIVATE_MAIN};
+    use crate::backend::background::{
+        decode_tab_wparam, WM_TRAY_ACTIVATE_MAIN, WM_TRAY_QUIT_FOR_RELAUNCH,
+    };
     use crate::backend::charging::{PowerSourceKind, SnapshotSink};
     use crate::ui::charging_panel::{compact_rupiah, rupiah};
 
@@ -456,16 +459,18 @@ mod native {
             self.ctx.request_repaint();
         }
 
-        fn request_quit(&self, tray_hwnd: HWND) {
+        fn request_quit(&self, tray_hwnd: HWND, show_if_hidden: bool) {
             self.emit(TrayAction::Quit);
             if let Some(main_hwnd) = self.resolve_main_hwnd(tray_hwnd) {
-                // SAFETY: `main_hwnd` was validated by `IsWindow`; if hidden, posting `WM_CLOSE`
-                // guarantees `winit` wakes and executes `eframe::App::update` to process `TrayAction::Quit`.
+                // SAFETY: `main_hwnd` is a validated window handle; both requests are async.
                 unsafe {
-                    if !IsWindowVisible(main_hwnd).as_bool() {
-                        let _ = PostMessageW(main_hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                    // eframe consumes Close on a frame, but a hidden window may not redraw.
+                    if show_if_hidden && !IsWindowVisible(main_hwnd).as_bool() {
+                        let _ = ShowWindowAsync(main_hwnd, SW_SHOW);
                     }
+                    let _ = PostMessageW(main_hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
                 }
+                self.wake_main_loop(tray_hwnd);
             }
         }
 
@@ -688,7 +693,7 @@ mod native {
                         self.emit(TrayAction::CleanScreen);
                         self.wake_main_loop(hwnd);
                     }
-                    QUIT => self.request_quit(hwnd),
+                    QUIT => self.request_quit(hwnd, true),
                     _ => {}
                 }
             }
@@ -799,6 +804,12 @@ mod native {
                 let _ = ChangeWindowMessageFilterEx(hwnd, WM_TRAY_CALLBACK, MSGFLT_ALLOW, None);
                 let _ =
                     ChangeWindowMessageFilterEx(hwnd, WM_TRAY_ACTIVATE_MAIN, MSGFLT_ALLOW, None);
+                let _ = ChangeWindowMessageFilterEx(
+                    hwnd,
+                    WM_TRAY_QUIT_FOR_RELAUNCH,
+                    MSGFLT_ALLOW,
+                    None,
+                );
                 if state.taskbar_created != 0 {
                     let _ = ChangeWindowMessageFilterEx(
                         hwnd,
@@ -856,6 +867,7 @@ mod native {
                 let tab = decode_tab_wparam(wparam.0);
                 state.restore_main(hwnd, tab);
             }
+            WM_TRAY_QUIT_FOR_RELAUNCH => state.request_quit(hwnd, false),
             WM_TRAY_BALLOON => state.show_balloon_now(hwnd),
             WM_TIMER if wparam.0 == ANIMATION_TIMER => state.tick(hwnd),
             WM_CLOSE => {

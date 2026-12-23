@@ -29,6 +29,7 @@ pub struct Startup {
     enabled_filter: Option<bool>,
     pending: Option<Entry>,
     error: Option<String>,
+    notice: Option<String>,
     cached_key: (u64, usize, usize, usize, Option<bool>),
     cached_query: String,
     cached_rows: Vec<usize>,
@@ -57,6 +58,7 @@ impl Startup {
         }
         self.loaded = true;
         self.error = None;
+        self.notice = None;
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
         self.job = Some(rx);
@@ -147,8 +149,15 @@ impl Startup {
                 .any(|e| e.reason == "Administrator rights required")
                 && ui.button("Restart as administrator").clicked()
             {
-                match crate::cleaner::relaunch_as_admin_for_tab(Some("startup")) {
-                    Ok(()) => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
+                self.error = None;
+                self.notice = None;
+                match super::app::relaunch_as_admin(ui.ctx(), Some("startup")) {
+                    Ok(()) => {
+                        self.notice = Some("Launching elevated Lumina Pro…".into());
+                    }
+                    Err(crate::types::CleanerError::Cancelled) => {
+                        self.notice = Some("Administrator elevation cancelled.".into());
+                    }
                     Err(e) => self.error = Some(e.to_string()),
                 }
             }
@@ -162,6 +171,8 @@ impl Startup {
         }
         if let Some(err) = &self.error {
             ui.colored_label(super::theme::STATUS_ERR, err);
+        } else if let Some(notice) = &self.notice {
+            ui.colored_label(super::theme::TEXT_SECONDARY, notice);
         }
         if let Some(entry) = self.pending.clone() {
             egui::Frame::group(ui.style()).show(ui, |ui| {

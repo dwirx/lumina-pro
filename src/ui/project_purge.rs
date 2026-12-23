@@ -357,12 +357,20 @@ impl ProjectPurge {
                         maybe_repaint();
                     }
                 };
-                let res = if multi_root || roots.len() > 1 {
-                    project::scan_roots_streaming(&roots, &worker_cancel, handler)
-                } else {
-                    project::scan_streaming(&roots[0], &worker_cancel, handler)
-                }
-                .map(Completed::Scan);
+                let scanned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if multi_root || roots.len() > 1 {
+                        project::scan_roots_streaming(&roots, &worker_cancel, handler)
+                    } else {
+                        project::scan_streaming(&roots[0], &worker_cancel, handler)
+                    }
+                }));
+                let res = match scanned {
+                    Ok(result) => result.map(Completed::Scan),
+                    Err(payload) => Err(CleanerError::Io(format!(
+                        "Project Purge scan failed: {}",
+                        panic_message(&payload)
+                    ))),
+                };
                 let _ = tx.send(res);
                 repaint_ctx.request_repaint();
             })
@@ -697,9 +705,19 @@ impl ProjectPurge {
             }
             Ok(Completed::Purged(report)) => {
                 let removed: HashSet<PathBuf> = report.purged_paths.iter().cloned().collect();
-                purged_any = !removed.is_empty();
+                purged_any = !removed.is_empty() || report.freed_bytes > 0;
                 if let Some(scan) = &mut self.scan {
                     scan.artifacts.retain(|art| !removed.contains(&art.path));
+                    if !report.partially_purged.is_empty() {
+                        for partial in &report.partially_purged {
+                            if let Some(art) =
+                                scan.artifacts.iter_mut().find(|a| a.path == partial.path)
+                            {
+                                art.bytes = art.bytes.saturating_sub(partial.freed_bytes);
+                                art.files = art.files.saturating_sub(partial.deleted_files);
+                            }
+                        }
+                    }
                     rebuild_project_groups_after_purge(scan);
                     self.scan_generation = self.scan_generation.wrapping_add(1);
                 }
@@ -710,11 +728,11 @@ impl ProjectPurge {
                     PurgeMode::Permanent => "permanently deleted",
                 };
                 let summary = format!(
-                    "{} freed · {} folders {mode_verb} · {} skipped · {} ms",
+                    "{} freed · {} folders {mode_verb} · {} skipped · {}",
                     format_bytes(report.freed_bytes),
                     report.purged_paths.len(),
                     report.skipped.len(),
-                    report.duration_ms
+                    format_duration_ms(report.duration_ms)
                 );
                 if let Some(store) = &self.storage {
                     let target_root = self
@@ -777,16 +795,47 @@ impl ProjectPurge {
                 self.render_root_bar(ui, &ctx);
                 self.render_live_progress(ui);
 
-                if let Some((msg, is_err)) = &self.message {
+                if let Some((msg, is_err)) = self.message.clone() {
                     ui.add_space(4.0);
-                    ui.colored_label(
-                        if *is_err {
-                            theme::STATUS_ERR
-                        } else {
-                            theme::TEXT_SECONDARY
-                        },
-                        msg,
-                    );
+                    let mut dismiss_msg = false;
+                    let (bg, border, fg) = if is_err {
+                        (theme::MUTED_BG, theme::MUTED_BORDER, theme::STATUS_ERR)
+                    } else {
+                        (
+                            theme::SURFACE_ALT,
+                            theme::BORDER_SUBTLE,
+                            theme::TEXT_SECONDARY,
+                        )
+                    };
+                    Frame::none()
+                        .fill(bg)
+                        .stroke(Stroke::new(1.0_f32, border))
+                        .rounding(Rounding::same(6.0))
+                        .inner_margin(Margin::symmetric(8.0, 4.0))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let text_w = (ui.available_width() - 62.0).max(80.0);
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(text_w, 18.0),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&msg).size(11.0).color(fg),
+                                            )
+                                            .truncate(),
+                                        )
+                                        .on_hover_text(&msg);
+                                    },
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    dismiss_msg = ui.small_button("Dismiss").clicked();
+                                });
+                            });
+                        });
+                    if dismiss_msg {
+                        self.message = None;
+                    }
                 }
 
                 self.render_post_purge_report(ui);
@@ -860,10 +909,10 @@ impl ProjectPurge {
                         theme::AUDIO_ACCENT_LIGHT,
                     );
                 }
-                let duration_str = self
+                let duration_opt = self
                     .scan_stats
                     .map(|s| format_duration_ms(s.duration_ms))
-                    .unwrap_or_else(|| format_duration_ms(scan.duration_ms));
+                    .or_else(|| (scan.duration_ms > 0).then(|| format_duration_ms(scan.duration_ms)));
                 let summary = if self.is_scanning() {
                     format!(
                         "{} projects · {} artifacts · {} so far",
@@ -871,15 +920,23 @@ impl ProjectPurge {
                         scan.artifacts.len(),
                         format_bytes(scan.total_bytes),
                     )
-                } else {
+                } else if let Some(duration_str) = &duration_opt {
                     format!(
                         "{} projects · {} artifacts · {} · {duration_str}",
                         scan.projects.len(),
                         scan.artifacts.len(),
                         format_bytes(scan.total_bytes),
                     )
+                } else {
+                    format!(
+                        "{} projects · {} artifacts · {}",
+                        scan.projects.len(),
+                        scan.artifacts.len(),
+                        format_bytes(scan.total_bytes),
+                    )
                 };
                 let tooltip = if let Some(stats) = self.scan_stats {
+                    let duration_str = format_duration_ms(stats.duration_ms);
                     let throughput = format_throughput(stats.files_scanned, stats.duration_ms);
                     let roots_info = if self.scan_roots.len() > 1 {
                         format!("{} workspaces scanned", self.scan_roots.len())
@@ -1030,10 +1087,11 @@ impl ProjectPurge {
                     {
                         trigger_multi_roots = Some(roots.clone());
                     }
-                    for root in roots.iter().take(6) {
+                    let visible_roots: Vec<&PathBuf> = roots.iter().take(6).collect();
+                    let labels = disambiguate_root_labels(&visible_roots);
+                    for (root, short) in visible_roots.into_iter().zip(labels) {
                         let root_str = root.display().to_string();
                         let active = self.path.trim().eq_ignore_ascii_case(&root_str);
-                        let short = short_root_label(root);
                         if ui
                             .add_enabled(
                                 !busy,
@@ -1115,7 +1173,7 @@ impl ProjectPurge {
                             theme::ACCENT_BORDER,
                             theme::ACCENT_LIGHT,
                         );
-                        let tip_w = (ui.available_width() - 96.0).max(80.0);
+                        let tip_w = (ui.available_width() - 108.0).max(80.0);
                         ui.allocate_ui_with_layout(
                             Vec2::new(tip_w, 18.0),
                             Layout::left_to_right(Align::Center),
@@ -1138,8 +1196,14 @@ impl ProjectPurge {
                                 .on_hover_text("Relaunch Lumina Pro elevated to unlock direct NTFS $MFT scanning")
                                 .clicked()
                             {
-                                match crate::cleaner::relaunch_as_admin_for_tab(Some("clean")) {
-                                    Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                                match crate::ui::app::relaunch_as_admin(ctx, Some("project-purge")) {
+                                    Ok(()) => {}
+                                    Err(CleanerError::Cancelled) => {
+                                        self.message = Some((
+                                            "Administrator elevation cancelled.".into(),
+                                            false,
+                                        ));
+                                    }
                                     Err(err) => self.message = Some((err.to_string(), true)),
                                 }
                             }
@@ -1311,23 +1375,29 @@ impl ProjectPurge {
                                     .strong()
                                     .color(theme::CLEANER_ACCENT_LIGHT),
                             );
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(&stats)
-                                        .size(11.0)
-                                        .color(theme::TEXT_SECONDARY),
-                                )
-                                .truncate(),
+                            let time_w = if snap.elapsed_ms > 0 { 48.0 } else { 0.0 };
+                            let stats_w = (ui.available_width() - time_w).max(40.0);
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(stats_w, 18.0),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&stats)
+                                                .size(11.0)
+                                                .color(theme::TEXT_SECONDARY),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(&stats);
+                                },
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if snap.elapsed_ms > 0 {
                                     ui.label(
-                                        RichText::new(format!(
-                                            "{:.1}s",
-                                            snap.elapsed_ms as f64 / 1000.0
-                                        ))
-                                        .size(10.5)
-                                        .color(theme::TEXT_MUTED),
+                                        RichText::new(format_duration_ms(snap.elapsed_ms))
+                                            .size(10.5)
+                                            .color(theme::TEXT_MUTED),
                                     );
                                 }
                             });
@@ -1374,13 +1444,18 @@ impl ProjectPurge {
                 PurgeMode::Permanent => "Permanently deleted",
             }
         };
+        let partial_suffix = if banner.result.partially_purged.is_empty() {
+            String::new()
+        } else {
+            format!(" · {} partial", banner.result.partially_purged.len())
+        };
         let summary = format!(
-            "{} freed · {} folders · {} files · {} skipped · {} ms",
+            "{} freed · {} folders{partial_suffix} · {} files · {} skipped · {}",
             format_bytes(banner.result.freed_bytes),
             banner.result.purged_paths.len(),
             format_count(banner.result.deleted_files),
             banner.result.skipped.len(),
-            banner.result.duration_ms
+            format_duration_ms(banner.result.duration_ms)
         );
 
         Frame::none()
@@ -1400,7 +1475,7 @@ impl ProjectPurge {
                                 theme::CLEANER_ACCENT_LIGHT
                             }),
                     );
-                    let right_w = if has_skips { 148.0 } else { 68.0 };
+                    let right_w = if has_skips { 168.0 } else { 68.0 };
                     let summary_w = (ui.available_width() - right_w).max(60.0);
                     ui.allocate_ui_with_layout(
                         Vec2::new(summary_w, 20.0),
@@ -1492,33 +1567,48 @@ impl ProjectPurge {
             .rounding(Rounding::same(8.0))
             .inner_margin(Margin::symmetric(9.0, 5.0))
             .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
+                ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    if scan.limited {
-                        theme::draw_pill_badge(
-                            ui,
-                            "Limit reached",
-                            theme::ACCENT_SOFT_BG,
-                            theme::ACCENT_BORDER,
-                            theme::ACCENT_LIGHT,
-                        );
-                    }
-                    ui.label(
-                        RichText::new(format!("{} reclaimable", format_bytes(scan.total_bytes)))
-                            .size(11.5)
-                            .strong()
-                            .color(theme::CLEANER_ACCENT_LIGHT),
+                    let right_w = 252.0;
+                    let left_w = (ui.available_width() - right_w).max(100.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(left_w, 22.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            if scan.limited {
+                                theme::draw_pill_badge(
+                                    ui,
+                                    "Limit reached",
+                                    theme::ACCENT_SOFT_BG,
+                                    theme::ACCENT_BORDER,
+                                    theme::ACCENT_LIGHT,
+                                );
+                            }
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} reclaimable",
+                                    format_bytes(scan.total_bytes)
+                                ))
+                                .size(11.5)
+                                .strong()
+                                .color(theme::CLEANER_ACCENT_LIGHT),
+                            );
+                            if stale_count > 0 {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!(
+                                            "· {} stale (>{DEFAULT_STALE_DAYS}d)",
+                                            format_bytes(stale_bytes)
+                                        ))
+                                        .size(11.0)
+                                        .color(theme::ACCENT_LIGHT),
+                                    )
+                                    .truncate(),
+                                );
+                            }
+                        },
                     );
-                    if stale_count > 0 {
-                        ui.label(
-                            RichText::new(format!(
-                                "· {} stale (>{DEFAULT_STALE_DAYS}d)",
-                                format_bytes(stale_bytes)
-                            ))
-                            .size(11.0)
-                            .color(theme::ACCENT_LIGHT),
-                        );
-                    }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 5.0;
@@ -2300,13 +2390,22 @@ impl ProjectPurge {
                             .show(ui, |ui| {
                                 for (path, bytes) in &selected_list {
                                     ui.horizontal(|ui| {
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(path.display().to_string())
-                                                    .size(10.5)
-                                                    .color(theme::TEXT_SECONDARY),
-                                            )
-                                            .truncate(),
+                                        let path_str = path.display().to_string();
+                                        let path_w = (ui.available_width() - 74.0).max(80.0);
+                                        ui.allocate_ui_with_layout(
+                                            Vec2::new(path_w, 18.0),
+                                            Layout::left_to_right(Align::Center),
+                                            |ui| {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(&path_str)
+                                                            .size(10.5)
+                                                            .color(theme::TEXT_SECONDARY),
+                                                    )
+                                                    .truncate(),
+                                                )
+                                                .on_hover_text(&path_str);
+                                            },
                                         );
                                         ui.with_layout(
                                             Layout::right_to_left(Align::Center),
@@ -2488,11 +2587,31 @@ fn rebuild_project_groups_after_purge(scan: &mut ProjectScan) {
     projects.sort_by(|a, b| {
         b.total_bytes
             .cmp(&a.total_bytes)
-            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| cmp_ascii_ignore_case(&a.name, &b.name))
     });
     scan.projects = projects;
     scan.total_bytes = total_bytes;
     scan.total_files = total_files;
+}
+
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .map(str::to_owned)
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "unknown panic".into())
+}
+
+#[inline]
+fn cmp_ascii_ignore_case(a: &str, b: &str) -> std::cmp::Ordering {
+    for (ba, bb) in a.bytes().zip(b.bytes()) {
+        let ord = ba.to_ascii_lowercase().cmp(&bb.to_ascii_lowercase());
+        if ord != std::cmp::Ordering::Equal {
+            return ord;
+        }
+    }
+    a.len().cmp(&b.len())
 }
 
 fn compute_selected_summary(
@@ -2517,6 +2636,72 @@ fn short_root_label(path: &Path) -> String {
         .map(|n| n.to_string_lossy().into_owned())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| path.display().to_string())
+}
+
+fn disambiguate_root_labels(roots: &[&PathBuf]) -> Vec<String> {
+    let base: Vec<String> = roots.iter().map(|r| short_root_label(r)).collect();
+    let mut counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::with_capacity(base.len());
+    for lbl in &base {
+        *counts.entry(lbl.to_ascii_lowercase()).or_insert(0) += 1;
+    }
+
+    let mut out: Vec<String> = roots
+        .iter()
+        .zip(&base)
+        .map(|(path, lbl)| {
+            if counts
+                .get(&lbl.to_ascii_lowercase())
+                .copied()
+                .unwrap_or(0)
+                > 1
+            {
+                if let Some(hint) = root_disambiguator(path) {
+                    return format!("{lbl} ({hint})");
+                }
+            }
+            lbl.clone()
+        })
+        .collect();
+
+    // If two paths share both folder name and drive letter (e.g. `C:\Users\dev\Projects` and
+    // `C:\Work\Projects`), fall back to parent folder name for remaining duplicates.
+    let mut out_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::with_capacity(out.len());
+    for lbl in &out {
+        *out_counts.entry(lbl.to_ascii_lowercase()).or_insert(0) += 1;
+    }
+    for (idx, path) in roots.iter().enumerate() {
+        if out_counts
+            .get(&out[idx].to_ascii_lowercase())
+            .copied()
+            .unwrap_or(0)
+            > 1
+        {
+            if let Some(parent) = path
+                .parent()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy())
+                .filter(|s| !s.is_empty())
+            {
+                out[idx] = format!("{} ({parent})", base[idx]);
+            }
+        }
+    }
+    out
+}
+
+fn root_disambiguator(path: &Path) -> Option<String> {
+    let s = path.to_string_lossy();
+    let bytes = s.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        Some(format!("{}:", (bytes[0] as char).to_ascii_uppercase()))
+    } else {
+        path.parent()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|n| !n.is_empty())
+    }
 }
 
 fn format_stale_badge(stale_days: u64) -> (String, Color32) {
@@ -2782,7 +2967,11 @@ mod tests {
     fn project_purge_layout_and_columns_align_at_supported_widths() {
         let mut purge = ProjectPurge::default();
         purge.path = r"E:\Projects".into();
-        purge.discovered_roots = Some(vec![PathBuf::from(r"E:\Projects")]);
+        purge.discovered_roots = Some(vec![
+            PathBuf::from(r"C:\Users\dev\Projects"),
+            PathBuf::from(r"D:\Dev"),
+            PathBuf::from(r"E:\Dev"),
+        ]);
         purge.discovered_drives = Some(vec![PathBuf::from(r"C:\"), PathBuf::from(r"E:\")]);
         let scan = fixture_scan();
         purge.selected.insert(scan.artifacts[1].path.clone());
@@ -2799,6 +2988,28 @@ mod tests {
 
         let ctx = Context::default();
         theme::apply_theme(&ctx);
+
+        // Verify duplicate workspace folder names (`D:\Dev`, `E:\Dev`) get disambiguated chips.
+        let dup_roots = [
+            PathBuf::from(r"C:\Users\dev\GitHub"),
+            PathBuf::from(r"D:\Dev"),
+            PathBuf::from(r"E:\Dev"),
+        ];
+        let dup_refs: Vec<&PathBuf> = dup_roots.iter().collect();
+        assert_eq!(
+            disambiguate_root_labels(&dup_refs),
+            vec!["GitHub", "Dev (D:)", "Dev (E:)"]
+        );
+
+        let same_drive_dups = [
+            PathBuf::from(r"C:\Users\dev\Projects"),
+            PathBuf::from(r"C:\Work\Projects"),
+        ];
+        let same_refs: Vec<&PathBuf> = same_drive_dups.iter().collect();
+        assert_eq!(
+            disambiguate_root_labels(&same_refs),
+            vec!["Projects (dev)", "Projects (Work)"]
+        );
 
         for (width, height) in [(720.0, 560.0), (960.0, 680.0), (1200.0, 760.0)] {
             let output = ctx.run(
@@ -2920,6 +3131,7 @@ mod tests {
                 mode: PurgeMode::Permanent,
                 freed_bytes: 512 * 1024 * 1024,
                 purged_paths: vec![PathBuf::from(r"E:\Projects\old\target")],
+                partially_purged: Vec::new(),
                 deleted_files: 4_200,
                 deleted_dirs: 85,
                 skipped: vec![PurgeSkippedItem {
@@ -2935,6 +3147,28 @@ mod tests {
 
         let ctx = Context::default();
         theme::apply_theme(&ctx);
+
+        // Verify duplicate workspace folder names (`D:\Dev`, `E:\Dev`) get disambiguated chips.
+        let dup_roots = [
+            PathBuf::from(r"C:\Users\dev\GitHub"),
+            PathBuf::from(r"D:\Dev"),
+            PathBuf::from(r"E:\Dev"),
+        ];
+        let dup_refs: Vec<&PathBuf> = dup_roots.iter().collect();
+        assert_eq!(
+            disambiguate_root_labels(&dup_refs),
+            vec!["GitHub", "Dev (D:)", "Dev (E:)"]
+        );
+
+        let same_drive_dups = [
+            PathBuf::from(r"C:\Users\dev\Projects"),
+            PathBuf::from(r"C:\Work\Projects"),
+        ];
+        let same_refs: Vec<&PathBuf> = same_drive_dups.iter().collect();
+        assert_eq!(
+            disambiguate_root_labels(&same_refs),
+            vec!["Projects (dev)", "Projects (Work)"]
+        );
         for (width, height) in [(720.0, 680.0), (960.0, 720.0)] {
             let output = ctx.run(
                 egui::RawInput {
@@ -3004,7 +3238,11 @@ mod tests {
 
         let mut purge = ProjectPurge::default();
         purge.path = r"E:\Projects".into();
-        purge.discovered_roots = Some(vec![PathBuf::from(r"E:\Projects")]);
+        purge.discovered_roots = Some(vec![
+            PathBuf::from(r"C:\Users\dev\Projects"),
+            PathBuf::from(r"D:\Dev"),
+            PathBuf::from(r"E:\Dev"),
+        ]);
         purge.discovered_drives = Some(vec![PathBuf::from(r"C:\"), PathBuf::from(r"E:\")]);
         purge.scan_roots = vec![PathBuf::from(r"E:\Projects")];
         purge.job = Some(ActiveJob {
@@ -3028,6 +3266,28 @@ mod tests {
 
         let ctx = Context::default();
         theme::apply_theme(&ctx);
+
+        // Verify duplicate workspace folder names (`D:\Dev`, `E:\Dev`) get disambiguated chips.
+        let dup_roots = [
+            PathBuf::from(r"C:\Users\dev\GitHub"),
+            PathBuf::from(r"D:\Dev"),
+            PathBuf::from(r"E:\Dev"),
+        ];
+        let dup_refs: Vec<&PathBuf> = dup_roots.iter().collect();
+        assert_eq!(
+            disambiguate_root_labels(&dup_refs),
+            vec!["GitHub", "Dev (D:)", "Dev (E:)"]
+        );
+
+        let same_drive_dups = [
+            PathBuf::from(r"C:\Users\dev\Projects"),
+            PathBuf::from(r"C:\Work\Projects"),
+        ];
+        let same_refs: Vec<&PathBuf> = same_drive_dups.iter().collect();
+        assert_eq!(
+            disambiguate_root_labels(&same_refs),
+            vec!["Projects (dev)", "Projects (Work)"]
+        );
         for (width, height) in [(720.0, 620.0), (960.0, 680.0)] {
             let output = ctx.run(
                 egui::RawInput {
@@ -3121,6 +3381,28 @@ mod tests {
 
         let ctx = Context::default();
         theme::apply_theme(&ctx);
+
+        // Verify duplicate workspace folder names (`D:\Dev`, `E:\Dev`) get disambiguated chips.
+        let dup_roots = [
+            PathBuf::from(r"C:\Users\dev\GitHub"),
+            PathBuf::from(r"D:\Dev"),
+            PathBuf::from(r"E:\Dev"),
+        ];
+        let dup_refs: Vec<&PathBuf> = dup_roots.iter().collect();
+        assert_eq!(
+            disambiguate_root_labels(&dup_refs),
+            vec!["GitHub", "Dev (D:)", "Dev (E:)"]
+        );
+
+        let same_drive_dups = [
+            PathBuf::from(r"C:\Users\dev\Projects"),
+            PathBuf::from(r"C:\Work\Projects"),
+        ];
+        let same_refs: Vec<&PathBuf> = same_drive_dups.iter().collect();
+        assert_eq!(
+            disambiguate_root_labels(&same_refs),
+            vec!["Projects (dev)", "Projects (Work)"]
+        );
         for (width, height) in [(720.0, 640.0), (960.0, 700.0), (1200.0, 760.0)] {
             let output = ctx.run(
                 egui::RawInput {
@@ -3163,5 +3445,95 @@ mod tests {
                 "missing Run as Admin MFT tip button at {width}"
             );
         }
+    }
+
+    #[test]
+    fn cancelling_scan_preserves_streamed_artifacts_and_clears_busy_state() {
+        let scan = fixture_scan();
+        let (done_tx, done_rx) = mpsc::channel();
+        let (art_tx, art_rx) = mpsc::channel();
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let progress = Arc::new(Mutex::new(ProjectStreamProgress::default()));
+
+        let mut purge = ProjectPurge::default();
+        purge.path = r"E:\Projects".into();
+        purge.scan_roots = vec![PathBuf::from(r"E:\Projects")];
+        purge.job = Some(ActiveJob {
+            rx: done_rx,
+            kind: JobKind::Scan {
+                cancel: Arc::clone(&cancel_flag),
+                progress,
+                artifact_rx: art_rx,
+                multi_root: false,
+            },
+        });
+
+        art_tx.send(scan.artifacts[0].clone()).unwrap();
+        assert!(!purge.poll());
+        assert_eq!(purge.scan.as_ref().unwrap().artifacts.len(), 1);
+
+        cancel_flag.store(true, Ordering::Relaxed);
+        done_tx.send(Err(CleanerError::Cancelled)).unwrap();
+        assert!(!purge.poll());
+        assert!(!purge.is_busy());
+        let (msg, is_err) = purge.message.as_ref().expect("cancel message");
+        assert!(!is_err);
+        assert!(msg.contains("1 artifacts"));
+        assert_eq!(purge.scan.as_ref().unwrap().artifacts.len(), 1);
+    }
+
+    #[test]
+    fn partial_permanent_purge_updates_remaining_artifact_size_and_triggers_refresh() {
+        let mut purge = ProjectPurge::default();
+        let scan = fixture_scan();
+        let target_path = scan.artifacts[1].path.clone(); // web-dashboard/node_modules: 840 MB, 42_100 files
+        purge.scan = Some(scan);
+        purge.selected.insert(target_path.clone());
+
+        let (tx, rx) = mpsc::channel();
+        purge.job = Some(ActiveJob {
+            rx,
+            kind: JobKind::Purge {
+                mode: PurgeMode::Permanent,
+                cancel: Arc::new(AtomicBool::new(false)),
+                progress: Arc::new(Mutex::new(ProjectPurgeProgress::default())),
+            },
+        });
+
+        tx.send(Ok(Completed::Purged(ProjectPurgeResult {
+            mode: PurgeMode::Permanent,
+            freed_bytes: 800_000_000,
+            purged_paths: Vec::new(),
+            partially_purged: vec![project::PurgePartialItem {
+                path: target_path.clone(),
+                freed_bytes: 800_000_000,
+                deleted_files: 42_000,
+            }],
+            deleted_files: 42_000,
+            deleted_dirs: 120,
+            skipped: vec![PurgeSkippedItem {
+                path: target_path.join("busy.node"),
+                reason: SkippedItemReason::InUseLocked,
+                detail: "Locked".into(),
+            }],
+            duration_ms: 120,
+            cancelled: false,
+        })))
+        .unwrap();
+
+        let refreshed = purge.poll();
+        assert!(
+            refreshed,
+            "partial purge that freed bytes must signal host to refresh drive free space"
+        );
+        let updated_scan = purge.scan.as_ref().unwrap();
+        let remaining = updated_scan
+            .artifacts
+            .iter()
+            .find(|a| a.path == target_path)
+            .expect("partially purged folder remains listed");
+        assert_eq!(remaining.bytes, 40_000_000);
+        assert_eq!(remaining.files, 100);
+        assert_eq!(updated_scan.total_bytes, 3_920_000_000 - 800_000_000);
     }
 }

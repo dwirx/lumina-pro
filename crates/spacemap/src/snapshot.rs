@@ -81,8 +81,12 @@ pub fn write(tree: &SpaceTree, w: impl Write) -> io::Result<()> {
         escape(&tree.root_path().to_string_lossy())
     )?;
     // Build relative paths top-down without re-walking ancestors for every node.
+    let live = tree.live_mask();
     let mut rel: Vec<String> = vec![String::new(); tree.len()];
     for (i, node) in tree.nodes().iter().enumerate() {
+        if !live[i] {
+            continue;
+        }
         if i != ROOT as usize {
             let p = &rel[node.parent as usize];
             rel[i] = if p.is_empty() {

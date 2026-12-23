@@ -6,7 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-Space explorer (diskray-style) work since `v0.2.0-beta.16` (`c048588`).
+## [0.2.0-beta.17] - 2026-12-23
+
+Space explorer (diskray-style), Win32/MFT performance, Run-as-Admin, Clean Scan, Project Purge, and stability work since `v0.2.0-beta.16` (`c048588`).
 
 ### Added
 
@@ -24,6 +26,7 @@ Space explorer (diskray-style) work since `v0.2.0-beta.16` (`c048588`).
   - **Scan snapshots** saved per scanned root under `%LOCALAPPDATA%\LuminaPro\snapshots` so Change over time works across runs: one per day, the last six days.
   - Mouse and keys: double-click opens a folder (zoom) or a file; right-click for Open / Show in folder / Copy path / selection / Recycle Bin; Enter zooms into the selected folder; Backspace or Alt+↑ goes up; Alt+←/→ back/forward; Esc clears the highlight.
 - A standalone demo (any OS): `cargo run -p spacemap --release --example explorer -- <folder>`.
+- **MCP server** (`lumina-pro --mcp`) so an agent can read status, set brightness and volume, list drives, scan cleanup categories, and open a GUI tab. It does not delete files. See `docs/mcp.md`.
 
 ### Changed
 
@@ -35,11 +38,18 @@ Space explorer (diskray-style) work since `v0.2.0-beta.16` (`c048588`).
   - Snapshots follow Local Storage's *Record scan history* switch and retention setting, and *Clear scan history* deletes them.
   - Theme colours and the byte format (e.g. `1.25 TB`) match the rest of Lumina.
   - The Space explorer tree stores children in one flat array and shares file and folder names with the scan result instead of copying them, which lowers its memory overhead.
+- Space explorer's treemap reuses the scan's existing size order and inserts only the combined small-files tile, avoiding extra sorting, allocations, and rectangle copies on layout.
 - The Win32 scanners now measure real **size on disk** for NTFS-compressed, sparse and cloud placeholder files (`GetCompressedFileSizeW`) instead of always rounding the size to 4 KB clusters, and count **OneDrive online-only files** (cloud reparse tags) at their file size with nothing on disk. Directory reparse points (junctions, symlinks, mount points) are still never followed.
 - The non-Windows scanner paths use allocated blocks from `stat`.
 - The repository is now a Cargo workspace (`lumina-pro` + `crates/spacemap`); CI also runs the spacemap tests on Linux and macOS.
 
 ### Fixed
+
+- **Quit Lumina Pro** wakes and closes the main window even when it is hidden in the Windows notification area. Closing with **X** still hides to the tray when Run in Background is enabled.
+- Storage **Restore defaults** resets only scan history, operation logs, retention, and the start page. Space explorer and background settings stay.
+- Project Purge no longer dies while measuring a very deep folder such as nested `node_modules`. The scan reports the panic text instead of "stopped unexpectedly" when something else fails.
+- Project Purge measures deep folders with `FileFullDirectoryInfo` on a heap stack instead of one `stat` per file, and still will not overflow the scan thread.
+- Project Purge no longer panics when a folder name contains non-ASCII characters. The `cmake-build-` check compared bytes, so a scan of a whole drive such as `F:\` can finish.
 
 - Turbo MFT and the Win32 scanner now apply the same reparse-point rule: junctions, symlinks and other name surrogates are skipped, cloud folders are entered, and OneDrive placeholders, WOF-compressed (Compact OS) and deduplicated files are counted.
 - Turbo MFT now adds the allocation of the `WofCompressedData` stream to size on disk, so Compact OS files no longer look smaller on disk than in the Win32 scan.
@@ -51,8 +61,14 @@ Space explorer (diskray-style) work since `v0.2.0-beta.16` (`c048588`).
 - For tiny files stored inside their MFT record, size on disk can differ between the Win32 scan and Turbo MFT.
 - ProjFS and other non-cloud reparse folders are skipped.
 - Items moved to the Recycle Bin cannot be restored from within Lumina.
-- *Restore defaults* in the Storage tab also resets the saved Space explorer settings.
-- Tested on Windows builds under Wine only, not yet on real Windows.
+- Tested and verified natively on Windows 10/11 x64 (`lumina-pro.exe` & `spacemap` `explorer.exe`).
+
+### Added (Post-integration Polish & Hardening)
+
+- **UI Alignment & Responsiveness**: Virtualized Space Explorer tree panel (`ScrollArea::show_rows`), responsive 1/2-row top bar & collapsing breadcrumbs, theme-aware light/dark `ChromeColors`, emerald Analyze mode switcher with inline focused-item controls, and duplicate workspace label disambiguation (`Dev (D:)` / `Dev (E:)`) in Project Purge.
+- **Performance Upgrades**: Upgraded Win32 directory scanning (`scanner.rs`, `targets.rs`, `project.rs`) to `CreateFileW` + `GetFileInformationByHandleEx(FileFullDirectoryInfo)` with reusable TLS buffers, double-buffered overlapped NTFS `$MFT` parsing, parallel Rayon cushion rasterization, zero-alloc `filter::glob_match`, single-pass `ideas::compute`, and background disk-accounting / tree drops.
+- **Run-as-Admin & MCP Hardening**: Reliable `ShellExecuteExW` UAC elevation with `--elevated-relaunch` mutex handoff, `close_to_tray` bypass, calm non-error UAC cancel handling, sub-tab preservation (`project-purge`, `system-cleanup`, `analyze:<path>`, etc.), and strict JSON-RPC validation + stdio detachment in `lumina-pro --mcp`.
+- **Stability & Safety Fixes**: Fixed `eframe`/`wgpu` startup `nvoglv64.dll` (`0xC0000005`) crash by preferring `Backends::PRIMARY` over simultaneous `PRIMARY | GL`, prevented `TileKind::Rest` accidental parent deletion, eliminated `.msi` double-counting in Clean Scan, tightened `FILE_FULL_DIR_INFO` bounds checks, and enforced strict junction/reparse-point safety across scan and purge.
 
 > Note: the message of commit `a1eef1f` lost the text `$REPARSE_POINT` (the shell expanded it); it should read "Turbo MFT reads the `$REPARSE_POINT` tag".
 

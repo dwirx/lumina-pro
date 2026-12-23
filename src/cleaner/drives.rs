@@ -331,63 +331,190 @@ pub fn is_elevated() -> bool {
     false
 }
 
-/// Formats CLI arguments to forward when relaunching with UAC Administrator elevation,
-/// optionally replacing/adding `--tab <target_tab>` so the elevated window reopens on the
-/// exact tab the user was working in.
+/// Quotes a single CLI argument following Windows `CommandLineToArgvW` / MSVC CRT rules,
+/// properly doubling backslashes that precede embedded quotes or the closing quote (such as
+/// trailing backslashes on Windows drive roots like `analyze:D:\My Folder\`).
+#[cfg(any(windows, test))]
+fn quote_windows_arg(arg: &str) -> String {
+    let needs_quotes = arg.is_empty()
+        || arg
+            .chars()
+            .any(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0b' | '"'));
+    if !needs_quotes {
+        return arg.to_owned();
+    }
+
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        match ch {
+            '\\' => backslashes += 1,
+            '"' => {
+                for _ in 0..(backslashes * 2 + 1) {
+                    out.push('\\');
+                }
+                out.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                for _ in 0..backslashes {
+                    out.push('\\');
+                }
+                out.push(ch);
+                backslashes = 0;
+            }
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+/// Returns `true` when `arg` is a startup/background/relaunch flag that must be stripped
+/// when relaunching interactively as Administrator.
+#[cfg(any(windows, test))]
+fn is_stripped_relaunch_flag(arg: &str) -> bool {
+    arg.eq_ignore_ascii_case("--background")
+        || arg.eq_ignore_ascii_case("--minimized")
+        || arg.eq_ignore_ascii_case("--startup")
+        || arg.eq_ignore_ascii_case("--elevated-relaunch")
+}
+
+/// Formats CLI arguments to forward when relaunching with UAC Administrator elevation:
+/// - strips `--background`, `--minimized`, `--startup`, and any prior `--elevated-relaunch`
+///   so the elevated window always opens visibly in the foreground
+/// - deduplicates/replaces `--tab <TAB>` / `--tab=<TAB>` so the elevated window reopens on
+///   the exact tab or sub-view the user was working in
+/// - appends `--elevated-relaunch` so the new elevated process performs clean single-instance
+///   handoff instead of focusing the exiting non-elevated instance
+/// - quotes arguments safely per Windows `CommandLineToArgvW` rules.
+#[cfg(any(windows, test))]
 fn build_relaunch_params(existing_args: &[String], target_tab: Option<&str>) -> String {
-    let mut forwarded: Vec<String> = Vec::with_capacity(existing_args.len() + 2);
-    let mut skip_next = false;
+    let mut forwarded: Vec<String> = Vec::with_capacity(existing_args.len() + 3);
+    let mut preserved_tab: Option<String> = None;
+    let mut expect_tab_value = false;
 
     for arg in existing_args {
-        if skip_next {
-            skip_next = false;
+        if expect_tab_value {
+            expect_tab_value = false;
+            let trimmed = arg.trim();
+            if !trimmed.is_empty() {
+                preserved_tab = Some(trimmed.to_owned());
+            }
             continue;
         }
-        if target_tab.is_some() {
-            if arg == "--tab" {
-                skip_next = true;
-                continue;
+        if is_stripped_relaunch_flag(arg) {
+            continue;
+        }
+        if arg.eq_ignore_ascii_case("--tab") {
+            expect_tab_value = true;
+            continue;
+        }
+        if arg.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("--tab=")) {
+            let trimmed = arg[6..].trim();
+            if !trimmed.is_empty() {
+                preserved_tab = Some(trimmed.to_owned());
             }
-            if arg.starts_with("--tab=") {
-                continue;
-            }
+            continue;
         }
         forwarded.push(arg.clone());
     }
 
-    if let Some(tab) = target_tab {
-        let trimmed = tab.trim();
-        if !trimmed.is_empty() {
-            forwarded.push("--tab".to_owned());
-            forwarded.push(trimmed.to_owned());
-        }
+    forwarded.push("--elevated-relaunch".to_owned());
+
+    let effective_tab = target_tab
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or(preserved_tab);
+
+    if let Some(tab) = effective_tab {
+        forwarded.push("--tab".to_owned());
+        forwarded.push(tab);
     }
 
     forwarded
         .into_iter()
-        .map(|arg| {
-            if arg.contains(' ') || arg.contains('\t') {
-                format!("\"{}\"", arg.replace('"', "\\\""))
-            } else {
-                arg
-            }
-        })
+        .map(|arg| quote_windows_arg(&arg))
         .collect::<Vec<_>>()
         .join(" ")
 }
 
-/// Relaunches the current executable with UAC Administrator elevation (`ShellExecuteW` `"runas"`),
-/// optionally opening directly to a specific GUI tab (`"controls"`, `"cleaner"`, `"wiztree"`).
+/// Extracts a Win32 error code from a `FACILITY_WIN32` (`0x8007xxxx`) `HRESULT`.
+#[cfg(any(windows, test))]
+fn win32_code_from_hresult(hresult: i32) -> Option<u32> {
+    let bits = hresult as u32;
+    if (bits & 0xFFFF_0000) == 0x8007_0000 {
+        Some(bits & 0xFFFF)
+    } else {
+        None
+    }
+}
+
+/// Maps a Win32 error code returned by `ShellExecuteExW("runas")` into a user-friendly [`CleanerError`].
+#[cfg(any(windows, test))]
+fn classify_shell_execute_win32_error(code: u32) -> CleanerError {
+    const ERROR_FILE_NOT_FOUND: u32 = 2;
+    const ERROR_PATH_NOT_FOUND: u32 = 3;
+    const ERROR_ACCESS_DENIED: u32 = 5;
+    const ERROR_CANCELLED: u32 = 1223;
+
+    match code {
+        ERROR_CANCELLED => CleanerError::Cancelled,
+        ERROR_ACCESS_DENIED => CleanerError::Io(
+            "Administrator elevation was denied by Windows policy or permissions.".into(),
+        ),
+        ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => {
+            CleanerError::Io("Could not locate lumina-pro.exe for Administrator relaunch.".into())
+        }
+        other => CleanerError::Io(format!(
+            "Administrator relaunch failed (Windows error {other})."
+        )),
+    }
+}
+
+/// Relaunches the current executable with UAC Administrator elevation (`ShellExecuteExW` `"runas"`),
+/// preserving the working directory and opening directly to `target_tab` (e.g. `"clean"`,
+/// `"system-cleanup"`, `"project-purge"`, `"analyze"`, `"optimize"`, `"startup"`,
+/// `"network:applications"`).
+///
+/// On `Ok(())`, immediately releases the primary GUI single-instance mutex and sets the
+/// process-wide relaunch-exit signal so the current non-elevated instance exits cleanly without
+/// getting intercepted by `run_in_background` / close-to-tray.
+///
+/// On `Err(CleanerError::Cancelled)` (user clicked No/Cancel on UAC) or any other error, the
+/// current instance remains untouched and keeps its single-instance lock.
 #[cfg(windows)]
 pub fn relaunch_as_admin_for_tab(target_tab: Option<&str>) -> Result<(), CleanerError> {
+    use std::mem::size_of;
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::Shell::ShellExecuteW;
-    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    use windows::Win32::System::Threading::GetCurrentProcessId;
+    use windows::Win32::UI::Shell::{
+        ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowThreadProcessId, SW_SHOWNORMAL,
+    };
+
+    if is_elevated() {
+        return Err(CleanerError::Io(
+            "Lumina Pro is already running with Administrator privileges.".into(),
+        ));
+    }
 
     let exe = std::env::current_exe()
         .map_err(|e| CleanerError::Io(format!("failed to locate current executable: {e}")))?;
     let exe_clean = strip_extended_prefix(&exe);
+
+    let work_dir = std::env::current_dir()
+        .ok()
+        .map(|p| strip_extended_prefix(&p))
+        .filter(|p| p.is_dir())
+        .or_else(|| exe_clean.parent().map(Path::to_path_buf));
 
     let existing: Vec<String> = std::env::args().skip(1).collect();
     let params_joined = build_relaunch_params(&existing, target_tab);
@@ -409,27 +536,69 @@ pub fn relaunch_as_admin_for_tab(target_tab: Option<&str>) -> Result<(), Cleaner
         PCWSTR(params_w.as_ptr())
     };
 
-    // SAFETY: `verb_w`, `file_w`, and `params_pcw` (when non-null) are NUL-terminated UTF-16 strings alive for the call.
-    let res = unsafe {
-        ShellExecuteW(
-            HWND::default(),
-            PCWSTR(verb_w.as_ptr()),
-            PCWSTR(file_w.as_ptr()),
-            params_pcw,
-            PCWSTR::null(),
-            SW_SHOWNORMAL,
-        )
+    let dir_w: Vec<u16> = match work_dir {
+        Some(dir) => {
+            let mut v: Vec<u16> = dir.to_string_lossy().encode_utf16().collect();
+            v.push(0);
+            v
+        }
+        None => Vec::new(),
+    };
+    let dir_pcw = if dir_w.is_empty() {
+        PCWSTR::null()
+    } else {
+        PCWSTR(dir_w.as_ptr())
     };
 
-    let code = res.0 as isize;
-    if code > 32 {
-        Ok(())
-    } else if code == 5 || code == 1223 {
-        Err(CleanerError::Cancelled)
-    } else {
-        Err(CleanerError::Io(format!(
-            "elevation prompt declined or failed (ShellExecuteW code {code})"
-        )))
+    // Parent the UAC prompt to our own foreground window when available so consent.exe centers
+    // over Lumina Pro rather than flashing unfocused on the taskbar.
+    // SAFETY: `GetForegroundWindow`, `GetCurrentProcessId`, and `GetWindowThreadProcessId` are
+    // read-only Win32 queries with valid stack out-pointers.
+    let parent_hwnd = unsafe {
+        let fg = GetForegroundWindow();
+        if !fg.0.is_null() {
+            let mut fg_pid = 0u32;
+            GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+            if fg_pid == GetCurrentProcessId() {
+                fg
+            } else {
+                HWND::default()
+            }
+        } else {
+            HWND::default()
+        }
+    };
+
+    let mut sei = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+        hwnd: parent_hwnd,
+        lpVerb: PCWSTR(verb_w.as_ptr()),
+        lpFile: PCWSTR(file_w.as_ptr()),
+        lpParameters: params_pcw,
+        lpDirectory: dir_pcw,
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+
+    // SAFETY: All `PCWSTR` buffers (`verb_w`, `file_w`, `params_w`, `dir_w`) are NUL-terminated
+    // UTF-16 slices alive for the full synchronous duration of `ShellExecuteExW`.
+    match unsafe { ShellExecuteExW(&mut sei) } {
+        Ok(()) => {
+            // Immediately release the single-instance mutex and mark this process for clean
+            // non-tray-intercepted exit so the elevated child takes over seamlessly.
+            crate::backend::background::request_relaunch_exit();
+            Ok(())
+        }
+        Err(err) => {
+            if let Some(code) = win32_code_from_hresult(err.code().0) {
+                Err(classify_shell_execute_win32_error(code))
+            } else {
+                Err(CleanerError::Io(format!(
+                    "Administrator relaunch failed ({err})."
+                )))
+            }
+        }
     }
 }
 
@@ -666,20 +835,112 @@ mod tests {
 
     #[test]
     fn build_relaunch_params_sets_or_replaces_tab_cleanly() {
-        assert_eq!(build_relaunch_params(&[], None), "");
-        assert_eq!(build_relaunch_params(&[], Some("cleaner")), "--tab cleaner");
+        assert_eq!(build_relaunch_params(&[], None), "--elevated-relaunch");
         assert_eq!(
-            build_relaunch_params(&["--tab".into(), "controls".into()], Some("wiztree")),
-            "--tab wiztree"
+            build_relaunch_params(&[], Some("clean")),
+            "--elevated-relaunch --tab clean"
         );
         assert_eq!(
-            build_relaunch_params(&["--tab=controls".into()], Some("cleaner")),
-            "--tab cleaner"
+            build_relaunch_params(&[], Some("project-purge")),
+            "--elevated-relaunch --tab project-purge"
         );
         assert_eq!(
-            build_relaunch_params(&["--custom".into(), "with space".into()], Some("cleaner")),
-            "--custom \"with space\" --tab cleaner"
+            build_relaunch_params(&["--tab".into(), "controls".into()], Some("analyze")),
+            "--elevated-relaunch --tab analyze"
         );
+        assert_eq!(
+            build_relaunch_params(&["--tab=controls".into()], Some("system-cleanup")),
+            "--elevated-relaunch --tab system-cleanup"
+        );
+        assert_eq!(
+            build_relaunch_params(&["--custom".into(), "with space".into()], Some("clean")),
+            "--custom \"with space\" --elevated-relaunch --tab clean"
+        );
+    }
+
+    #[test]
+    fn build_relaunch_params_strips_background_flags_and_deduplicates_tabs() {
+        assert_eq!(
+            build_relaunch_params(
+                &[
+                    "--background".into(),
+                    "--minimized".into(),
+                    "--startup".into(),
+                    "--elevated-relaunch".into(),
+                    "--tab".into(),
+                    "controls".into(),
+                    "--tab=status".into(),
+                ],
+                Some("network:applications"),
+            ),
+            "--elevated-relaunch --tab network:applications"
+        );
+        // When target_tab is None, keep only the last valid --tab while stripping background flags.
+        assert_eq!(
+            build_relaunch_params(
+                &[
+                    "--background".into(),
+                    "--tab".into(),
+                    "controls".into(),
+                    "--tab=optimize".into(),
+                ],
+                None,
+            ),
+            "--elevated-relaunch --tab optimize"
+        );
+        // Trailing bare --tab with no value must not panic.
+        assert_eq!(
+            build_relaunch_params(&["--tab".into()], Some("startup")),
+            "--elevated-relaunch --tab startup"
+        );
+        // Non-ASCII arguments crossing byte index 6 must not panic.
+        assert_eq!(
+            build_relaunch_params(&["--äbcdef".into()], Some("clean")),
+            "--äbcdef --elevated-relaunch --tab clean"
+        );
+    }
+
+    #[test]
+    fn quote_windows_arg_handles_spaces_quotes_and_trailing_backslashes() {
+        assert_eq!(quote_windows_arg("clean"), "clean");
+        assert_eq!(quote_windows_arg(""), "\"\"");
+        assert_eq!(quote_windows_arg("hello world"), "\"hello world\"");
+        assert_eq!(quote_windows_arg(r#"say "hi""#), r#""say \"hi\"""#);
+        // Trailing backslash in a quoted path MUST be doubled so it doesn't escape the closing quote.
+        assert_eq!(
+            quote_windows_arg(r"analyze:D:\My Projects\"),
+            r#""analyze:D:\My Projects\\""#
+        );
+        // Backslashes immediately before an embedded quote are doubled plus one escape backslash.
+        assert_eq!(quote_windows_arg(r#"a\"b"#), r#""a\\\"b""#);
+        // Backslashes not before a quote remain untouched.
+        assert_eq!(quote_windows_arg(r"C:\Program Files\App"), r#""C:\Program Files\App""#);
+        // Unquoted path with no whitespace/quotes needs no quoting.
+        assert_eq!(quote_windows_arg(r"analyze:C:\"), r"analyze:C:\");
+    }
+
+    #[test]
+    fn shell_execute_error_classification_distinguishes_uac_cancel_from_failures() {
+        assert_eq!(win32_code_from_hresult(0x8007_04C7_u32 as i32), Some(1223));
+        assert_eq!(win32_code_from_hresult(0x8007_0005_u32 as i32), Some(5));
+        assert_eq!(win32_code_from_hresult(0x8000_4005_u32 as i32), None);
+
+        assert_eq!(
+            classify_shell_execute_win32_error(1223),
+            CleanerError::Cancelled
+        );
+        assert!(matches!(
+            classify_shell_execute_win32_error(5),
+            CleanerError::Io(msg) if msg.contains("denied")
+        ));
+        assert!(matches!(
+            classify_shell_execute_win32_error(2),
+            CleanerError::Io(msg) if msg.contains("lumina-pro.exe")
+        ));
+        assert!(matches!(
+            classify_shell_execute_win32_error(87),
+            CleanerError::Io(msg) if msg.contains("87")
+        ));
     }
 
     #[test]

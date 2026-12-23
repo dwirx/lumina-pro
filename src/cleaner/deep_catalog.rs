@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::cache_catalog::{child_directories, is_plain_dir};
+use super::cache_catalog::{child_directories, is_plain_dir, is_plain_dir_under_verified_base};
 use super::developer::old_file_metadata;
 use super::scanner::{enumerate_dir_fast, FastDirEntry};
 
@@ -231,7 +231,9 @@ pub(super) fn rule_count() -> usize {
 }
 
 pub(super) fn old_installer(path: &Path, metadata: &Metadata) -> bool {
-    ["msix", "msixbundle", "appx", "appxbundle", "exe", "msi"]
+    // `.msi` files in these staging folders are owned by `old-msi-downloads` (>= 30 days)
+    // to prevent cross-category double counting.
+    ["msix", "msixbundle", "appx", "appxbundle", "exe"]
         .into_iter()
         .any(|extension| old_file_metadata(path, metadata, extension, 45))
 }
@@ -241,9 +243,16 @@ pub(super) fn old_large_log(path: &Path, metadata: &Metadata) -> bool {
 }
 
 fn directories(base: Option<&Path>, leaves: &[&str]) -> Vec<PathBuf> {
-    base.into_iter()
-        .flat_map(|base| leaves.iter().map(move |leaf| base.join(leaf)))
-        .filter(|path| super::storage_review::on_fixed_drive(path) && is_plain_dir(path))
+    let Some(base) = base else {
+        return Vec::new();
+    };
+    if !super::storage_review::on_fixed_drive(base) || !is_plain_dir(base) {
+        return Vec::new();
+    }
+    leaves
+        .iter()
+        .map(|leaf| base.join(leaf))
+        .filter(|path| is_plain_dir_under_verified_base(base, path))
         .collect()
 }
 
@@ -277,7 +286,7 @@ fn is_old_entry_fast(entry: &FastDirEntry, extension: &str, days: u64, now_unix:
 }
 
 fn is_old_installer_fast(entry: &FastDirEntry, now_unix: u64) -> bool {
-    ["msix", "msixbundle", "appx", "appxbundle", "exe", "msi"]
+    ["msix", "msixbundle", "appx", "appxbundle", "exe"]
         .into_iter()
         .any(|ext| is_old_entry_fast(entry, ext, 45, now_unix))
 }
@@ -363,5 +372,48 @@ mod tests {
         assert_eq!(paths(LARGE_LOG_ID), &[old]);
         assert!(cookies.exists() && sdk.is_dir());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn deep_installers_excludes_msi_to_avoid_overlap_with_old_msi_downloads() {
+        let root = std::env::temp_dir().join(format!(
+            "lumina-deep-installers-{}",
+            std::process::id()
+        ));
+        let stage = root.join(r"Temp\WinGet");
+        fs::create_dir_all(&stage).unwrap();
+
+        let old_exe = stage.join("setup.exe");
+        let old_msix = stage.join("pkg.msix");
+        let old_msi = stage.join("installer.msi");
+        let fresh_exe = stage.join("fresh.exe");
+
+        for (path, days) in [
+            (&old_exe, 60u64),
+            (&old_msix, 50),
+            (&old_msi, 60),
+            (&fresh_exe, 10),
+        ] {
+            let file = fs::File::create(path).unwrap();
+            file.set_len(1024).unwrap();
+            file.set_modified(SystemTime::now() - Duration::from_secs(days * 86_400))
+                .unwrap();
+        }
+
+        let categories = discover(Some(&root), None, None, None, None, None);
+        let installers = &categories
+            .iter()
+            .find(|c| c.id == INSTALLER_ID)
+            .unwrap()
+            .paths;
+        assert!(installers.contains(&old_exe));
+        assert!(installers.contains(&old_msix));
+        assert!(
+            !installers.contains(&old_msi),
+            "msi files must belong exclusively to old-msi-downloads"
+        );
+        assert!(!installers.contains(&fresh_exe));
+
+        let _ = fs::remove_dir_all(root);
     }
 }

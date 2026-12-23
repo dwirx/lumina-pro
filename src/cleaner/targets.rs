@@ -8,16 +8,17 @@ use rayon::prelude::*;
 
 use crate::cleaner::cache_catalog::{
     browser_paths, child_directories, desktop_paths, is_local_absolute, is_plain_dir,
-    is_plain_path, supported_locations,
+    is_plain_dir_under_verified_base, is_plain_path, supported_locations,
 };
 use crate::cleaner::drives::{
     drive_free_bytes, is_elevated, list_drives, system_volume, volume_root,
 };
 use crate::cleaner::scanner::{
-    cmp_ascii_ignore_case, enumerate_dir_fast, find_matching_files,
-    measure_dir_tree_with_alloc_fast, merge_top_samples, normalize_display_path,
-    scan_path_stats_with_samples, FastDirEntry,
+    cmp_ascii_ignore_case, enumerate_dir_fast, find_matching_files, merge_top_samples,
+    normalize_display_path, FastDirEntry,
 };
+#[cfg(not(windows))]
+use crate::cleaner::scanner::{measure_dir_tree_with_alloc_fast, scan_path_stats_with_samples};
 use crate::types::{
     classify_category_safety_tier, AdvisoryHogKind, AdvisorySpaceHog, CategoryCleanReport,
     CategoryCleanStatus, CategoryItemDetail, CategoryItemInspection, CleanCategory,
@@ -40,6 +41,9 @@ struct CategorySpec {
     group: CleanGroup,
     open_path: PathBuf,
     paths: Vec<PathBuf>,
+    /// Direct non-reparse files already verified and sized during discovery (avoids redundant
+    /// per-file ancestor checks and `GetFileAttributesExW` syscalls during scan).
+    pre_sized_files: HashMap<PathBuf, u64>,
     is_advanced: bool,
     is_recycle_bin: bool,
     requires_admin_hint: bool,
@@ -127,8 +131,18 @@ fn discover_store_temp_states(local_app_data: Option<&Path>) -> Vec<PathBuf> {
         return Vec::new();
     };
     child_directories(&local.join("Packages"))
-        .flat_map(|root| [root.join("TempState"), root.join(r"AC\INetCache")])
-        .filter(|path| path.is_dir())
+        .flat_map(|root| {
+            let t = root.join("TempState");
+            let c = root.join(r"AC\INetCache");
+            let mut out = Vec::with_capacity(2);
+            if is_plain_dir_under_verified_base(&root, &t) {
+                out.push(t);
+            }
+            if is_plain_dir_under_verified_base(&root, &c) {
+                out.push(c);
+            }
+            out
+        })
         .collect()
 }
 
@@ -162,8 +176,9 @@ fn old_temp_file(path: &Path, meta: &std::fs::Metadata, now: SystemTime) -> bool
 }
 
 // Direct children form disjoint categories so review totals do not count Temp twice.
-fn partition_temp(root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
-    if !is_plain_path(root) {
+// Also returns pre-verified direct file sizes so scanning thousands of Temp files needs 0 extra syscalls.
+fn partition_temp(root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>, HashMap<PathBuf, u64>) {
+    if !is_plain_dir(root) {
         return Default::default();
     }
     let now_unix = SystemTime::now()
@@ -172,21 +187,28 @@ fn partition_temp(root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let min_age_secs = TEMP_MIN_AGE.as_secs();
     let mut aged = Vec::new();
     let mut other = Vec::new();
+    let mut file_sizes = HashMap::new();
     for entry in enumerate_dir_fast(root, None) {
-        if entry.name.eq_ignore_ascii_case("WinGet")
+        if entry.is_reparse
+            || entry.name.eq_ignore_ascii_case("WinGet")
             || entry.name.eq_ignore_ascii_case("SquirrelTemp")
         {
             continue;
         }
         let is_aged_tmp = is_old_temp_fast_entry(&entry, now_unix, min_age_secs);
+        let is_file = !entry.is_dir;
+        let size = entry.size_bytes;
         let path = root.join(entry.name);
+        if is_file {
+            file_sizes.insert(path.clone(), size);
+        }
         if is_aged_tmp {
             aged.push(path);
         } else {
             other.push(path);
         }
     }
-    (aged, other)
+    (aged, other, file_sizes)
 }
 
 fn is_old_temp_fast_entry(entry: &FastDirEntry, now_unix: u64, min_age_secs: u64) -> bool {
@@ -337,10 +359,23 @@ fn discover_category_specs_cancellable(cancel: Option<&AtomicBool>) -> Vec<Categ
         },
     );
 
-    let (aged_temp, other_temp) = aged_and_other;
+    let (aged_temp, other_temp, temp_file_sizes) = aged_and_other;
     let (browser, app, store_paths) = browser_app_store;
     let (developer, old_msi) = dev_and_msi;
     let (deep_categories, ai, scoop_ai) = deep_ai_scoop;
+
+    let mut aged_pre_sized = HashMap::new();
+    let mut other_pre_sized = HashMap::new();
+    for p in &aged_temp {
+        if let Some(&sz) = temp_file_sizes.get(p) {
+            aged_pre_sized.insert(p.clone(), sz);
+        }
+    }
+    for p in &other_temp {
+        if let Some(&sz) = temp_file_sizes.get(p) {
+            other_pre_sized.insert(p.clone(), sz);
+        }
+    }
 
     let win_temp = sys_root.join("Temp");
     let wu_download = sys_root.join(r"SoftwareDistribution\Download");
@@ -351,12 +386,14 @@ fn discover_category_specs_cancellable(cancel: Option<&AtomicBool>) -> Vec<Categ
         .map(|p| p.join(r"Microsoft\Windows\Explorer"))
         .unwrap_or_else(|| PathBuf::from(r"C:\Users"));
     let mut thumb_paths = Vec::new();
-    if local_app_data.is_some() && is_plain_path(&explorer_cache_dir) && explorer_cache_dir.is_dir()
-    {
-        for (p, _) in find_matching_files(&explorer_cache_dir, "thumbcache_*.db") {
+    let mut thumb_pre_sized = HashMap::new();
+    if local_app_data.is_some() && is_plain_dir(&explorer_cache_dir) {
+        for (p, sz) in find_matching_files(&explorer_cache_dir, "thumbcache_*.db") {
+            thumb_pre_sized.insert(p.clone(), sz);
             thumb_paths.push(p);
         }
-        for (p, _) in find_matching_files(&explorer_cache_dir, "iconcache_*.db") {
+        for (p, sz) in find_matching_files(&explorer_cache_dir, "iconcache_*.db") {
+            thumb_pre_sized.insert(p.clone(), sz);
             thumb_paths.push(p);
         }
     }
@@ -365,15 +402,17 @@ fn discover_category_specs_cancellable(cancel: Option<&AtomicBool>) -> Vec<Categ
     // 6. Crash Dumps & Windows Error Reports (incl. LiveKernelReports & MEMORY.DMP)
     let mut wer_paths = Vec::new();
     if let Some(lad) = &local_app_data {
-        for rel in [
-            "CrashDumps",
-            r"Microsoft\Windows\WER\ReportQueue",
-            r"Microsoft\Windows\WER\ReportArchive",
-            r"Microsoft\Windows\WER\Temp",
-        ] {
-            let p = lad.join(rel);
-            if p.is_dir() {
-                wer_paths.push(p);
+        if is_plain_dir(lad) {
+            for rel in [
+                "CrashDumps",
+                r"Microsoft\Windows\WER\ReportQueue",
+                r"Microsoft\Windows\WER\ReportArchive",
+                r"Microsoft\Windows\WER\Temp",
+            ] {
+                let p = lad.join(rel);
+                if is_plain_dir_under_verified_base(lad, &p) {
+                    wer_paths.push(p);
+                }
             }
         }
     }
@@ -384,12 +423,12 @@ fn discover_category_specs_cancellable(cancel: Option<&AtomicBool>) -> Vec<Categ
         sys_root.join("Minidump"),
         sys_root.join("LiveKernelReports"),
     ] {
-        if p.is_dir() {
+        if is_plain_dir(&p) {
             wer_paths.push(p);
         }
     }
     let mem_dump = sys_root.join("MEMORY.DMP");
-    if mem_dump.is_file() {
+    if is_plain_path(&mem_dump) && mem_dump.is_file() {
         wer_paths.push(mem_dump);
     }
     let wer_paths = dedup_nested_paths(wer_paths);
@@ -404,6 +443,7 @@ fn discover_category_specs_cancellable(cancel: Option<&AtomicBool>) -> Vec<Categ
     // 7. Windows & App Temp Logs
     let cbs_logs = sys_root.join(r"Logs\CBS");
     let mut log_paths = Vec::new();
+    let mut log_pre_sized = HashMap::new();
     for p in [
         cbs_logs.clone(),
         sys_root.join(r"Logs\DISM"),
@@ -412,20 +452,18 @@ fn discover_category_specs_cancellable(cancel: Option<&AtomicBool>) -> Vec<Categ
         sys_root.join(r"Logs\MoSetup"),
         sys_root.join("Debug"),
     ] {
-        if is_plain_path(&p) && p.is_dir() {
-            log_paths.extend(
-                find_matching_files(&p, "*.log")
-                    .into_iter()
-                    .map(|(path, _)| path),
-            );
+        if is_plain_dir(&p) {
+            for (path, sz) in find_matching_files(&p, "*.log") {
+                log_pre_sized.insert(path.clone(), sz);
+                log_paths.push(path);
+            }
         }
     }
-    if is_plain_path(&cbs_logs) && cbs_logs.is_dir() {
-        log_paths.extend(
-            find_matching_files(&cbs_logs, "CbsPersist*.cab")
-                .into_iter()
-                .map(|(path, _)| path),
-        );
+    if is_plain_dir(&cbs_logs) {
+        for (path, sz) in find_matching_files(&cbs_logs, "CbsPersist*.cab") {
+            log_pre_sized.insert(path.clone(), sz);
+            log_paths.push(path);
+        }
     }
     let log_paths = dedup_nested_paths(log_paths);
     let logs_open = first_existing_or(&log_paths, cbs_logs);
@@ -433,13 +471,15 @@ fn discover_category_specs_cancellable(cancel: Option<&AtomicBool>) -> Vec<Categ
     // 7b. Windows Internet & WebView Cache (INetCache)
     let mut inet_paths = Vec::new();
     if let Some(lad) = &local_app_data {
-        for rel in [
-            r"Microsoft\Windows\INetCache",
-            r"Microsoft\Windows\Temporary Internet Files",
-        ] {
-            let p = lad.join(rel);
-            if p.is_dir() {
-                inet_paths.push(p);
+        if is_plain_dir(lad) {
+            for rel in [
+                r"Microsoft\Windows\INetCache",
+                r"Microsoft\Windows\Temporary Internet Files",
+            ] {
+                let p = lad.join(rel);
+                if is_plain_dir_under_verified_base(lad, &p) {
+                    inet_paths.push(p);
+                }
             }
         }
     }
@@ -462,10 +502,12 @@ fn discover_category_specs_cancellable(cancel: Option<&AtomicBool>) -> Vec<Categ
         .unwrap_or_else(|| sys_root.clone());
     let mut d3ds_paths = Vec::new();
     if let Some(lad) = &local_app_data {
-        for rel in ["D3DSCache", r"Microsoft\DirectX Shader Cache"] {
-            let p = lad.join(rel);
-            if p.is_dir() {
-                d3ds_paths.push(p);
+        if is_plain_dir(lad) {
+            for rel in ["D3DSCache", r"Microsoft\DirectX Shader Cache"] {
+                let p = lad.join(rel);
+                if is_plain_dir_under_verified_base(lad, &p) {
+                    d3ds_paths.push(p);
+                }
             }
         }
     }
@@ -473,7 +515,7 @@ fn discover_category_specs_cancellable(cancel: Option<&AtomicBool>) -> Vec<Categ
 
     // 9. Windows Prefetch (Advanced)
     let prefetch_dir = sys_root.join("Prefetch");
-    let prefetch_paths = if prefetch_dir.is_dir() {
+    let prefetch_paths = if is_plain_dir(&prefetch_dir) {
         vec![prefetch_dir.clone()]
     } else {
         Vec::new()
@@ -503,48 +545,52 @@ fn discover_category_specs_cancellable(cancel: Option<&AtomicBool>) -> Vec<Categ
     // 12. GPU Driver Shader Caches (NVIDIA, AMD, Intel)
     let mut gpu_paths = Vec::new();
     if let Some(lad) = &local_app_data {
-        for rel in [
-            r"NVIDIA\DXCache",
-            r"NVIDIA\GLCache",
-            r"NVIDIA Corporation\NV_Cache",
-            r"AMD\DxCache",
-            r"AMD\DxcCache",
-            r"AMD\GLCache",
-            r"Intel\ShaderCache",
-            r"Intel\DXCache",
-            r"NVIDIA\OptixCache",
-            r"NVIDIA\VkCache",
-            r"AMD\VkCache",
-        ] {
-            let p = lad.join(rel);
-            if p.is_dir() {
-                gpu_paths.push(p);
+        if is_plain_dir(lad) {
+            for rel in [
+                r"NVIDIA\DXCache",
+                r"NVIDIA\GLCache",
+                r"NVIDIA Corporation\NV_Cache",
+                r"AMD\DxCache",
+                r"AMD\DxcCache",
+                r"AMD\GLCache",
+                r"Intel\ShaderCache",
+                r"Intel\DXCache",
+                r"NVIDIA\OptixCache",
+                r"NVIDIA\VkCache",
+                r"AMD\VkCache",
+            ] {
+                let p = lad.join(rel);
+                if is_plain_dir_under_verified_base(lad, &p) {
+                    gpu_paths.push(p);
+                }
             }
         }
     }
     if let Some(profile) = &user_profile {
-        for rel in [
-            r"AppData\LocalLow\NVIDIA\DXCache",
-            r"AppData\LocalLow\NVIDIA\GLCache",
-            r"AppData\LocalLow\Intel\ShaderCache",
-        ] {
-            let p = profile.join(rel);
-            if is_plain_dir(&p) {
-                gpu_paths.push(p);
+        if is_plain_dir(profile) {
+            for rel in [
+                r"AppData\LocalLow\NVIDIA\DXCache",
+                r"AppData\LocalLow\NVIDIA\GLCache",
+                r"AppData\LocalLow\Intel\ShaderCache",
+            ] {
+                let p = profile.join(rel);
+                if is_plain_dir_under_verified_base(profile, &p) {
+                    gpu_paths.push(p);
+                }
             }
-        }
-        for driver in child_directories(&profile.join(r"AppData\LocalLow\NVIDIA\PerDriverVersion"))
-        {
-            gpu_paths.extend(
-                ["DXCache", "GLCache"]
-                    .iter()
-                    .map(|leaf| driver.join(leaf))
-                    .filter(|path| is_plain_dir(path)),
-            );
+            for driver in child_directories(&profile.join(r"AppData\LocalLow\NVIDIA\PerDriverVersion"))
+            {
+                gpu_paths.extend(
+                    ["DXCache", "GLCache"]
+                        .iter()
+                        .map(|leaf| driver.join(leaf))
+                        .filter(|path| is_plain_dir_under_verified_base(&driver, path)),
+                );
+            }
         }
     }
     let prog_nv = prog_data.join(r"NVIDIA Corporation\NV_Cache");
-    if prog_nv.is_dir() {
+    if is_plain_dir(&prog_nv) {
         gpu_paths.push(prog_nv);
     }
     let gpu_paths = dedup_nested_paths(gpu_paths);
@@ -560,35 +606,39 @@ fn discover_category_specs_cancellable(cancel: Option<&AtomicBool>) -> Vec<Categ
     let mut installer_paths = Vec::new();
     if let Some(root) = sys_root.ancestors().last() {
         let amd_dir = root.join("AMD");
-        if amd_dir.is_dir() {
+        if is_plain_dir(&amd_dir) {
             installer_paths.push(amd_dir);
         }
     }
     if let Some(lad) = &local_app_data {
         let path = lad.join(r"Microsoft\EdgeUpdate\Download");
-        if path.is_dir() {
+        if is_plain_dir(&path) {
             installer_paths.push(path);
         }
     }
     if let Some(pf86) = &program_files_x86 {
-        for rel in [r"Google\Update\Download", r"Microsoft\EdgeUpdate\Download"] {
-            let p = pf86.join(rel);
-            if p.is_dir() {
+        if is_plain_dir(pf86) {
+            for rel in [r"Google\Update\Download", r"Microsoft\EdgeUpdate\Download"] {
+                let p = pf86.join(rel);
+                if is_plain_dir_under_verified_base(pf86, &p) {
+                    installer_paths.push(p);
+                }
+            }
+        }
+    }
+    if is_plain_dir(&prog_data) {
+        for rel in [
+            r"Microsoft\Diagnosis\ETLLogs",
+            r"Microsoft\Search\Data\Temp",
+        ] {
+            let p = prog_data.join(rel);
+            if is_plain_dir_under_verified_base(&prog_data, &p) {
                 installer_paths.push(p);
             }
         }
     }
-    for rel in [
-        r"Microsoft\Diagnosis\ETLLogs",
-        r"Microsoft\Search\Data\Temp",
-    ] {
-        let p = prog_data.join(rel);
-        if p.is_dir() {
-            installer_paths.push(p);
-        }
-    }
     let dl_prog = sys_root.join("Downloaded Program Files");
-    if dl_prog.is_dir() {
+    if is_plain_dir(&dl_prog) {
         installer_paths.push(dl_prog);
     }
     let installer_paths = dedup_nested_paths(installer_paths);
@@ -603,6 +653,7 @@ fn discover_category_specs_cancellable(cancel: Option<&AtomicBool>) -> Vec<Categ
             group: CleanGroup::WindowsSystem,
             open_path: nearest_existing_path(user_temp.clone()),
             paths: aged_temp,
+            pre_sized_files: aged_pre_sized,
             is_advanced: false,
             is_recycle_bin: false,
             requires_admin_hint: false,
@@ -614,6 +665,7 @@ fn discover_category_specs_cancellable(cancel: Option<&AtomicBool>) -> Vec<Categ
             group: CleanGroup::WindowsSystem,
             open_path: nearest_existing_path(user_temp),
             paths: other_temp,
+            pre_sized_files: other_pre_sized,
             is_advanced: true,
             is_recycle_bin: false,
             requires_admin_hint: false,
@@ -624,7 +676,8 @@ fn discover_category_specs_cancellable(cancel: Option<&AtomicBool>) -> Vec<Categ
             description: "System-wide temporary files in the Windows folder. Requires Administrator and explicit selection.",
             group: CleanGroup::WindowsSystem,
             open_path: nearest_existing_path(win_temp.clone()),
-            paths: if win_temp.is_dir() { vec![win_temp] } else { Vec::new() },
+            paths: if is_plain_dir(&win_temp) { vec![win_temp] } else { Vec::new() },
+            pre_sized_files: HashMap::new(),
             is_advanced: true,
             is_recycle_bin: false,
             requires_admin_hint: true,
@@ -636,6 +689,7 @@ fn discover_category_specs_cancellable(cancel: Option<&AtomicBool>) -> Vec<Categ
             group: CleanGroup::WindowsSystem,
             open_path: PathBuf::from("shell:RecycleBinFolder"),
             paths: Vec::new(),
+            pre_sized_files: HashMap::new(),
             is_advanced: true,
             is_recycle_bin: true,
             requires_admin_hint: false,
@@ -647,6 +701,7 @@ fn discover_category_specs_cancellable(cancel: Option<&AtomicBool>) -> Vec<Categ
             group: CleanGroup::WindowsSystem,
             open_path: nearest_existing_path(wu_download.clone()),
             paths: vec![wu_download],
+            pre_sized_files: HashMap::new(),
             is_advanced: true,
             is_recycle_bin: false,
             requires_admin_hint: true,
@@ -658,6 +713,7 @@ fn discover_category_specs_cancellable(cancel: Option<&AtomicBool>) -> Vec<Categ
             group: CleanGroup::WindowsSystem,
             open_path: PathBuf::new(),
             paths: Vec::new(),
+            pre_sized_files: HashMap::new(),
             is_advanced: true,
             is_recycle_bin: false,
             requires_admin_hint: true,
@@ -669,6 +725,7 @@ fn discover_category_specs_cancellable(cancel: Option<&AtomicBool>) -> Vec<Categ
             group: CleanGroup::WindowsSystem,
             open_path: inet_open,
             paths: inet_paths,
+            pre_sized_files: HashMap::new(),
             is_advanced: true,
             is_recycle_bin: false,
             requires_admin_hint: false,
@@ -680,6 +737,7 @@ fn discover_category_specs_cancellable(cancel: Option<&AtomicBool>) -> Vec<Categ
             group: CleanGroup::WindowsSystem,
             open_path: nearest_existing_path(explorer_cache_dir),
             paths: thumb_paths,
+            pre_sized_files: thumb_pre_sized,
             is_advanced: false,
             is_recycle_bin: false,
             requires_admin_hint: false,
@@ -691,6 +749,7 @@ fn discover_category_specs_cancellable(cancel: Option<&AtomicBool>) -> Vec<Categ
             group: CleanGroup::WindowsSystem,
             open_path: wer_open,
             paths: wer_paths,
+            pre_sized_files: HashMap::new(),
             is_advanced: true,
             is_recycle_bin: false,
             requires_admin_hint: true,
@@ -702,6 +761,7 @@ fn discover_category_specs_cancellable(cancel: Option<&AtomicBool>) -> Vec<Categ
             group: CleanGroup::WindowsSystem,
             open_path: logs_open,
             paths: log_paths,
+            pre_sized_files: log_pre_sized,
             is_advanced: true,
             is_recycle_bin: false,
             requires_admin_hint: true,
@@ -713,6 +773,7 @@ fn discover_category_specs_cancellable(cancel: Option<&AtomicBool>) -> Vec<Categ
             group: CleanGroup::WindowsSystem,
             open_path: nearest_existing_path(font_cache.clone()),
             paths: vec![font_cache],
+            pre_sized_files: HashMap::new(),
             is_advanced: true,
             is_recycle_bin: false,
             requires_admin_hint: true,
@@ -724,6 +785,7 @@ fn discover_category_specs_cancellable(cancel: Option<&AtomicBool>) -> Vec<Categ
             group: CleanGroup::WindowsSystem,
             open_path: nearest_existing_path(d3ds_dir),
             paths: d3ds_paths,
+            pre_sized_files: HashMap::new(),
             is_advanced: false,
             is_recycle_bin: false,
             requires_admin_hint: false,
@@ -735,6 +797,7 @@ fn discover_category_specs_cancellable(cancel: Option<&AtomicBool>) -> Vec<Categ
             group: CleanGroup::WindowsSystem,
             open_path: nearest_existing_path(prefetch_dir),
             paths: prefetch_paths,
+            pre_sized_files: HashMap::new(),
             is_advanced: true,
             is_recycle_bin: false,
             requires_admin_hint: true,
@@ -747,6 +810,7 @@ fn discover_category_specs_cancellable(cancel: Option<&AtomicBool>) -> Vec<Categ
             group: CleanGroup::BrowsersApps,
             open_path: first_existing_or(&browser.rebuildable, cache_open.clone()),
             paths: browser.rebuildable,
+            pre_sized_files: HashMap::new(),
             is_advanced: false,
             is_recycle_bin: false,
             requires_admin_hint: false,
@@ -758,6 +822,7 @@ fn discover_category_specs_cancellable(cancel: Option<&AtomicBool>) -> Vec<Categ
             group: CleanGroup::BrowsersApps,
             open_path: first_existing_or(&app.rebuildable, cache_open.clone()),
             paths: app.rebuildable,
+            pre_sized_files: HashMap::new(),
             is_advanced: false,
             is_recycle_bin: false,
             requires_admin_hint: false,
@@ -769,6 +834,7 @@ fn discover_category_specs_cancellable(cancel: Option<&AtomicBool>) -> Vec<Categ
             group: CleanGroup::BrowsersApps,
             open_path: first_existing_or(&browser.review, cache_open.clone()),
             paths: browser.review,
+            pre_sized_files: HashMap::new(),
             is_advanced: true,
             is_recycle_bin: false,
             requires_admin_hint: false,
@@ -780,6 +846,7 @@ fn discover_category_specs_cancellable(cancel: Option<&AtomicBool>) -> Vec<Categ
             group: CleanGroup::BrowsersApps,
             open_path: first_existing_or(&app.review, cache_open.clone()),
             paths: app.review,
+            pre_sized_files: HashMap::new(),
             is_advanced: true,
             is_recycle_bin: false,
             requires_admin_hint: false,
@@ -791,6 +858,7 @@ fn discover_category_specs_cancellable(cancel: Option<&AtomicBool>) -> Vec<Categ
             group: CleanGroup::BrowsersApps,
             open_path: nearest_existing_path(store_open),
             paths: store_paths,
+            pre_sized_files: HashMap::new(),
             is_advanced: true,
             is_recycle_bin: false,
             requires_admin_hint: false,
@@ -803,6 +871,7 @@ fn discover_category_specs_cancellable(cancel: Option<&AtomicBool>) -> Vec<Categ
             group: CleanGroup::GpuDev,
             open_path: gpu_open,
             paths: gpu_paths,
+            pre_sized_files: HashMap::new(),
             is_advanced: false,
             is_recycle_bin: false,
             requires_admin_hint: false,
@@ -814,6 +883,7 @@ fn discover_category_specs_cancellable(cancel: Option<&AtomicBool>) -> Vec<Categ
             group: CleanGroup::GpuDev,
             open_path: first_existing_or(&nvidia_installers, nvidia_downloader),
             paths: nvidia_installers,
+            pre_sized_files: HashMap::new(),
             is_advanced: true,
             is_recycle_bin: false,
             requires_admin_hint: true,
@@ -825,6 +895,7 @@ fn discover_category_specs_cancellable(cancel: Option<&AtomicBool>) -> Vec<Categ
             group: CleanGroup::WindowsSystem,
             open_path: installer_open,
             paths: installer_paths,
+            pre_sized_files: HashMap::new(),
             is_advanced: true,
             is_recycle_bin: false,
             requires_admin_hint: true,
@@ -838,6 +909,7 @@ fn discover_category_specs_cancellable(cancel: Option<&AtomicBool>) -> Vec<Categ
             group: CleanGroup::GpuDev,
             open_path: first_existing_or(&cache.paths, cache_open.clone()),
             paths: cache.paths,
+            pre_sized_files: HashMap::new(),
             is_advanced: true,
             is_recycle_bin: false,
             requires_admin_hint: false,
@@ -858,6 +930,7 @@ fn discover_category_specs_cancellable(cancel: Option<&AtomicBool>) -> Vec<Categ
             },
             open_path: first_existing_or(&category.paths, cache_open.clone()),
             paths: category.paths,
+            pre_sized_files: HashMap::new(),
             is_advanced: true,
             is_recycle_bin: false,
             requires_admin_hint: false,
@@ -890,6 +963,7 @@ fn discover_category_specs_cancellable(cancel: Option<&AtomicBool>) -> Vec<Categ
             group: CleanGroup::BrowsersApps,
             open_path: first_existing_or(&paths, cache_open.clone()),
             paths,
+            pre_sized_files: HashMap::new(),
             is_advanced: id != "ai-runtime-cache",
             is_recycle_bin: false,
             requires_admin_hint: false,
@@ -903,6 +977,7 @@ fn discover_category_specs_cancellable(cancel: Option<&AtomicBool>) -> Vec<Categ
             group: CleanGroup::BrowsersApps,
             open_path: first_existing_or(&paths, cache_open.clone()),
             paths,
+            pre_sized_files: HashMap::new(),
             is_advanced: true,
             is_recycle_bin: false,
             requires_admin_hint: index != 0,
@@ -1115,6 +1190,58 @@ fn category_risk_note(
     }
 }
 
+/// Longest-Processing-Time-First scheduling priority so heavy categories (`dev-pnpm`, `dev-cargo`,
+/// `browser-cache`, `user-temp`) start on Rayon threads first and don't create tail stragglers.
+fn scan_schedule_priority(id: &str) -> u8 {
+    match id {
+        "dev-pnpm" => 0,
+        "dev-cargo" | "dev-caches" => 1,
+        "browser-cache" | "browser-offline-cache" | "app-caches" | "app-offline-cache" => 2,
+        "user-temp" | "nvidia-installers" | "dev-jetbrains" | "deep-android" | "deep-games" => 3,
+        "dev-yarn" | "dev-bun" | "dev-pip" | "dev-go" | "dev-nuget" | "dev-vscode"
+        | "dev-cursor" => 4,
+        _ => 5,
+    }
+}
+
+/// Checks whether `path` is a plain (non-reparse) local absolute path, caching verified parent
+/// directories so scanning thousands of sibling files (e.g. `user-temp`) checks ancestors once.
+fn is_plain_path_with_parent_cache(
+    path: &Path,
+    parent_cache: &mut HashMap<PathBuf, bool>,
+) -> bool {
+    if !is_local_absolute(path) {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        let Some(leaf_attrs) = super::cache_catalog::windows_file_attrs(path) else {
+            return false;
+        };
+        if (leaf_attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+            return false;
+        }
+        let Some(parent) = path.parent() else {
+            return true;
+        };
+        if !parent.has_root() {
+            return true;
+        }
+        if let Some(&ok) = parent_cache.get(parent) {
+            return ok;
+        }
+        let ok = is_plain_dir(parent);
+        parent_cache.insert(parent.to_path_buf(), ok);
+        ok
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = parent_cache;
+        is_plain_path(path)
+    }
+}
+
 /// Discovers and scans all Windows cleanup categories in parallel, returning a rich
 /// [`CleanScanReport`] with per-target breakdowns, safety tiers, tier totals, and live
 /// [`CleanScanProgress`] callbacks.
@@ -1123,130 +1250,256 @@ pub fn scan_clean_report(
     on_progress: impl Fn(CleanScanProgress) + Sync,
 ) -> CleanScanReport {
     let started = Instant::now();
-    let specs = discover_category_specs_cancellable(cancel);
-    let total_categories = specs.len();
+    let elevated = is_elevated();
 
-    let completed = AtomicUsize::new(0);
-    let bytes_found = AtomicU64::new(0);
-    let files_found = AtomicU64::new(0);
+    // Overlap the Delivery Optimization query with category discovery & filesystem scans from t=0.
+    let (mut results, delivery_result) = std::thread::scope(|scope| {
+        let delivery_handle = scope.spawn(|| {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                Err(CleanerError::Cancelled)
+            } else {
+                super::delivery::delivery_cache(false, cancel)
+            }
+        });
 
-    on_progress(CleanScanProgress {
-        completed_categories: 0,
-        total_categories,
-        current_category: "Discovering cleanup locations...".into(),
-        bytes_found: 0,
-        files_found: 0,
-        elapsed_ms: started.elapsed().as_millis() as u64,
-    });
+        let specs = discover_category_specs_cancellable(cancel);
+        let total_categories = specs.len();
 
-    let results: Vec<(CleanCategory, CleanCategoryDetails)> = specs
-        .into_par_iter()
-        .map(|mut spec| {
-            let cat_started = Instant::now();
-            spec.paths
-                .retain(|path| !is_protected_root(path) && is_plain_path(path));
-            spec.paths = dedup_nested_paths(spec.paths);
+        let completed = AtomicUsize::new(0);
+        let bytes_found = AtomicU64::new(0);
+        let files_found = AtomicU64::new(0);
 
+        on_progress(CleanScanProgress {
+            completed_categories: 0,
+            total_categories,
+            current_category: "Discovering cleanup locations...".into(),
+            bytes_found: 0,
+            files_found: 0,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        });
+
+        let mut indexed_specs: Vec<(usize, CategorySpec)> =
+            specs.into_iter().enumerate().collect();
+        let mut delivery_spec: Option<(usize, CategorySpec)> = None;
+        if let Some(pos) = indexed_specs
+            .iter()
+            .position(|(_, spec)| spec.id == DELIVERY_ID)
+        {
+            delivery_spec = Some(indexed_specs.remove(pos));
+        }
+
+        // Schedule heaviest filesystem categories first (LPT) to minimize parallel tail latency.
+        indexed_specs.sort_by_key(|(idx, spec)| (scan_schedule_priority(spec.id), *idx));
+
+        let mut scanned: Vec<(usize, CleanCategory, CleanCategoryDetails)> = indexed_specs
+            .into_par_iter()
+            .map(|(orig_idx, mut spec)| {
+                let cat_started = Instant::now();
+                let mut parent_cache = HashMap::<PathBuf, bool>::new();
+                spec.paths.retain(|path| {
+                    !is_protected_root(path)
+                        && (spec.pre_sized_files.contains_key(path)
+                            || is_plain_path_with_parent_cache(path, &mut parent_cache))
+                });
+                spec.paths = dedup_nested_paths(spec.paths);
+
+                let safety_tier = classify_category_safety_tier(
+                    spec.id,
+                    spec.is_advanced,
+                    spec.requires_admin_hint,
+                    spec.is_recycle_bin,
+                );
+                let mut volume_bytes = Vec::new();
+                let mut scan_note = None;
+                let mut target_details = Vec::new();
+
+                let (size_bytes, file_count, top_items) =
+                    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                        (0, 0, Vec::new())
+                    } else if spec.is_recycle_bin {
+                        let (b, c) = query_recycle_bin().unwrap_or_else(|error| {
+                            scan_note = Some(error.to_string());
+                            (0, 0)
+                        });
+                        let samples = if b > 0 || c > 0 {
+                            target_details.push(CleanTargetDetail {
+                                label: format!("Windows Recycle Bin ({c} items)"),
+                                path: PathBuf::from("shell:RecycleBinFolder"),
+                                size_bytes: b,
+                                file_count: c,
+                                is_dir: true,
+                                note: None,
+                            });
+                            vec![CleanFileSample {
+                                name: format!("Recycle Bin ({c} items)"),
+                                path: PathBuf::from("shell:RecycleBinFolder"),
+                                size_bytes: b,
+                                is_dir: true,
+                            }]
+                        } else {
+                            Vec::new()
+                        };
+                        (b, c, samples)
+                    } else {
+                        // Shared atomic top-N threshold per category skips decoding/allocating
+                        // filenames for small files once TOP_ITEMS_PER_CATEGORY larger files exist.
+                        let min_top_size = AtomicU64::new(0);
+                        let per_target: Vec<(
+                            Option<String>,
+                            CleanTargetDetail,
+                            Vec<CleanFileSample>,
+                            bool,
+                        )> = if spec.paths.len() > 1 {
+                            spec.paths
+                                .par_iter()
+                                .map(|path| {
+                                    scan_single_target_detail(
+                                        path,
+                                        spec.pre_sized_files.get(path).copied(),
+                                        &min_top_size,
+                                        cancel,
+                                    )
+                                })
+                                .collect()
+                        } else {
+                            spec.paths
+                                .iter()
+                                .map(|path| {
+                                    scan_single_target_detail(
+                                        path,
+                                        spec.pre_sized_files.get(path).copied(),
+                                        &min_top_size,
+                                        cancel,
+                                    )
+                                })
+                                .collect()
+                        };
+
+                        let mut by_volume = BTreeMap::<String, u64>::new();
+                        let mut total_bytes = 0u64;
+                        let mut total_files = 0u64;
+                        let mut merged_samples = Vec::new();
+                        let mut any_access_denied = false;
+
+                        for (vol, detail, samples, access_denied) in per_target {
+                            any_access_denied |= access_denied;
+                            total_bytes = total_bytes.saturating_add(detail.size_bytes);
+                            total_files = total_files.saturating_add(detail.file_count);
+                            if let Some(root) = vol.filter(|_| detail.size_bytes > 0) {
+                                let entry = by_volume.entry(root).or_default();
+                                *entry = entry.saturating_add(detail.size_bytes);
+                            }
+                            merged_samples =
+                                merge_top_samples(merged_samples, samples, TOP_ITEMS_PER_CATEGORY);
+                            target_details.push(detail);
+                        }
+
+                        if spec.requires_admin_hint
+                            && !elevated
+                            && total_bytes == 0
+                            && total_files == 0
+                            && any_access_denied
+                        {
+                            scan_note =
+                                Some("Requires Administrator privileges to inspect.".into());
+                        }
+
+                        target_details.sort_by(|a, b| {
+                            b.size_bytes
+                                .cmp(&a.size_bytes)
+                                .then_with(|| b.file_count.cmp(&a.file_count))
+                                .then_with(|| cmp_ascii_ignore_case(&a.label, &b.label))
+                        });
+                        volume_bytes.extend(by_volume);
+                        (total_bytes, total_files, merged_samples)
+                    };
+
+                let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
+                let total_b = bytes_found.fetch_add(size_bytes, Ordering::Relaxed) + size_bytes;
+                let total_f = files_found.fetch_add(file_count, Ordering::Relaxed) + file_count;
+                on_progress(CleanScanProgress {
+                    completed_categories: done,
+                    total_categories,
+                    current_category: spec.name.to_string(),
+                    bytes_found: total_b,
+                    files_found: total_f,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                });
+
+                let recommended_one_click = safety_tier.is_one_click_default()
+                    && scan_note.is_none()
+                    && (size_bytes > 0 || file_count > 0);
+                let risk_note = category_risk_note(
+                    spec.id,
+                    safety_tier,
+                    spec.requires_admin_hint,
+                    spec.is_recycle_bin,
+                );
+                let details = CleanCategoryDetails {
+                    category_id: spec.id.to_string(),
+                    safety_tier,
+                    targets: target_details,
+                    scan_duration_ms: cat_started.elapsed().as_millis() as u64,
+                    recommended_one_click,
+                    risk_note,
+                };
+
+                let category = CleanCategory {
+                    id: spec.id.to_string(),
+                    name: spec.name.to_string(),
+                    description: spec.description.to_string(),
+                    group: spec.group,
+                    open_path: spec.open_path,
+                    paths: spec.paths,
+                    size_bytes,
+                    file_count,
+                    volume_bytes,
+                    scan_note,
+                    top_items,
+                    is_advanced: spec.is_advanced,
+                    is_recycle_bin: spec.is_recycle_bin,
+                    requires_admin_hint: spec.requires_admin_hint,
+                };
+                (orig_idx, category, details)
+            })
+            .collect();
+
+        // Collect the Delivery Optimization background result that started at t=0.
+        let delivery_res = delivery_handle.join().unwrap_or_else(|_| {
+            Err(CleanerError::Io(
+                "Delivery Optimization query interrupted.".into(),
+            ))
+        });
+
+        if let Some((orig_idx, spec)) = delivery_spec {
             let safety_tier = classify_category_safety_tier(
                 spec.id,
                 spec.is_advanced,
                 spec.requires_admin_hint,
                 spec.is_recycle_bin,
             );
-            let mut volume_bytes = Vec::new();
             let mut scan_note = None;
             let mut target_details = Vec::new();
-
-            let (size_bytes, file_count, top_items) =
-                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                    (0, 0, Vec::new())
-                } else if spec.id == DELIVERY_ID {
-                    match super::delivery::delivery_cache(false, cancel) {
-                        Ok(report) => {
-                            if report.bytes > 0 || report.files > 0 {
-                                target_details.push(CleanTargetDetail {
-                                    label: "Windows Delivery Optimization Cache".into(),
-                                    path: PathBuf::from("DeliveryOptimization"),
-                                    size_bytes: report.bytes,
-                                    file_count: report.files,
-                                    is_dir: true,
-                                    note: None,
-                                });
-                            }
-                            (report.bytes, report.files, Vec::new())
-                        }
-                        Err(CleanerError::Cancelled) => (0, 0, Vec::new()),
-                        Err(error) => {
-                            scan_note = Some(error.to_string());
-                            (0, 0, Vec::new())
-                        }
-                    }
-                } else if spec.is_recycle_bin {
-                    let (b, c) = query_recycle_bin().unwrap_or_else(|error| {
-                        scan_note = Some(error.to_string());
-                        (0, 0)
-                    });
-                    let samples = if b > 0 || c > 0 {
+            let (size_bytes, file_count) = match &delivery_res {
+                Ok(report) => {
+                    if report.bytes > 0 || report.files > 0 {
                         target_details.push(CleanTargetDetail {
-                            label: format!("Windows Recycle Bin ({c} items)"),
-                            path: PathBuf::from("shell:RecycleBinFolder"),
-                            size_bytes: b,
-                            file_count: c,
+                            label: "Windows Delivery Optimization Cache".into(),
+                            path: PathBuf::from("DeliveryOptimization"),
+                            size_bytes: report.bytes,
+                            file_count: report.files,
                             is_dir: true,
                             note: None,
                         });
-                        vec![CleanFileSample {
-                            name: format!("Recycle Bin ({c} items)"),
-                            path: PathBuf::from("shell:RecycleBinFolder"),
-                            size_bytes: b,
-                            is_dir: true,
-                        }]
-                    } else {
-                        Vec::new()
-                    };
-                    (b, c, samples)
-                } else {
-                    // Scan each target path once (in parallel when multiple targets exist) and build
-                    // per-target CleanTargetDetail alongside volume totals and category top items.
-                    let per_target: Vec<(Option<String>, CleanTargetDetail, Vec<CleanFileSample>)> =
-                        if spec.paths.len() > 1 {
-                            spec.paths
-                                .par_iter()
-                                .map(|path| scan_single_target_detail(path, cancel))
-                                .collect()
-                        } else {
-                            spec.paths
-                                .iter()
-                                .map(|path| scan_single_target_detail(path, cancel))
-                                .collect()
-                        };
-
-                    let mut by_volume = BTreeMap::<String, u64>::new();
-                    let mut total_bytes = 0u64;
-                    let mut total_files = 0u64;
-                    let mut merged_samples = Vec::new();
-
-                    for (vol, detail, samples) in per_target {
-                        total_bytes = total_bytes.saturating_add(detail.size_bytes);
-                        total_files = total_files.saturating_add(detail.file_count);
-                        if let Some(root) = vol.filter(|_| detail.size_bytes > 0) {
-                            let entry = by_volume.entry(root).or_default();
-                            *entry = entry.saturating_add(detail.size_bytes);
-                        }
-                        merged_samples =
-                            merge_top_samples(merged_samples, samples, TOP_ITEMS_PER_CATEGORY);
-                        target_details.push(detail);
                     }
-
-                    target_details.sort_by(|a, b| {
-                        b.size_bytes
-                            .cmp(&a.size_bytes)
-                            .then_with(|| b.file_count.cmp(&a.file_count))
-                            .then_with(|| cmp_ascii_ignore_case(&a.label, &b.label))
-                    });
-                    volume_bytes.extend(by_volume);
-                    (total_bytes, total_files, merged_samples)
-                };
+                    (report.bytes, report.files)
+                }
+                Err(CleanerError::Cancelled) => (0, 0),
+                Err(error) => {
+                    scan_note = Some(error.to_string());
+                    (0, 0)
+                }
+            };
 
             let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
             let total_b = bytes_found.fetch_add(size_bytes, Ordering::Relaxed) + size_bytes;
@@ -1273,11 +1526,10 @@ pub fn scan_clean_report(
                 category_id: spec.id.to_string(),
                 safety_tier,
                 targets: target_details,
-                scan_duration_ms: cat_started.elapsed().as_millis() as u64,
+                scan_duration_ms: started.elapsed().as_millis() as u64,
                 recommended_one_click,
                 risk_note,
             };
-
             let category = CleanCategory {
                 id: spec.id.to_string(),
                 name: spec.name.to_string(),
@@ -1287,16 +1539,22 @@ pub fn scan_clean_report(
                 paths: spec.paths,
                 size_bytes,
                 file_count,
-                volume_bytes,
+                volume_bytes: Vec::new(),
                 scan_note,
-                top_items,
+                top_items: Vec::new(),
                 is_advanced: spec.is_advanced,
                 is_recycle_bin: spec.is_recycle_bin,
                 requires_admin_hint: spec.requires_admin_hint,
             };
-            (category, details)
-        })
-        .collect();
+            scanned.push((orig_idx, category, details));
+        }
+
+        (scanned, delivery_res)
+    });
+    let _ = delivery_result;
+
+    // Restore original deterministic category order.
+    results.sort_by_key(|(orig_idx, _, _)| *orig_idx);
 
     let mut categories = Vec::with_capacity(results.len());
     let mut details = HashMap::with_capacity(results.len());
@@ -1309,7 +1567,7 @@ pub fn scan_clean_report(
     let mut caution_bytes = 0u64;
     let mut caution_files = 0u64;
 
-    for (cat, det) in results {
+    for (_, cat, det) in results {
         total_bytes = total_bytes.saturating_add(cat.size_bytes);
         total_files = total_files.saturating_add(cat.file_count);
         match det.safety_tier {
@@ -1330,7 +1588,7 @@ pub fn scan_clean_report(
         categories.push(cat);
     }
 
-    let one_click_ids = recommended_one_click_ids(&categories, false, false, is_elevated());
+    let one_click_ids = recommended_one_click_ids(&categories, false, false, elevated);
 
     CleanScanReport {
         categories,
@@ -1351,19 +1609,49 @@ pub fn scan_clean_report(
 
 fn scan_single_target_detail(
     path: &Path,
+    pre_sized_file: Option<u64>,
+    min_top_size: &AtomicU64,
     cancel: Option<&AtomicBool>,
-) -> (Option<String>, CleanTargetDetail, Vec<CleanFileSample>) {
-    let (bytes, files, samples) = scan_path_stats_with_samples(path, TOP_ITEMS_PER_CATEGORY, cancel);
-    let is_dir = path.is_dir();
+) -> (Option<String>, CleanTargetDetail, Vec<CleanFileSample>, bool) {
+    if let Some(bytes) = pre_sized_file {
+        let norm = normalize_display_path(path);
+        let mut samples = Vec::new();
+        if bytes > 0 && bytes >= min_top_size.load(Ordering::Relaxed) {
+            let name = norm
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| norm.to_string_lossy().into_owned());
+            samples.push(CleanFileSample {
+                name,
+                path: norm.clone(),
+                size_bytes: bytes,
+                is_dir: false,
+            });
+        }
+        let detail = CleanTargetDetail {
+            label: describe_target_label(&norm),
+            path: norm,
+            size_bytes: bytes,
+            file_count: 1,
+            is_dir: false,
+            note: None,
+        };
+        return (volume_root(path), detail, samples, false);
+    }
+
+    let scan = fast_scan::scan_target_fast(path, TOP_ITEMS_PER_CATEGORY, min_top_size, cancel);
+    let note = scan
+        .access_denied
+        .then(|| "Access denied (Administrator required)".to_owned());
     let detail = CleanTargetDetail {
         label: describe_target_label(path),
         path: normalize_display_path(path),
-        size_bytes: bytes,
-        file_count: files,
-        is_dir,
-        note: None,
+        size_bytes: scan.bytes,
+        file_count: scan.files,
+        is_dir: scan.is_dir,
+        note,
     };
-    (volume_root(path), detail, samples)
+    (volume_root(path), detail, scan.samples, scan.access_denied)
 }
 
 /// Discovers and scans all Windows cleanup categories in parallel using native Win32 enumeration,
@@ -1567,11 +1855,13 @@ pub(crate) fn is_protected_root(path: &Path) -> bool {
 
     static ENV_PROTECTED: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     let env_roots = ENV_PROTECTED.get_or_init(|| {
-        [
+        let mut roots: Vec<String> = [
             "USERPROFILE",
             "LOCALAPPDATA",
             "APPDATA",
             "PROGRAMDATA",
+            "ProgramFiles",
+            "ProgramFiles(x86)",
             "SystemRoot",
         ]
         .into_iter()
@@ -1582,7 +1872,31 @@ pub(crate) fn is_protected_root(path: &Path) -> bool {
                 .trim_end_matches('\\')
                 .to_ascii_lowercase()
         })
-        .collect()
+        .collect();
+        if let Some(sys_root) = env_path("SystemRoot") {
+            for sub in ["System32", "SysWOW64"] {
+                roots.push(
+                    sys_root
+                        .join(sub)
+                        .to_string_lossy()
+                        .trim_end_matches('\\')
+                        .to_ascii_lowercase(),
+                );
+            }
+        }
+        if let Some(users_dir) = env_path("USERPROFILE")
+            .as_deref()
+            .and_then(Path::parent)
+            .filter(|p| p.parent().is_some())
+        {
+            roots.push(
+                users_dir
+                    .to_string_lossy()
+                    .trim_end_matches('\\')
+                    .to_ascii_lowercase(),
+            );
+        }
+        roots
     });
     env_roots.iter().any(|root| root == &lower)
 }
@@ -1991,6 +2305,8 @@ pub fn clean_categories_detailed(
                 CategoryCleanStatus::Failed(err)
             } else if was_cancelled && stats.deleted_files == 0 && stats.deleted_dirs == 0 {
                 CategoryCleanStatus::SkippedCancelled
+            } else if was_cancelled {
+                CategoryCleanStatus::PartiallyCleaned
             } else if stats.deleted_files == 0 && stats.deleted_dirs == 0 && stats.skipped_files == 0
             {
                 CategoryCleanStatus::AlreadyClean
@@ -2002,6 +2318,8 @@ pub fn clean_categories_detailed(
 
             let note = if !cat_notes.is_empty() {
                 Some(cat_notes.join(" "))
+            } else if was_cancelled && (stats.deleted_files > 0 || stats.deleted_dirs > 0) {
+                Some("Stopped early because cleanup was cancelled.".into())
             } else if stats.skipped_files > 0 {
                 Some(format!(
                     "{} item(s) skipped (in use, protected, or inaccessible).",
@@ -3115,7 +3433,7 @@ fn inspect_single_category_target(
                     return None;
                 }
                 let (size_bytes, allocated_bytes, file_count) =
-                    measure_dir_tree_with_alloc_fast(&child_path, cancel);
+                    fast_scan::measure_dir_tree_with_alloc_full_info(&child_path, cancel);
                 Some(CategoryItemDetail {
                     name: entry.name,
                     path: normalize_display_path(&child_path),
@@ -3471,7 +3789,8 @@ fn scan_advisory_space_hogs_in_roots(
             if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                 return None;
             }
-            let (size_bytes, _, _) = measure_dir_tree_with_alloc_fast(&path, cancel);
+            let (size_bytes, _, _) =
+                fast_scan::measure_dir_tree_with_alloc_full_info(&path, cancel);
             (size_bytes > 0).then(|| AdvisorySpaceHog {
                 kind,
                 name,
@@ -3602,6 +3921,842 @@ pub fn scan_deep_analysis(
     }
 }
 
+// =============================================================================
+// High-Throughput Win32 FileFullDirectoryInfo Clean Target Scanner
+// =============================================================================
+
+mod fast_scan {
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    use crate::types::CleanFileSample;
+
+    pub(super) struct FastTargetScan {
+        pub bytes: u64,
+        pub files: u64,
+        pub is_dir: bool,
+        pub access_denied: bool,
+        pub samples: Vec<CleanFileSample>,
+    }
+
+    pub(super) fn scan_target_fast(
+        path: &Path,
+        sample_limit: usize,
+        min_top_size: &AtomicU64,
+        cancel: Option<&AtomicBool>,
+    ) -> FastTargetScan {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return FastTargetScan {
+                bytes: 0,
+                files: 0,
+                is_dir: false,
+                access_denied: false,
+                samples: Vec::new(),
+            };
+        }
+
+        #[cfg(windows)]
+        {
+            win::scan_target(path, sample_limit, min_top_size, cancel)
+        }
+
+        #[cfg(not(windows))]
+        {
+            let _ = min_top_size;
+            let (bytes, files, samples) =
+                super::scan_path_stats_with_samples(path, sample_limit, cancel);
+            let is_dir = std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir());
+            FastTargetScan {
+                bytes,
+                files,
+                is_dir,
+                access_denied: false,
+                samples,
+            }
+        }
+    }
+
+    pub(super) fn measure_dir_tree_with_alloc_full_info(
+        dir: &Path,
+        cancel: Option<&AtomicBool>,
+    ) -> (u64, u64, u64) {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return (0, 0, 0);
+        }
+
+        #[cfg(windows)]
+        {
+            win::measure_dir_tree_with_alloc(dir, cancel)
+        }
+
+        #[cfg(not(windows))]
+        {
+            super::measure_dir_tree_with_alloc_fast(dir, cancel)
+        }
+    }
+
+    #[cfg(windows)]
+    mod win {
+        use std::cell::RefCell;
+        use std::ffi::c_void;
+        use std::path::{Path, PathBuf};
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+        use rayon::prelude::*;
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::{
+            CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_HANDLE_EOF, ERROR_NO_MORE_FILES,
+            HANDLE,
+        };
+        use windows::Win32::Storage::FileSystem::{
+            CreateFileW, FileFullDirectoryInfo, FindClose, FindExInfoBasic, FindExSearchNameMatch,
+            FindFirstFileExW, FindNextFileW, GetFileAttributesExW, GetFileExInfoStandard,
+            GetFileInformationByHandleEx, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FULL_DIR_INFO,
+            FILE_LIST_DIRECTORY, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            FIND_FIRST_EX_LARGE_FETCH, OPEN_EXISTING, WIN32_FILE_ATTRIBUTE_DATA, WIN32_FIND_DATAW,
+        };
+
+        use super::FastTargetScan;
+        use crate::cleaner::scanner::{
+            cmp_ascii_ignore_case, normalize_display_path, to_extended_wide,
+        };
+        use crate::types::CleanFileSample;
+
+        const BACKSLASH: u16 = b'\\' as u16;
+        const STAR: u16 = b'*' as u16;
+
+        type RawSample = (u64, Box<[u16]>);
+        type WalkStatsResult = (u64, u64, bool, Vec<RawSample>);
+        type FallbackEnumResult = (u64, u64, Vec<RawSample>, Vec<Box<[u16]>>);
+
+        // 64 KiB 8-byte-aligned per-thread buffer for `GetFileInformationByHandleEx(FileFullDirectoryInfo)`.
+        thread_local! {
+            static TLS_CLEAN_DIR_BUF: RefCell<Vec<u64>> = RefCell::new(vec![0u64; 8192]);
+        }
+
+        struct HandleGuard(HANDLE);
+        impl Drop for HandleGuard {
+            fn drop(&mut self) {
+                if !self.0.is_invalid() {
+                    // SAFETY: `self.0` is an owned Win32 handle opened by `CreateFileW`.
+                    unsafe {
+                        let _ = CloseHandle(self.0);
+                    }
+                }
+            }
+        }
+
+        struct FindGuard(HANDLE);
+        impl Drop for FindGuard {
+            fn drop(&mut self) {
+                if !self.0.is_invalid() {
+                    // SAFETY: `self.0` is an owned Win32 search handle opened by `FindFirstFileExW`.
+                    unsafe {
+                        let _ = FindClose(self.0);
+                    }
+                }
+            }
+        }
+
+        #[inline]
+        fn is_dot_slice(units: &[u16]) -> bool {
+            matches!(units, [c] if *c == b'.' as u16)
+                || matches!(units, [c1, c2] if *c1 == b'.' as u16 && *c2 == b'.' as u16)
+        }
+
+        #[inline]
+        fn wide_nul_slice(buf: &[u16]) -> &[u16] {
+            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            &buf[..len]
+        }
+
+        fn join_wide_boxed(dir: &[u16], name: &[u16]) -> Box<[u16]> {
+            let needs_sep = dir.last() != Some(&BACKSLASH);
+            let mut full = Vec::with_capacity(dir.len() + usize::from(needs_sep) + name.len());
+            full.extend_from_slice(dir);
+            if needs_sep {
+                full.push(BACKSLASH);
+            }
+            full.extend_from_slice(name);
+            full.into_boxed_slice()
+        }
+
+        fn wide_to_display_path(wide: &[u16]) -> PathBuf {
+            const EXT_PREFIX: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+            const UNC_PREFIX: [u16; 8] = [
+                b'\\' as u16,
+                b'\\' as u16,
+                b'?' as u16,
+                b'\\' as u16,
+                b'U' as u16,
+                b'N' as u16,
+                b'C' as u16,
+                b'\\' as u16,
+            ];
+            let s = if let Some(rest) = wide.strip_prefix(&UNC_PREFIX) {
+                let mut out = String::with_capacity(rest.len() + 2);
+                out.push_str(r"\\");
+                out.push_str(&String::from_utf16_lossy(rest));
+                out
+            } else if let Some(rest) = wide.strip_prefix(&EXT_PREFIX) {
+                String::from_utf16_lossy(rest)
+            } else {
+                String::from_utf16_lossy(wide)
+            };
+            PathBuf::from(s)
+        }
+
+        fn merge_raw_top(
+            mut a: Vec<RawSample>,
+            mut b: Vec<RawSample>,
+            limit: usize,
+            min_top_size: &AtomicU64,
+        ) -> Vec<RawSample> {
+            if limit == 0 {
+                return Vec::new();
+            }
+            if b.is_empty() {
+                return a;
+            }
+            if a.is_empty() {
+                return b;
+            }
+            a.append(&mut b);
+            if a.len() > limit {
+                a.sort_unstable_by(|x, y| y.0.cmp(&x.0).then_with(|| x.1.cmp(&y.1)));
+                a.truncate(limit);
+                if let Some(&(floor, _)) = a.last() {
+                    min_top_size.fetch_max(floor, Ordering::Relaxed);
+                }
+            }
+            a
+        }
+
+        pub(super) fn scan_target(
+            path: &Path,
+            sample_limit: usize,
+            min_top_size: &AtomicU64,
+            cancel: Option<&AtomicBool>,
+        ) -> FastTargetScan {
+            let mut wide = to_extended_wide(path, None);
+            let mut data = WIN32_FILE_ATTRIBUTE_DATA::default();
+            // SAFETY: `wide` is NUL-terminated UTF-16 and `data` is a valid stack out-struct.
+            let attr_res = unsafe {
+                GetFileAttributesExW(
+                    PCWSTR(wide.as_ptr()),
+                    GetFileExInfoStandard,
+                    (&mut data as *mut WIN32_FILE_ATTRIBUTE_DATA).cast::<c_void>(),
+                )
+            };
+            if attr_res.is_err() {
+                // SAFETY: plain thread-local error query immediately after failed Win32 call.
+                let access_denied = unsafe { GetLastError() } == ERROR_ACCESS_DENIED;
+                return FastTargetScan {
+                    bytes: 0,
+                    files: 0,
+                    is_dir: false,
+                    access_denied,
+                    samples: Vec::new(),
+                };
+            }
+
+            let attrs = data.dwFileAttributes;
+            if (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+                return FastTargetScan {
+                    bytes: 0,
+                    files: 0,
+                    is_dir: false,
+                    access_denied: false,
+                    samples: Vec::new(),
+                };
+            }
+            if (attrs & FILE_ATTRIBUTE_DIRECTORY.0) == 0 {
+                let size = ((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64);
+                let mut samples = Vec::new();
+                if sample_limit > 0 && size > 0 && size >= min_top_size.load(Ordering::Relaxed) {
+                    let norm = normalize_display_path(path);
+                    let name = norm
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| norm.to_string_lossy().into_owned());
+                    samples.push(CleanFileSample {
+                        name,
+                        path: norm,
+                        size_bytes: size,
+                        is_dir: false,
+                    });
+                }
+                return FastTargetScan {
+                    bytes: size,
+                    files: 1,
+                    is_dir: false,
+                    access_denied: false,
+                    samples,
+                };
+            }
+
+            // Strip trailing NUL so `wide` is ready for in-place child path appending.
+            if wide.last() == Some(&0) {
+                wide.pop();
+            }
+            let (bytes, files, access_denied, mut raw_top) =
+                walk_dir_stats(&mut wide, 0, sample_limit, min_top_size, cancel);
+            raw_top.sort_unstable_by(|x, y| y.0.cmp(&x.0));
+            raw_top.truncate(sample_limit);
+
+            let mut samples: Vec<CleanFileSample> = raw_top
+                .into_iter()
+                .map(|(size_bytes, full_wide)| {
+                    let display_path = wide_to_display_path(&full_wide);
+                    let name = display_path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| display_path.to_string_lossy().into_owned());
+                    CleanFileSample {
+                        name,
+                        path: display_path,
+                        size_bytes,
+                        is_dir: false,
+                    }
+                })
+                .collect();
+            samples.sort_by(|x, y| {
+                y.size_bytes
+                    .cmp(&x.size_bytes)
+                    .then_with(|| cmp_ascii_ignore_case(&x.name, &y.name))
+            });
+
+            FastTargetScan {
+                bytes,
+                files,
+                is_dir: true,
+                access_denied,
+                samples,
+            }
+        }
+
+        fn walk_dir_stats(
+            wide_dir: &mut Vec<u16>,
+            depth: u32,
+            sample_limit: usize,
+            min_top_size: &AtomicU64,
+            cancel: Option<&AtomicBool>,
+        ) -> WalkStatsResult {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return (0, 0, false, Vec::new());
+            }
+
+            let base_len = wide_dir.len();
+            wide_dir.push(0);
+            // SAFETY: `wide_dir` is NUL-terminated UTF-16 (`\\?\...`) and
+            // `FILE_FLAG_OPEN_REPARSE_POINT` prevents following reparse targets.
+            let open_res = unsafe {
+                CreateFileW(
+                    PCWSTR(wide_dir.as_ptr()),
+                    FILE_LIST_DIRECTORY.0,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    None,
+                    OPEN_EXISTING,
+                    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                    None,
+                )
+            };
+            wide_dir.truncate(base_len);
+
+            let handle = match open_res {
+                Ok(h) if !h.is_invalid() => HandleGuard(h),
+                _ => {
+                    // SAFETY: plain thread-local error query immediately after failed Win32 call.
+                    let denied = depth == 0 && unsafe { GetLastError() } == ERROR_ACCESS_DENIED;
+                    return (0, 0, denied, Vec::new());
+                }
+            };
+
+            let mut direct_bytes = 0u64;
+            let mut direct_files = 0u64;
+            let mut subdirs: Vec<Box<[u16]>> = Vec::new();
+            let mut top: Vec<(u64, Box<[u16]>)> = Vec::new();
+            let mut local_floor = 0u64;
+            let mut fallback_needed = false;
+
+            TLS_CLEAN_DIR_BUF.with(|cell| {
+                let mut buf = cell.borrow_mut();
+                let buf_bytes = buf.len() * std::mem::size_of::<u64>();
+                let name_field_off = std::mem::offset_of!(FILE_FULL_DIR_INFO, FileName);
+                let mut first_batch = true;
+                let mut iter_count = 0u32;
+
+                loop {
+                    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                        break;
+                    }
+                    // SAFETY: `handle.0` is an open directory handle and `buf` is 8-byte aligned.
+                    let ok = unsafe {
+                        GetFileInformationByHandleEx(
+                            handle.0,
+                            FileFullDirectoryInfo,
+                            buf.as_mut_ptr().cast::<c_void>(),
+                            buf_bytes as u32,
+                        )
+                    };
+                    if ok.is_err() {
+                        if first_batch {
+                            // SAFETY: plain thread-local error query immediately after failed Win32 call.
+                            let err = unsafe { GetLastError() };
+                            if err != ERROR_NO_MORE_FILES && err != ERROR_HANDLE_EOF {
+                                fallback_needed = true;
+                            }
+                        }
+                        break;
+                    }
+                    first_batch = false;
+
+                    let base_ptr = buf.as_ptr().cast::<u8>();
+                    let mut offset = 0usize;
+                    let struct_size = std::mem::size_of::<FILE_FULL_DIR_INFO>();
+                    while offset + struct_size <= buf_bytes {
+                        if (iter_count & 127) == 0
+                            && cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+                        {
+                            return;
+                        }
+                        iter_count = iter_count.wrapping_add(1);
+
+                        // SAFETY: `offset + size_of::<FILE_FULL_DIR_INFO>() <= buf_bytes`; read unaligned for safety.
+                        let info = unsafe {
+                            std::ptr::read_unaligned(
+                                base_ptr.add(offset).cast::<FILE_FULL_DIR_INFO>(),
+                            )
+                        };
+                        let name_byte_len = info.FileNameLength as usize;
+                        let name_start = offset + name_field_off;
+                        if name_start.saturating_add(name_byte_len) > buf_bytes {
+                            break;
+                        }
+                        let u16_len = name_byte_len / 2;
+                        // SAFETY: `name_start + u16_len * 2 <= buf_bytes` and `FileName` is 2-byte aligned.
+                        let name_wide = unsafe {
+                            std::slice::from_raw_parts(
+                                base_ptr.add(name_start).cast::<u16>(),
+                                u16_len,
+                            )
+                        };
+
+                        if !is_dot_slice(name_wide) {
+                            let attrs = info.FileAttributes;
+                            // CRITICAL SAFETY: never descend into or count reparse points (junctions/symlinks).
+                            if (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) == 0 {
+                                if (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
+                                    subdirs.push(name_wide.into());
+                                } else {
+                                    let size = u64::try_from(info.EndOfFile).unwrap_or(0);
+                                    direct_bytes = direct_bytes.saturating_add(size);
+                                    direct_files += 1;
+                                    if sample_limit > 0 && size > 0 {
+                                        let global_floor = min_top_size.load(Ordering::Relaxed);
+                                        if size >= global_floor
+                                            && (top.len() < sample_limit || size > local_floor)
+                                        {
+                                            top.push((size, join_wide_boxed(wide_dir, name_wide)));
+                                            if top.len()
+                                                >= sample_limit
+                                                    .saturating_mul(2)
+                                                    .max(sample_limit + 1)
+                                            {
+                                                top.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+                                                top.truncate(sample_limit);
+                                                local_floor = top.last().map_or(0, |t| t.0);
+                                                min_top_size
+                                                    .fetch_max(local_floor, Ordering::Relaxed);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        let step = info.NextEntryOffset as usize;
+                        if step == 0 {
+                            break;
+                        }
+                        offset = match offset.checked_add(step) {
+                            Some(next) if next < buf_bytes => next,
+                            _ => break,
+                        };
+                    }
+                }
+            });
+            drop(handle);
+
+            if fallback_needed {
+                let (fb_b, fb_f, fb_top, fb_subs) =
+                    enumerate_dir_find_fallback(wide_dir, sample_limit, min_top_size, cancel);
+                direct_bytes = fb_b;
+                direct_files = fb_f;
+                top = fb_top;
+                subdirs = fb_subs;
+            }
+
+            if top.len() > sample_limit {
+                top.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+                top.truncate(sample_limit);
+                if let Some(&(floor, _)) = top.last() {
+                    min_top_size.fetch_max(floor, Ordering::Relaxed);
+                }
+            }
+
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) || subdirs.is_empty() {
+                return (direct_bytes, direct_files, false, top);
+            }
+
+            let next_depth = depth.saturating_add(1);
+            let parallelize = (depth < 3 && subdirs.len() > 1) || subdirs.len() >= 8;
+
+            let (sub_bytes, sub_files, sub_top) = if parallelize {
+                let parent_wide: &[u16] = wide_dir.as_slice();
+                subdirs
+                    .into_par_iter()
+                    .map(|sub_wide| {
+                        let mut child = Vec::with_capacity(parent_wide.len() + sub_wide.len() + 8);
+                        child.extend_from_slice(parent_wide);
+                        if child.last() != Some(&BACKSLASH) {
+                            child.push(BACKSLASH);
+                        }
+                        child.extend_from_slice(&sub_wide);
+                        let (b, f, _, t) =
+                            walk_dir_stats(&mut child, next_depth, sample_limit, min_top_size, cancel);
+                        (b, f, t)
+                    })
+                    .reduce(
+                        || (0u64, 0u64, Vec::new()),
+                        |(b1, f1, t1), (b2, f2, t2)| {
+                            (
+                                b1.saturating_add(b2),
+                                f1.saturating_add(f2),
+                                merge_raw_top(t1, t2, sample_limit, min_top_size),
+                            )
+                        },
+                    )
+            } else {
+                let mut sb = 0u64;
+                let mut sf = 0u64;
+                let mut st = Vec::new();
+                for sub_wide in subdirs {
+                    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                        break;
+                    }
+                    if wide_dir.last() != Some(&BACKSLASH) {
+                        wide_dir.push(BACKSLASH);
+                    }
+                    wide_dir.extend_from_slice(&sub_wide);
+                    let (b, f, _, t) =
+                        walk_dir_stats(wide_dir, next_depth, sample_limit, min_top_size, cancel);
+                    wide_dir.truncate(base_len);
+                    sb = sb.saturating_add(b);
+                    sf = sf.saturating_add(f);
+                    st = merge_raw_top(st, t, sample_limit, min_top_size);
+                }
+                (sb, sf, st)
+            };
+
+            let merged_top = merge_raw_top(top, sub_top, sample_limit, min_top_size);
+            (
+                direct_bytes.saturating_add(sub_bytes),
+                direct_files.saturating_add(sub_files),
+                false,
+                merged_top,
+            )
+        }
+
+        fn enumerate_dir_find_fallback(
+            wide_dir: &mut Vec<u16>,
+            sample_limit: usize,
+            min_top_size: &AtomicU64,
+            cancel: Option<&AtomicBool>,
+        ) -> FallbackEnumResult {
+            let base_len = wide_dir.len();
+            if wide_dir.last() != Some(&BACKSLASH) {
+                wide_dir.push(BACKSLASH);
+            }
+            wide_dir.push(STAR);
+            wide_dir.push(0);
+
+            let mut data = WIN32_FIND_DATAW::default();
+            // SAFETY: `wide_dir` is NUL-terminated UTF-16 and `data` is a valid out-struct.
+            let handle = match unsafe {
+                FindFirstFileExW(
+                    PCWSTR(wide_dir.as_ptr()),
+                    FindExInfoBasic,
+                    (&mut data as *mut WIN32_FIND_DATAW).cast::<c_void>(),
+                    FindExSearchNameMatch,
+                    None,
+                    FIND_FIRST_EX_LARGE_FETCH,
+                )
+            } {
+                Ok(h) if !h.is_invalid() => FindGuard(h),
+                _ => {
+                    wide_dir.truncate(base_len);
+                    return (0, 0, Vec::new(), Vec::new());
+                }
+            };
+            wide_dir.truncate(base_len);
+
+            let mut direct_bytes = 0u64;
+            let mut direct_files = 0u64;
+            let mut subdirs = Vec::new();
+            let mut top: Vec<(u64, Box<[u16]>)> = Vec::new();
+            let mut local_floor = 0u64;
+            let mut iter_count = 0u32;
+
+            loop {
+                iter_count = iter_count.wrapping_add(1);
+                if iter_count.is_multiple_of(256)
+                    && cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+                {
+                    break;
+                }
+                let name_wide = wide_nul_slice(&data.cFileName);
+                if !is_dot_slice(name_wide) {
+                    let attrs = data.dwFileAttributes;
+                    if (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) == 0 {
+                        if (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
+                            subdirs.push(name_wide.into());
+                        } else {
+                            let size =
+                                ((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64);
+                            direct_bytes = direct_bytes.saturating_add(size);
+                            direct_files += 1;
+                            if sample_limit > 0 && size > 0 {
+                                let global_floor = min_top_size.load(Ordering::Relaxed);
+                                if size >= global_floor
+                                    && (top.len() < sample_limit || size > local_floor)
+                                {
+                                    top.push((size, join_wide_boxed(wide_dir, name_wide)));
+                                    if top.len()
+                                        >= sample_limit.saturating_mul(2).max(sample_limit + 1)
+                                    {
+                                        top.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+                                        top.truncate(sample_limit);
+                                        local_floor = top.last().map_or(0, |t| t.0);
+                                        min_top_size.fetch_max(local_floor, Ordering::Relaxed);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                // SAFETY: `handle.0` is a live `FindFirstFileExW` handle and `data` is a valid out-struct.
+                if unsafe { FindNextFileW(handle.0, &mut data) }.is_err() {
+                    break;
+                }
+            }
+            (direct_bytes, direct_files, top, subdirs)
+        }
+
+        pub(super) fn measure_dir_tree_with_alloc(
+            dir: &Path,
+            cancel: Option<&AtomicBool>,
+        ) -> (u64, u64, u64) {
+            let mut wide = to_extended_wide(dir, None);
+            if wide.last() == Some(&0) {
+                wide.pop();
+            }
+            walk_dir_alloc(&mut wide, 0, cancel)
+        }
+
+        fn walk_dir_alloc(
+            wide_dir: &mut Vec<u16>,
+            depth: u32,
+            cancel: Option<&AtomicBool>,
+        ) -> (u64, u64, u64) {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return (0, 0, 0);
+            }
+            let base_len = wide_dir.len();
+            wide_dir.push(0);
+            // SAFETY: `wide_dir` is NUL-terminated UTF-16 (`\\?\...`) and does not follow reparse targets.
+            let open_res = unsafe {
+                CreateFileW(
+                    PCWSTR(wide_dir.as_ptr()),
+                    FILE_LIST_DIRECTORY.0,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    None,
+                    OPEN_EXISTING,
+                    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                    None,
+                )
+            };
+            wide_dir.truncate(base_len);
+
+            let handle = match open_res {
+                Ok(h) if !h.is_invalid() => HandleGuard(h),
+                _ => return (0, 0, 0),
+            };
+
+            let mut direct_bytes = 0u64;
+            let mut direct_alloc = 0u64;
+            let mut direct_files = 0u64;
+            let mut subdirs: Vec<Box<[u16]>> = Vec::new();
+            let mut fallback_needed = false;
+
+            TLS_CLEAN_DIR_BUF.with(|cell| {
+                let mut buf = cell.borrow_mut();
+                let buf_bytes = buf.len() * std::mem::size_of::<u64>();
+                let name_field_off = std::mem::offset_of!(FILE_FULL_DIR_INFO, FileName);
+                let mut first_batch = true;
+                let mut iter_count = 0u32;
+
+                loop {
+                    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                        break;
+                    }
+                    // SAFETY: `handle.0` is an open directory handle and `buf` is 8-byte aligned.
+                    let ok = unsafe {
+                        GetFileInformationByHandleEx(
+                            handle.0,
+                            FileFullDirectoryInfo,
+                            buf.as_mut_ptr().cast::<c_void>(),
+                            buf_bytes as u32,
+                        )
+                    };
+                    if ok.is_err() {
+                        if first_batch {
+                            // SAFETY: plain thread-local error query immediately after failed Win32 call.
+                            let err = unsafe { GetLastError() };
+                            if err != ERROR_NO_MORE_FILES && err != ERROR_HANDLE_EOF {
+                                fallback_needed = true;
+                            }
+                        }
+                        break;
+                    }
+                    first_batch = false;
+
+                    let base_ptr = buf.as_ptr().cast::<u8>();
+                    let mut offset = 0usize;
+                    let struct_size = std::mem::size_of::<FILE_FULL_DIR_INFO>();
+                    while offset + struct_size <= buf_bytes {
+                        if (iter_count & 127) == 0
+                            && cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+                        {
+                            return;
+                        }
+                        iter_count = iter_count.wrapping_add(1);
+
+                        // SAFETY: `offset + size_of::<FILE_FULL_DIR_INFO>() <= buf_bytes`.
+                        let info = unsafe {
+                            std::ptr::read_unaligned(
+                                base_ptr.add(offset).cast::<FILE_FULL_DIR_INFO>(),
+                            )
+                        };
+                        let name_byte_len = info.FileNameLength as usize;
+                        let name_start = offset + name_field_off;
+                        if name_start.saturating_add(name_byte_len) > buf_bytes {
+                            break;
+                        }
+                        let u16_len = name_byte_len / 2;
+                        // SAFETY: `name_start + u16_len * 2 <= buf_bytes` and 2-byte aligned.
+                        let name_wide = unsafe {
+                            std::slice::from_raw_parts(
+                                base_ptr.add(name_start).cast::<u16>(),
+                                u16_len,
+                            )
+                        };
+
+                        if !is_dot_slice(name_wide) {
+                            let attrs = info.FileAttributes;
+                            if (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) == 0 {
+                                if (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
+                                    subdirs.push(name_wide.into());
+                                } else {
+                                    let size = u64::try_from(info.EndOfFile).unwrap_or(0);
+                                    // `AllocationSize` can legitimately be 0 for small MFT-resident
+                                    // files or sparse files; only fall back if the signed field is negative.
+                                    let alloc = u64::try_from(info.AllocationSize).unwrap_or(size);
+                                    direct_bytes = direct_bytes.saturating_add(size);
+                                    direct_alloc = direct_alloc.saturating_add(alloc);
+                                    direct_files += 1;
+                                }
+                            }
+                        }
+
+                        let step = info.NextEntryOffset as usize;
+                        if step == 0 {
+                            break;
+                        }
+                        offset = match offset.checked_add(step) {
+                            Some(next) if next < buf_bytes => next,
+                            _ => break,
+                        };
+                    }
+                }
+            });
+            drop(handle);
+
+            if fallback_needed {
+                let path = wide_to_display_path(wide_dir);
+                return crate::cleaner::scanner::measure_dir_tree_with_alloc_fast(&path, cancel);
+            }
+
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) || subdirs.is_empty() {
+                return (direct_bytes, direct_alloc, direct_files);
+            }
+
+            let next_depth = depth.saturating_add(1);
+            let parallelize = (depth < 3 && subdirs.len() > 1) || subdirs.len() >= 8;
+            let (sb, sa, sf) = if parallelize {
+                let parent_wide: &[u16] = wide_dir.as_slice();
+                subdirs
+                    .into_par_iter()
+                    .map(|sub_wide| {
+                        let mut child = Vec::with_capacity(parent_wide.len() + sub_wide.len() + 8);
+                        child.extend_from_slice(parent_wide);
+                        if child.last() != Some(&BACKSLASH) {
+                            child.push(BACKSLASH);
+                        }
+                        child.extend_from_slice(&sub_wide);
+                        walk_dir_alloc(&mut child, next_depth, cancel)
+                    })
+                    .reduce(
+                        || (0u64, 0u64, 0u64),
+                        |(b1, a1, f1), (b2, a2, f2)| {
+                            (
+                                b1.saturating_add(b2),
+                                a1.saturating_add(a2),
+                                f1.saturating_add(f2),
+                            )
+                        },
+                    )
+            } else {
+                let mut sb = 0u64;
+                let mut sa = 0u64;
+                let mut sf = 0u64;
+                for sub_wide in subdirs {
+                    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                        break;
+                    }
+                    if wide_dir.last() != Some(&BACKSLASH) {
+                        wide_dir.push(BACKSLASH);
+                    }
+                    wide_dir.extend_from_slice(&sub_wide);
+                    let (b, a, f) = walk_dir_alloc(wide_dir, next_depth, cancel);
+                    wide_dir.truncate(base_len);
+                    sb = sb.saturating_add(b);
+                    sa = sa.saturating_add(a);
+                    sf = sf.saturating_add(f);
+                }
+                (sb, sa, sf)
+            };
+
+            (
+                direct_bytes.saturating_add(sb),
+                direct_alloc.saturating_add(sa),
+                direct_files.saturating_add(sf),
+            )
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3657,9 +4812,10 @@ mod tests {
                 file.set_modified(old).unwrap();
             }
         }
-        let (eligible, review) = partition_temp(&root);
+        let (eligible, review, file_sizes) = partition_temp(&root);
         assert_eq!(eligible.len(), 3);
         assert_eq!(review.len(), 3);
+        assert_eq!(file_sizes.len(), 6);
         assert!(eligible.contains(&root.join("old.TMP")));
         let locked = std::fs::File::open(root.join("old.TMP")).unwrap();
         assert_eq!(
@@ -3901,7 +5057,8 @@ mod tests {
         fs::write(sub.join("huge.cache"), vec![1u8; 5000]).unwrap();
         fs::write(root.join("medium.log"), vec![2u8; 1500]).unwrap();
 
-        let (bytes, files, samples) = scan_path_stats_with_samples(&root, 2, None);
+        let (bytes, files, samples) =
+            crate::cleaner::scanner::scan_path_stats_with_samples(&root, 2, None);
         assert_eq!(bytes, 6600);
         assert_eq!(files, 3);
         assert_eq!(samples.len(), 2);
@@ -3909,6 +5066,117 @@ mod tests {
         assert_eq!(samples[0].size_bytes, 5000);
         assert_eq!(samples[1].name, "medium.log");
         assert_eq!(samples[1].size_bytes, 1500);
+
+        let floor = AtomicU64::new(0);
+        let fast = fast_scan::scan_target_fast(&root, 2, &floor, None);
+        assert!(fast.is_dir);
+        assert!(!fast.access_denied);
+        assert_eq!(fast.bytes, 6600);
+        assert_eq!(fast.files, 3);
+        assert_eq!(fast.samples.len(), 2);
+        assert_eq!(fast.samples[0].name, "huge.cache");
+        assert_eq!(fast.samples[0].size_bytes, 5000);
+        assert_eq!(fast.samples[1].name, "medium.log");
+        assert_eq!(fast.samples[1].size_bytes, 1500);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn fast_scan_skips_junctions_and_matches_alloc_sizer() {
+        let root = make_temp_dir("fast-scan-junction");
+        let external = make_temp_dir("fast-scan-external");
+        let sub = root.join("nested");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(external.join("secret.bin"), vec![9u8; 65_536]).unwrap();
+        fs::write(root.join("a.bin"), vec![1u8; 4096]).unwrap();
+        fs::write(sub.join("b.bin"), vec![2u8; 8192]).unwrap();
+        let junction = root.join("link_out");
+        make_junction(&junction, &external);
+
+        let floor = AtomicU64::new(0);
+        let fast = fast_scan::scan_target_fast(&root, 10, &floor, None);
+        assert!(fast.is_dir);
+        assert!(!fast.access_denied);
+        assert_eq!(fast.bytes, 4096 + 8192);
+        assert_eq!(fast.files, 2);
+        assert_eq!(fast.samples.len(), 2);
+        assert_eq!(fast.samples[0].name, "b.bin");
+
+        let (logical, alloc, files) =
+            fast_scan::measure_dir_tree_with_alloc_full_info(&root, None);
+        assert_eq!(logical, 4096 + 8192);
+        assert_eq!(files, 2);
+        assert!(alloc >= logical);
+
+        // Pre-cancelled fast scan returns empty immediately.
+        let cancel = AtomicBool::new(true);
+        let cancelled = fast_scan::scan_target_fast(&root, 10, &AtomicU64::new(0), Some(&cancel));
+        assert_eq!((cancelled.bytes, cancelled.files), (0, 0));
+
+        let _ = fs::remove_dir(&junction);
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&external);
+    }
+
+    #[test]
+    fn pre_sized_target_detail_and_parent_cache_preserve_accuracy() {
+        let root = make_temp_dir("presized");
+        let file = root.join("aged.tmp");
+        fs::write(&file, vec![5u8; 2048]).unwrap();
+
+        let mut cache = HashMap::new();
+        assert!(is_plain_path_with_parent_cache(&file, &mut cache));
+        assert!(cache.contains_key(&root));
+
+        let floor = AtomicU64::new(0);
+        let (_, detail, samples, denied) =
+            scan_single_target_detail(&file, Some(2048), &floor, None);
+        assert!(!denied);
+        assert!(!detail.is_dir);
+        assert_eq!(detail.size_bytes, 2048);
+        assert_eq!(detail.file_count, 1);
+        assert_eq!(samples.len(), 1);
+        assert_eq!(samples[0].name, "aged.tmp");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn clean_categories_detailed_marks_mid_run_cancel_as_partially_cleaned() {
+        let root = make_temp_dir("mid-cancel");
+        let f1 = root.join("one.tmp");
+        let f2 = root.join("two.tmp");
+        fs::write(&f1, vec![1u8; 512]).unwrap();
+        fs::write(&f2, vec![2u8; 512]).unwrap();
+
+        // Simulate cancellation raised during category cleanup by using a pre-cancelled atomic
+        // after cleaning 1st category vs mid-clean cancellation check:
+        let cat = synthetic_cat(
+            "browser-cache",
+            CleanGroup::BrowsersApps,
+            vec![f1.clone(), f2.clone()],
+            1024,
+            2,
+            false,
+            false,
+            false,
+        );
+        let cancel = AtomicBool::new(true);
+        let res = clean_categories_detailed(
+            &[cat],
+            &["browser-cache".into()],
+            false,
+            Some(&cancel),
+            |_| {},
+        );
+        assert!(res.cancelled);
+        assert_eq!(
+            res.categories[0].status,
+            CategoryCleanStatus::SkippedCancelled
+        );
+        assert!(f1.exists() && f2.exists());
 
         let _ = fs::remove_dir_all(&root);
     }

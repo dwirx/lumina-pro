@@ -1,4 +1,5 @@
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::{Duration, Instant};
 
 use egui::{Button, Frame, Margin, RichText, ScrollArea, Ui};
 
@@ -11,6 +12,7 @@ type Job = (Action, Receiver<Result<Report, CleanerError>>);
 #[derive(Default)]
 pub(super) struct SystemCleanup {
     job: Option<Job>,
+    started_at: Option<Instant>,
     report: Option<Result<Report, CleanerError>>,
     confirming: bool,
     disk_cleanup_error: Option<String>,
@@ -42,6 +44,7 @@ impl SystemCleanup {
         let action = *action;
         self.report = Some(result);
         self.job = None;
+        self.started_at = None;
         Some(action)
     }
 
@@ -57,9 +60,13 @@ impl SystemCleanup {
             }) {
             Ok(_) => {
                 self.report = None;
+                self.started_at = Some(Instant::now());
                 self.job = Some((action, receive));
             }
-            Err(error) => self.report = Some(Err(CleanerError::Io(error.to_string()))),
+            Err(error) => {
+                self.started_at = None;
+                self.report = Some(Err(CleanerError::Io(error.to_string())));
+            }
         }
     }
 
@@ -121,13 +128,27 @@ impl SystemCleanup {
                 });
             }
             if let Some((action, _)) = self.job.as_ref() {
+                let elapsed = self
+                    .started_at
+                    .map(|t| t.elapsed().as_secs())
+                    .unwrap_or(0);
+                let elapsed_str = if elapsed >= 60 {
+                    format!("{}m {:02}s", elapsed / 60, elapsed % 60)
+                } else {
+                    format!("{elapsed}s")
+                };
                 ui.horizontal(|ui| {
                     ui.spinner();
                     ui.label(match action {
-                        Action::Analyze => "Windows is analyzing the component store…",
-                        Action::Cleanup => "Windows is servicing the component store…",
+                        Action::Analyze => {
+                            format!("Windows is analyzing the component store… ({elapsed_str})")
+                        }
+                        Action::Cleanup => {
+                            format!("Windows is servicing the component store… ({elapsed_str})")
+                        }
                     });
                 });
+                ui.ctx().request_repaint_after(Duration::from_secs(1));
             }
             if let Some(report) = &self.report {
                 match report {

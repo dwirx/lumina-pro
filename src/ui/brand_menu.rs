@@ -1697,7 +1697,7 @@ impl BrandMenuState {
                     .num_columns(2)
                     .spacing([16.0, 4.0])
                     .show(ui, |ui| {
-                        kv_row(ui, "Engine", "Rust + egui/eframe (wgpu DX12)");
+                        kv_row(ui, "Engine", "Rust + egui/eframe (wgpu)");
                         kv_row(ui, "Displays", &format!("{} detected", monitors.len()));
                         kv_row(
                             ui,

@@ -107,6 +107,30 @@ pub fn run_gui_deferred(launch: GuiLaunchOptions) -> Result<()> {
     .map_err(|err| anyhow::anyhow!("Failed to launch Lumina GUI: {err}"))
 }
 
+fn choose_wgpu_backends(has_primary_adapter: bool) -> eframe::wgpu::Backends {
+    if has_primary_adapter {
+        eframe::wgpu::Backends::PRIMARY
+    } else {
+        eframe::wgpu::Backends::GL
+    }
+}
+
+/// Selects safe `wgpu` backends without loading NVIDIA's OpenGL ICD (`nvoglv64.dll`) alongside
+/// Vulkan/DX12, preventing driver access violations (`0xc0000005`) on multi-GPU / hybrid systems.
+fn preferred_wgpu_backends() -> eframe::wgpu::Backends {
+    if let Some(env_backends) = eframe::wgpu::util::backend_bits_from_env() {
+        return env_backends;
+    }
+    let instance = eframe::wgpu::Instance::new(eframe::wgpu::InstanceDescriptor {
+        backends: eframe::wgpu::Backends::PRIMARY,
+        ..Default::default()
+    });
+    let has_primary = !instance
+        .enumerate_adapters(eframe::wgpu::Backends::PRIMARY)
+        .is_empty();
+    choose_wgpu_backends(has_primary)
+}
+
 fn build_native_options(start_hidden: bool) -> eframe::NativeOptions {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Lumina Pro")
@@ -119,6 +143,27 @@ fn build_native_options(start_hidden: bool) -> eframe::NativeOptions {
     }
     eframe::NativeOptions {
         viewport,
+        wgpu_options: eframe::egui_wgpu::WgpuConfiguration {
+            supported_backends: preferred_wgpu_backends(),
+            ..Default::default()
+        },
         ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::choose_wgpu_backends;
+    use eframe::wgpu::Backends;
+
+    #[test]
+    fn choose_wgpu_backends_never_combines_primary_and_gl() {
+        let primary = choose_wgpu_backends(true);
+        assert_eq!(primary, Backends::PRIMARY);
+        assert!(!primary.contains(Backends::GL));
+
+        let fallback = choose_wgpu_backends(false);
+        assert_eq!(fallback, Backends::GL);
+        assert!(!fallback.intersects(Backends::PRIMARY));
     }
 }

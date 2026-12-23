@@ -223,6 +223,10 @@ fn main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1600.0, 940.0])
             .with_title("Lumina Pro — Space explorer"),
+        wgpu_options: eframe::egui_wgpu::WgpuConfiguration {
+            supported_backends: preferred_wgpu_backends(),
+            ..Default::default()
+        },
         ..Default::default()
     };
     eframe::run_native(
@@ -241,6 +245,24 @@ fn main() -> eframe::Result<()> {
             }))
         }),
     )
+}
+
+/// Avoids initializing Vulkan alongside NVIDIA's OpenGL ICD (`nvoglv64.dll`), which can crash
+/// ~4.5s after launch under `Backends::PRIMARY | Backends::GL`.
+fn preferred_wgpu_backends() -> eframe::wgpu::Backends {
+    if let Some(env_backends) = eframe::wgpu::util::backend_bits_from_env() {
+        return env_backends;
+    }
+    let primary = eframe::wgpu::Backends::PRIMARY;
+    let instance = eframe::wgpu::Instance::new(eframe::wgpu::InstanceDescriptor {
+        backends: primary,
+        ..Default::default()
+    });
+    if instance.enumerate_adapters(primary).is_empty() {
+        eframe::wgpu::Backends::GL
+    } else {
+        primary
+    }
 }
 
 /// Same tree with another scan time (to seed a dated baseline snapshot).

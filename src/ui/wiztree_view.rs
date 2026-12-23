@@ -24,7 +24,7 @@ use egui::{
     ScrollArea, Sense, Stroke, TextEdit, Ui, Vec2,
 };
 
-use super::analyze_tools::AnalyzeTools;
+use super::analyze_tools::{AnalyzeTools, AnalyzeToolsOptions};
 use crate::cleaner::{self, is_analyze_recyclable as is_safe_to_recycle, DiskTree};
 use crate::types::{
     format_bytes, CleanerError, DiskEntry, DiskSpaceAccounting, FileCategory, FileSearchItem,
@@ -64,11 +64,25 @@ pub enum WizTreeSubTab {
     FileTypes,
 }
 
+struct ScanOutcome {
+    tree: DiskTree,
+    space: Arc<spacemap::SpaceTree>,
+    accounting: Option<DiskSpaceAccounting>,
+}
+
 struct DiskScanJob {
     root: PathBuf,
     progress: Arc<Mutex<ScanProgress>>,
     cancel: Arc<AtomicBool>,
-    rx: Receiver<Result<(DiskTree, Arc<spacemap::SpaceTree>), CleanerError>>,
+    rx: Receiver<Result<ScanOutcome, CleanerError>>,
+}
+
+/// Releases large tree structures on a background thread so rescans and drive switches never
+/// stall the UI thread on bulk deallocation.
+fn drop_in_background<T: Send + 'static>(value: T) {
+    let _ = thread::Builder::new()
+        .name("lumina-tree-drop".to_owned())
+        .spawn(move || drop(value));
 }
 
 // ---------------------------------------------------------------------------
@@ -88,6 +102,9 @@ pub struct WizTreeViewState {
     show_treemap: bool,
     map_first: bool,
     finder_open: bool,
+    /// `true` when File finder was opened via Space Explorer's "Verify duplicates by hash".
+    finder_from_space: bool,
+    finder_verify_min_bytes: Option<u64>,
     finder: super::finder_panel::FinderPanel,
     root_view: RootView,
     select_items: bool,
@@ -120,7 +137,7 @@ pub struct WizTreeViewState {
     selected_path: Option<PathBuf>,
     confirm_recycle_path: Option<PathBuf>,
     analyze_tools: AnalyzeTools,
-    recycled_paths: HashSet<PathBuf>,
+    recycled_paths: HashSet<String>,
     recycled_generation: u64,
 
     // Cached treemap inputs so hovering/moving the cursor never re-queries or re-clones
@@ -153,6 +170,8 @@ impl WizTreeViewState {
             scan_job: None,
             active_tab: WizTreeSubTab::TreeView,
             finder_open: false,
+            finder_from_space: false,
+            finder_verify_min_bytes: None,
             finder: super::finder_panel::FinderPanel::new(),
             show_treemap: true,
             map_first: true,
@@ -196,8 +215,12 @@ impl WizTreeViewState {
 
     pub fn apply_space_settings(&mut self, text: &str) {
         self.space.apply_settings(text);
-        if text.split(';').any(|p| p.trim() == "open=0") {
-            self.space_open = false;
+        for part in text.split(';') {
+            match part.trim() {
+                "open=0" => self.space_open = false,
+                "open=1" => self.space_open = true,
+                _ => {}
+            }
         }
         self.space_settings_dirty = false;
     }
@@ -242,7 +265,10 @@ impl WizTreeViewState {
         self.finder.reset();
         self.cancel_scan();
         if !paths_match_case_insensitive(&self.target_root, &root) {
-            self.disk_tree = None;
+            if let Some(old) = self.disk_tree.take() {
+                drop_in_background(old);
+            }
+            self.space.clear_tree();
             self.accounting = None;
             self.selected_path = None;
             self.cached_children.clear();
@@ -257,6 +283,8 @@ impl WizTreeViewState {
             self.root_view = RootView::Map;
             self.active_tab = WizTreeSubTab::TreeView;
             self.select_items = false;
+            self.finder_from_space = false;
+            self.finder_verify_min_bytes = None;
         }
         self.target_root = root.clone();
         self.cached_children_dir = None;
@@ -273,11 +301,20 @@ impl WizTreeViewState {
         let _ = thread::Builder::new()
             .name("wiztree-scan-worker".to_owned())
             .spawn(move || {
-                // The explorer's tree is built here too, off the UI thread.
+                // Build SpaceTree and compute Win32 volume space accounting off the UI thread.
                 let res = cleaner::scan_disk_tree(&scan_root, worker_progress, worker_cancel)
                     .map(|tree| {
                         let space = Arc::new(tree.to_space_tree());
-                        (tree, space)
+                        let accounting = cleaner::compute_disk_space_accounting(
+                            tree.root(),
+                            tree.total_bytes(),
+                            tree.total_allocated_bytes(),
+                        );
+                        ScanOutcome {
+                            tree,
+                            space,
+                            accounting,
+                        }
                     });
                 let _ = tx.send(res);
                 repaint_ctx.request_repaint();
@@ -343,8 +380,16 @@ impl WizTreeViewState {
                 let scanned_root = job.root.clone();
                 self.scan_job = None;
                 match res {
-                    Ok((tree, space)) => {
+                    Ok(ScanOutcome {
+                        tree,
+                        space,
+                        accounting,
+                    }) => {
                         self.space.set_tree(space, ctx);
+                        if !self.analyze_tools.busy() {
+                            self.analyze_tools.reset();
+                        }
+                        self.space_selection_gen = self.analyze_tools.selection_generation();
                         let fps = files_per_sec(tree.total_files(), tree.duration_ms());
                         let summary = format!(
                             "Scanned {} [{}] | {} files | {} in {} ({}/s)",
@@ -373,12 +418,12 @@ impl WizTreeViewState {
                         self.recycled_paths.clear();
                         self.recycled_generation = self.recycled_generation.wrapping_add(1);
                         self.finder.reset();
-                        self.accounting = cleaner::compute_disk_space_accounting(
-                            tree.root(),
-                            tree.total_bytes(),
-                            tree.total_allocated_bytes(),
-                        );
-                        self.disk_tree = Some(Arc::new(tree));
+                        self.finder_from_space = false;
+                        self.finder_verify_min_bytes = None;
+                        self.accounting = accounting;
+                        if let Some(old) = self.disk_tree.replace(Arc::new(tree)) {
+                            drop_in_background(old);
+                        }
                         feedback = Some(WizTreeFeedback::Success(summary));
                     }
                     Err(CleanerError::Cancelled) => {
@@ -454,7 +499,9 @@ impl WizTreeViewState {
 
     fn is_recycled(&self, path: &Path) -> bool {
         !self.recycled_paths.is_empty()
-            && path.ancestors().any(|ancestor| self.recycled_paths.contains(ancestor))
+            && path
+                .ancestors()
+                .any(|ancestor| self.recycled_paths.contains(&normalize_path_key(ancestor)))
     }
 }
 
@@ -472,7 +519,7 @@ fn new_space_explorer() -> spacemap::ui::SpaceExplorer {
         panel_bg: theme::SURFACE_ALT,
         muted: theme::TEXT_SECONDARY,
         accent: theme::CLEANER_ACCENT_LIGHT,
-        active_bg: theme::CONTROL_BG_HOVER,
+        active_bg: theme::SURFACE_ALT.lerp_to_gamma(theme::CLEANER_ACCENT, 0.24),
         hover_bg: theme::CARD_BG_HOVER,
         check: theme::ACCENT_LIGHT,
         danger: theme::STATUS_ERR,
@@ -491,22 +538,37 @@ fn sync_space_selection(state: &mut WizTreeViewState) {
 
 fn render_space_explorer(ui: &mut Ui, state: &mut WizTreeViewState, outcome: &mut WizTreeOutcome) {
     sync_space_selection(state);
-    // Fill the rest of the card. Inside a scroll area the available height is unbounded, so fall
-    // back to the rest of the window there.
+    // Fill the exact remaining space in the card without overflowing compact windows.
+    // Inside an unbounded scroll area, fall back to the remaining viewport height.
     let avail = ui.available_height();
     let height = if avail.is_finite() && avail < 10_000.0 {
-        avail
+        avail.max(160.0)
     } else {
-        ui.ctx().screen_rect().bottom() - ui.cursor().top() - 14.0
+        (ui.ctx().screen_rect().bottom() - ui.cursor().top() - 14.0).max(320.0)
+    };
+    let width = ui.available_width().max(1.0);
+    let size = egui::vec2(width, height);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt("lumina_space_explorer_host")
+            .max_rect(rect)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    child.set_clip_rect(rect.intersect(ui.clip_rect()));
+    // Scope standard egui controls inside Space Explorer (view tabs, dropdowns, radios) to
+    // Lumina's Analyze emerald accent rather than the global Controls amber selection tint.
+    {
+        let visuals = child.visuals_mut();
+        visuals.selection.bg_fill = theme::CLEANER_SOFT_BG;
+        visuals.selection.stroke = Stroke::new(1.0_f32, theme::CLEANER_ACCENT);
+        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, theme::CLEANER_BORDER);
+        visuals.widgets.active.bg_fill = theme::CLEANER_SOFT_BG;
+        visuals.widgets.active.weak_bg_fill = theme::CLEANER_SOFT_BG;
+        visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, theme::CLEANER_ACCENT);
+        visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, theme::CLEANER_ACCENT_LIGHT);
     }
-    .max(420.0);
-    let size = egui::vec2(ui.available_width(), height);
-    let actions = ui
-        .allocate_ui_with_layout(size, egui::Layout::top_down(egui::Align::Min), |ui| {
-            ui.set_min_size(size);
-            state.space.show(ui)
-        })
-        .inner;
+    let actions = state.space.show(&mut child);
     for action in actions {
         apply_space_action(state, action, outcome);
     }
@@ -519,13 +581,13 @@ fn apply_space_action(
 ) {
     use spacemap::ui::ExplorerAction;
     match action {
-        ExplorerAction::Open(path) | ExplorerAction::Reveal(path) => {
-            if let Err(err) = cleaner::open_in_explorer(&path) {
-                outcome.feedback = Some(WizTreeFeedback::Error(format!(
-                    "Could not open {}: {err}",
-                    path.display()
-                )));
-            }
+        // Both Open and Reveal route through Windows Explorer (`/select` for files) so clicking
+        // arbitrary scanned files inside the disk analyzer never executes untrusted binaries.
+        ExplorerAction::Open(path) => {
+            outcome.feedback = Some(open_path_feedback(&path));
+        }
+        ExplorerAction::Reveal(path) => {
+            outcome.feedback = Some(reveal_path_feedback(&path));
         }
         ExplorerAction::Checked(paths) => {
             state
@@ -558,11 +620,28 @@ fn apply_space_action(
             }
             state.finder.preset_exact(min_bytes);
             state.finder_open = true;
+            state.finder_from_space = true;
+            state.finder_verify_min_bytes = Some(min_bytes);
             state.space_open = false;
-            state.space_settings_dirty = true;
         }
         ExplorerAction::SettingsChanged => state.space_settings_dirty = true,
     }
+}
+
+/// Returns the focused path in Space Explorer and whether it is a directory (O(1), no disk I/O).
+fn space_focused_info(state: &WizTreeViewState) -> Option<(PathBuf, bool)> {
+    let path = state.space.focused_path()?;
+    let is_dir = state
+        .space
+        .tree()
+        .and_then(|t| t.find_path(&path).map(|id| t.node(id).is_dir))
+        .unwrap_or_else(|| {
+            state
+                .disk_tree
+                .as_ref()
+                .is_some_and(|t| t.has_directory(&path))
+        });
+    Some((path, is_dir))
 }
 
 /// Recycle Bin review, selection bar and file details shared by the Space explorer and the
@@ -577,17 +656,47 @@ fn run_analyze_tools(
         state.analyze_tools.review_one(path);
     }
     let scanning = state.is_scanning();
-    let (selection, directory) = if state.space_open {
-        (
-            state.space.focused_path(),
-            state.space.view_root_path().unwrap_or_else(|| state.current_dir.clone()),
-        )
-    } else {
-        (state.selected_path.clone(), state.current_dir.clone())
-    };
-    let moved = state
-        .analyze_tools
-        .show(ui, selection.as_deref(), &directory, scanning);
+    let (selection, selection_is_dir, directory, show_selection_bar, show_file_use_bar) =
+        if state.space_open {
+            let focused = space_focused_info(state);
+            let (sel, is_dir) = match focused {
+                Some((p, d)) => (Some(p), d),
+                None => (None, false),
+            };
+            (
+                sel,
+                is_dir,
+                state
+                    .space
+                    .view_root_path()
+                    .unwrap_or_else(|| state.current_dir.clone()),
+                // Space Explorer's own sidebar already displays the batch selection summary & actions,
+                // and focused-item file-use controls live inline on the Analyze mode bar to prevent
+                // vertical map jumps on click / double-click.
+                false,
+                false,
+            )
+        } else {
+            let sel = state.selected_path.clone();
+            let is_dir = sel.as_deref().is_some_and(|p| {
+                state
+                    .disk_tree
+                    .as_ref()
+                    .is_some_and(|t| t.has_directory(p))
+            });
+            (sel, is_dir, state.current_dir.clone(), true, true)
+        };
+    let moved = state.analyze_tools.show(
+        ui,
+        selection.as_deref(),
+        &directory,
+        scanning,
+        AnalyzeToolsOptions {
+            selection_is_dir,
+            show_selection_bar,
+            show_file_use_bar,
+        },
+    );
     on_recycled(ctx, state, moved, outcome);
 }
 
@@ -606,8 +715,19 @@ fn on_recycled(
         "{} moved to Recycle Bin",
         moved.len()
     )));
+    state.analyze_tools.purge_recycled(&moved);
     state.space.remove_paths(&moved, ctx);
-    state.recycled_paths.extend(moved);
+    state.space_selection_gen = state.analyze_tools.selection_generation();
+    if let (Some(acc), Some(space)) = (state.accounting.as_mut(), state.space.tree()) {
+        let root = space.root();
+        acc.scanned_bytes = root.size;
+        acc.scanned_allocated_bytes = root.on_disk;
+        let scanned_effective = acc.scanned_allocated_bytes.max(acc.scanned_bytes);
+        acc.unaccounted_system_bytes = acc.volume_used_bytes.saturating_sub(scanned_effective);
+    }
+    state
+        .recycled_paths
+        .extend(moved.into_iter().map(|p| normalize_path_key(&p)));
     state.recycled_generation = state.recycled_generation.wrapping_add(1);
     if state.is_recycled(&state.current_dir) {
         if let Some(root) = state.disk_tree.as_ref().map(|tree| tree.root()) {
@@ -657,9 +777,12 @@ pub fn render_wiztree_view(
                 render_live_scan_banner(ui, &job.root, &snap);
             }
 
-            // Empty state before first scan completes
+            // Empty state or initial scanning state before first scan completes
             if state.disk_tree.is_none() {
-                if !state.is_scanning() {
+                if let Some(job) = &state.scan_job {
+                    let snap = job.progress.lock().map(|g| g.clone()).unwrap_or_default();
+                    render_initial_scanning_state(ui, &job.root, &snap);
+                } else {
                     render_empty_prompt(ui);
                 }
                 return;
@@ -670,33 +793,11 @@ pub fn render_wiztree_view(
                 render_space_accounting_bar(ui, acc);
             }
 
-            ui.add_space(8.0);
+            ui.add_space(6.0);
 
-            // 2. WizTree 3-View Sub-Bar (Tree View | File View | File Types) + Treemap Toggle
-            let space_was_open = state.space_open;
-            ui.horizontal_wrapped(|ui| {
-                if ui.selectable_label(state.space_open, "Space explorer").on_hover_text("Cushion map, rings and bands; colour by folder, age or change since the last scan; clean-up ideas").clicked() {
-                    state.space_open = true;
-                    state.finder_open = false;
-                }
-                if ui.selectable_label(!state.space_open && !state.finder_open && state.map_first, "Disk map").clicked() {
-                    state.map_first = true;
-                    state.finder_open = false;
-                    state.space_open = false;
-                }
-                if ui.selectable_label(!state.space_open && !state.finder_open && !state.map_first, "Detailed tables").clicked() {
-                    state.map_first = false;
-                    state.finder_open = false;
-                    state.space_open = false;
-                }
-                if ui.add_enabled(!state.analyze_tools.busy(), egui::SelectableLabel::new(!state.space_open && state.finder_open, "File finder")).clicked() {
-                    state.finder_open = true;
-                    state.space_open = false;
-                }
-            });
-            if state.space_open != space_was_open {
-                state.space_settings_dirty = true;
-            }
+            // 2. Analyze Mode Switcher (Space explorer | Disk map | Detailed tables | File finder)
+            render_analyze_mode_bar(ui, state, &mut outcome);
+
             if state.space_open {
                 ui.add_space(6.0);
                 run_analyze_tools(ui, ctx, state, &mut outcome);
@@ -704,6 +805,16 @@ pub fn render_wiztree_view(
                 return;
             }
             if state.finder_open {
+                if state.finder_from_space {
+                    ui.add_space(6.0);
+                    render_finder_return_banner(ui, state);
+                    if state.space_open {
+                        ui.add_space(6.0);
+                        run_analyze_tools(ui, ctx, state, &mut outcome);
+                        render_space_explorer(ui, state, &mut outcome);
+                        return;
+                    }
+                }
                 let scanning = state.is_scanning();
                 if let Some(index) = &state.disk_tree {
                     state.finder.show(ui, index, scanning);
@@ -711,6 +822,7 @@ pub fn render_wiztree_view(
                 return;
             }
             if !state.map_first {
+                ui.add_space(4.0);
                 render_sub_tab_bar(ui, state);
             }
 
@@ -759,6 +871,288 @@ pub fn render_wiztree_view(
     outcome
 }
 
+fn render_finder_return_banner(ui: &mut Ui, state: &mut WizTreeViewState) {
+    let min_label = state
+        .finder_verify_min_bytes
+        .filter(|&b| b > 0)
+        .map(|b| format!(" (≥ {})", format_bytes(b)))
+        .unwrap_or_default();
+    Frame::none()
+        .fill(theme::CLEANER_SOFT_BG)
+        .stroke(Stroke::new(1.0_f32, theme::CLEANER_BORDER))
+        .rounding(Rounding::same(7.0))
+        .inner_margin(Margin::symmetric(10.0, 5.0))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "Verifying likely duplicates from Space explorer{min_label}"
+                    ))
+                    .size(11.5)
+                    .color(theme::CLEANER_ACCENT_LIGHT),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if theme::action_button(
+                        ui,
+                        "← Back to Space explorer",
+                        Vec2::new(158.0, 22.0),
+                        ActionStyle::EmeraldSubtle,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        state.space_open = true;
+                        state.finder_open = false;
+                        state.finder_from_space = false;
+                    }
+                });
+            });
+        });
+}
+
+fn sync_from_space_to_classic(state: &mut WizTreeViewState) {
+    if let Some(dir) = state.space.view_root_path() {
+        if state
+            .disk_tree
+            .as_ref()
+            .is_some_and(|tree| tree.has_directory(&dir))
+            && !state.is_recycled(&dir)
+        {
+            state.set_current_dir(dir);
+        }
+    }
+    if let Some(focused) = state.space.focused_path() {
+        if !state.is_recycled(&focused) {
+            state.selected_path = Some(focused);
+        }
+    }
+}
+
+fn sync_from_classic_to_space(state: &mut WizTreeViewState) {
+    let target_dir = state.current_dir.clone();
+    let current_space_root = state.space.view_root_path();
+    if current_space_root
+        .as_deref()
+        .is_none_or(|cur| !paths_match_case_insensitive(cur, &target_dir))
+    {
+        state.space.navigate_path(&target_dir);
+    }
+    if let Some(selected) = state.selected_path.as_deref() {
+        if !state.is_recycled(selected) {
+            state.space.focus_path(selected);
+        }
+    }
+}
+
+fn render_analyze_mode_bar(
+    ui: &mut Ui,
+    state: &mut WizTreeViewState,
+    outcome: &mut WizTreeOutcome,
+) {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum AnalyzeMode {
+        SpaceExplorer,
+        DiskMap,
+        DetailedTables,
+        FileFinder,
+    }
+
+    let current = if state.space_open {
+        AnalyzeMode::SpaceExplorer
+    } else if state.finder_open {
+        AnalyzeMode::FileFinder
+    } else if state.map_first {
+        AnalyzeMode::DiskMap
+    } else {
+        AnalyzeMode::DetailedTables
+    };
+
+    let tabs = [
+        (
+            AnalyzeMode::SpaceExplorer,
+            "Space explorer",
+            98.0_f32,
+            "Cushion map, rings and bands; colour by folder, age or change since the last scan; clean-up ideas",
+            true,
+        ),
+        (
+            AnalyzeMode::DiskMap,
+            "Disk map",
+            70.0_f32,
+            "Visual drive overview and ranked folder browser",
+            true,
+        ),
+        (
+            AnalyzeMode::DetailedTables,
+            "Detailed tables",
+            100.0_f32,
+            "Classic Tree View, File View, and File Types tables with split treemap",
+            true,
+        ),
+        (
+            AnalyzeMode::FileFinder,
+            "File finder",
+            78.0_f32,
+            if state.analyze_tools.busy() {
+                "Wait for the Recycle Bin move to finish"
+            } else {
+                "Find exact duplicate, similar, or large files by hash"
+            },
+            !state.analyze_tools.busy(),
+        ),
+    ];
+
+    let total_w: f32 = tabs.iter().map(|t| t.2).sum::<f32>() + 18.0;
+    let scale = (ui.available_width() / total_w).clamp(0.76, 1.0);
+    let mut next_mode = None;
+
+    ui.allocate_ui_with_layout(
+        Vec2::new(ui.available_width(), 29.0),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+
+            Frame::none()
+                .fill(theme::SURFACE_ALT)
+                .stroke(Stroke::new(1.0_f32, theme::BORDER))
+                .rounding(Rounding::same(8.0))
+                .inner_margin(Margin::same(2.5))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        for (mode, label, base_w, tip, enabled) in tabs {
+                            let active = current == mode;
+                            let w = (base_w * scale).floor();
+                            let sense = if enabled {
+                                Sense::click()
+                            } else {
+                                Sense::hover()
+                            };
+                            let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 24.0), sense);
+                            let resp = if enabled {
+                                resp.on_hover_cursor(CursorIcon::PointingHand)
+                            } else {
+                                resp
+                            };
+                            resp.widget_info(|| {
+                                egui::WidgetInfo::selected(
+                                    egui::WidgetType::SelectableLabel,
+                                    enabled,
+                                    active,
+                                    label,
+                                )
+                            });
+                            let (bg, border, fg) = if !enabled {
+                                (Color32::TRANSPARENT, Color32::TRANSPARENT, theme::TEXT_MUTED)
+                            } else if active {
+                                (
+                                    theme::CLEANER_SOFT_BG,
+                                    theme::CLEANER_BORDER,
+                                    theme::CLEANER_ACCENT_LIGHT,
+                                )
+                            } else if resp.hovered() {
+                                (theme::CARD_BG_HOVER, theme::BORDER, theme::TEXT_PRIMARY)
+                            } else {
+                                (
+                                    Color32::TRANSPARENT,
+                                    Color32::TRANSPARENT,
+                                    theme::TEXT_SECONDARY,
+                                )
+                            };
+
+                            let p = ui.painter();
+                            if bg != Color32::TRANSPARENT {
+                                p.rect_filled(rect, Rounding::same(6.0), bg);
+                            }
+                            if border != Color32::TRANSPARENT {
+                                p.rect_stroke(
+                                    rect,
+                                    Rounding::same(6.0),
+                                    Stroke::new(1.0_f32, border),
+                                );
+                            }
+                            p.text(
+                                rect.center(),
+                                Align2::CENTER_CENTER,
+                                label,
+                                FontId::proportional(11.0),
+                                fg,
+                            );
+
+                            if resp.on_hover_text(tip).clicked() && enabled {
+                                next_mode = Some(mode);
+                            }
+                        }
+                    });
+                });
+
+            if state.space_open && ui.available_width() >= 110.0 {
+                if let Some((focused_path, is_dir)) = space_focused_info(state) {
+                    let mut copied = false;
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        copied = state
+                            .analyze_tools
+                            .show_inline_file_use(ui, &focused_path, is_dir);
+                    });
+                    if copied {
+                        outcome.feedback = Some(WizTreeFeedback::Info(format!(
+                            "Copied path: {}",
+                            focused_path.display()
+                        )));
+                    }
+                }
+            }
+        },
+    );
+
+    if let Some(mode) = next_mode {
+        if mode != current {
+            let space_was_open = state.space_open;
+            let was_classic = !state.space_open && !state.finder_open;
+            match mode {
+                AnalyzeMode::SpaceExplorer => {
+                    if was_classic {
+                        sync_from_classic_to_space(state);
+                    }
+                    state.space_open = true;
+                    state.finder_open = false;
+                    state.finder_from_space = false;
+                }
+                AnalyzeMode::DiskMap => {
+                    if space_was_open {
+                        sync_from_space_to_classic(state);
+                    }
+                    state.map_first = true;
+                    state.finder_open = false;
+                    state.finder_from_space = false;
+                    state.space_open = false;
+                }
+                AnalyzeMode::DetailedTables => {
+                    if space_was_open {
+                        sync_from_space_to_classic(state);
+                    }
+                    state.map_first = false;
+                    state.finder_open = false;
+                    state.finder_from_space = false;
+                    state.space_open = false;
+                }
+                AnalyzeMode::FileFinder => {
+                    state.finder_open = true;
+                    state.finder_from_space = false;
+                    state.space_open = false;
+                }
+            }
+            // Only persist the user's preferred primary explorer view (Space explorer vs classic
+            // Disk map / Detailed tables); jumping to File finder is a transient tool view.
+            if mode != AnalyzeMode::FileFinder && state.space_open != space_was_open {
+                state.space_settings_dirty = true;
+            }
+        }
+    }
+}
+
 fn render_space_accounting_bar(ui: &mut Ui, acc: &DiskSpaceAccounting) {
     let total = acc.volume_total_bytes.max(1) as f64;
     let scanned_effective = acc.scanned_allocated_bytes.max(acc.scanned_bytes);
@@ -782,8 +1176,9 @@ fn render_space_accounting_bar(ui: &mut Ui, acc: &DiskSpaceAccounting) {
         .fill(theme::SURFACE_ALT)
         .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
         .rounding(Rounding::same(6.0))
-        .inner_margin(Margin::symmetric(10.0, 6.0))
+        .inner_margin(Margin::symmetric(10.0, 5.0))
         .show(ui, |ui| {
+            ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
                 ui.label(
                     RichText::new(format!("Space accounting ({})", acc.volume_root))
@@ -866,123 +1261,172 @@ fn render_top_toolbar(
     outcome: &mut WizTreeOutcome,
 ) {
     let is_scanning = state.is_scanning();
-
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        if ui
-            .add_enabled(
-                !is_scanning && !state.analyze_tools.busy(),
-                egui::Button::new("All drives"),
-            )
-            .clicked()
-        {
-            outcome.choose_drive = true;
-        }
-
-        // Scan / Cancel button
-        if is_scanning {
-            if theme::action_button(
-                ui,
-                "Cancel",
-                Vec2::new(68.0, 26.0),
-                ActionStyle::AmberSubtle,
-                !state.analyze_tools.busy(),
-            )
-            .clicked()
-            {
-                state.cancel_scan();
+    let avail_w = ui.available_width();
+    let telemetry_text = if let Some(job) = &state.scan_job {
+        let snap = job.progress.lock().map(|g| g.clone()).unwrap_or_default();
+        let fps = files_per_sec(snap.files_scanned, snap.elapsed_ms);
+        format!(
+            "{} files | {} dirs | {} | {}/s | {}",
+            format_count(snap.files_scanned),
+            format_count(snap.dirs_scanned),
+            format_bytes(snap.bytes_scanned),
+            format_count(fps),
+            format_duration_ms(snap.elapsed_ms)
+        )
+    } else if let Some(tree) = &state.disk_tree {
+        let (files, dirs, bytes) = if !state.recycled_paths.is_empty() {
+            if let Some(space) = state.space.tree() {
+                (space.root().files, space.live_dir_count(), space.root().size)
+            } else {
+                (tree.total_files(), tree.total_dirs(), tree.total_bytes())
             }
         } else {
-            let scan_lbl = short_scan_button_label(&state.target_root);
-            let btn_w = (scan_lbl.len() as f32 * 7.2 + 20.0).clamp(80.0, 122.0);
-            if theme::action_button(
-                ui,
-                &scan_lbl,
-                Vec2::new(btn_w, 26.0),
-                ActionStyle::EmeraldSolid,
-                true,
-            )
-            .on_hover_text(format!("Scan {}", state.target_root.display()))
-            .clicked()
-            {
-                let root = state.target_root.clone();
-                state.start_scan(root.clone(), ctx);
-                outcome.feedback = Some(WizTreeFeedback::Info(format!(
-                    "Scanning {}...",
-                    root.display()
-                )));
-            }
-        }
-
-        // Engine badge (NTFS MFT Turbo vs Win32 Parallel)
-        let active_engine = if let Some(job) = &state.scan_job {
-            job.progress
-                .lock()
-                .map(|g| g.engine)
-                .unwrap_or(ScanEngineKind::Win32Parallel)
-        } else if let Some(tree) = &state.disk_tree {
-            tree.engine()
-        } else if state.is_elevated {
-            ScanEngineKind::NtfsMft
-        } else {
-            ScanEngineKind::Win32Parallel
+            (tree.total_files(), tree.total_dirs(), tree.total_bytes())
         };
+        let fps = files_per_sec(tree.total_files(), tree.duration_ms());
+        format!(
+            "{} files | {} dirs | {} | {}/s | {}",
+            format_count(files),
+            format_count(dirs),
+            format_bytes(bytes),
+            format_count(fps),
+            format_duration_ms(tree.duration_ms())
+        )
+    } else {
+        format!("Target: {}", state.target_root.display())
+    };
+    let telemetry_col = if is_scanning {
+        theme::CLEANER_ACCENT_LIGHT
+    } else {
+        theme::TEXT_SECONDARY
+    };
 
-        draw_engine_badge(ui, active_engine);
+    let mut telemetry_on_second_line = false;
 
-        // Subtle clickable Admin Turbo button when running non-elevated
-        if !state.is_elevated
-            && active_engine != ScanEngineKind::NtfsMft
-            && theme::action_button(
+    ui.allocate_ui_with_layout(
+        Vec2::new(avail_w, 26.0),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+
+            if theme::action_button(
                 ui,
-                "Enable Turbo MFT (Admin)",
-                Vec2::new(152.0, 22.0),
-                ActionStyle::AmberSubtle,
-                true,
+                "All drives",
+                Vec2::new(74.0, 26.0),
+                ActionStyle::Neutral,
+                !is_scanning && !state.analyze_tools.busy(),
             )
-            .on_hover_text("Relaunch Lumina Pro as Administrator to read NTFS $MFT directly")
+            .on_hover_text("Choose another drive to analyze")
             .clicked()
-        {
-            outcome.relaunch_as_admin = true;
-        }
+            {
+                outcome.choose_drive = true;
+            }
 
-        // Right-aligned live / completed telemetry
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let telemetry_text = if let Some(job) = &state.scan_job {
-                let snap = job.progress.lock().map(|g| g.clone()).unwrap_or_default();
-                let fps = files_per_sec(snap.files_scanned, snap.elapsed_ms);
-                format!(
-                    "{} files | {} dirs | {} | {}/s | {}",
-                    format_count(snap.files_scanned),
-                    format_count(snap.dirs_scanned),
-                    format_bytes(snap.bytes_scanned),
-                    format_count(fps),
-                    format_duration_ms(snap.elapsed_ms)
+            // Scan / Cancel button
+            if is_scanning {
+                if theme::action_button(
+                    ui,
+                    "Cancel",
+                    Vec2::new(68.0, 26.0),
+                    ActionStyle::AmberSubtle,
+                    !state.analyze_tools.busy(),
                 )
+                .clicked()
+                {
+                    state.cancel_scan();
+                }
+            } else {
+                let scan_lbl = short_scan_button_label(&state.target_root);
+                let btn_w = (scan_lbl.len() as f32 * 7.2 + 20.0).clamp(78.0, 118.0);
+                if theme::action_button(
+                    ui,
+                    &scan_lbl,
+                    Vec2::new(btn_w, 26.0),
+                    ActionStyle::EmeraldSolid,
+                    true,
+                )
+                .on_hover_text(format!("Scan {}", state.target_root.display()))
+                .clicked()
+                {
+                    let root = state.target_root.clone();
+                    state.start_scan(root.clone(), ctx);
+                    outcome.feedback = Some(WizTreeFeedback::Info(format!(
+                        "Scanning {}...",
+                        root.display()
+                    )));
+                }
+            }
+
+            // Engine badge (NTFS MFT Turbo vs Win32 Parallel)
+            let active_engine = if let Some(job) = &state.scan_job {
+                job.progress
+                    .lock()
+                    .map(|g| g.engine)
+                    .unwrap_or(ScanEngineKind::Win32Parallel)
             } else if let Some(tree) = &state.disk_tree {
-                let fps = files_per_sec(tree.total_files(), tree.duration_ms());
-                format!(
-                    "{} files | {} dirs | {} | {}/s | {}",
-                    format_count(tree.total_files()),
-                    format_count(tree.total_dirs()),
-                    format_bytes(tree.total_bytes()),
-                    format_count(fps),
-                    format_duration_ms(tree.duration_ms())
-                )
+                tree.engine()
+            } else if state.is_elevated {
+                ScanEngineKind::NtfsMft
             } else {
-                format!("Target: {}", state.target_root.display())
+                ScanEngineKind::Win32Parallel
             };
 
-            let col = if is_scanning {
-                theme::CLEANER_ACCENT_LIGHT
+            draw_engine_badge(ui, active_engine);
+
+            // Subtle clickable Admin Turbo button when running non-elevated
+            if !state.is_elevated && active_engine != ScanEngineKind::NtfsMft {
+                let (turbo_lbl, turbo_w) = if avail_w < 840.0 {
+                    ("Turbo MFT", 82.0)
+                } else {
+                    ("Enable Turbo MFT (Admin)", 152.0)
+                };
+                if theme::action_button(
+                    ui,
+                    turbo_lbl,
+                    Vec2::new(turbo_w, 24.0),
+                    ActionStyle::AmberSubtle,
+                    true,
+                )
+                .on_hover_text(
+                    "Relaunch Lumina Pro as Administrator to read NTFS $MFT directly",
+                )
+                .clicked()
+                {
+                    outcome.relaunch_as_admin = true;
+                }
+            }
+
+            // Right-aligned live / completed telemetry (drops cleanly to a second line if squeezed)
+            if ui.available_width() >= 110.0 {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&telemetry_text)
+                                .size(11.0)
+                                .color(telemetry_col),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(&telemetry_text);
+                });
             } else {
-                theme::TEXT_SECONDARY
-            };
-            ui.add(
-                egui::Label::new(RichText::new(telemetry_text).size(11.0).color(col)).truncate(),
-            );
-        });
-    });
+                telemetry_on_second_line = true;
+            }
+        },
+    );
+
+    if telemetry_on_second_line {
+        ui.add_space(3.0);
+        ui.add(
+            egui::Label::new(
+                RichText::new(&telemetry_text)
+                    .size(10.5)
+                    .color(telemetry_col),
+            )
+            .truncate(),
+        )
+        .on_hover_text(&telemetry_text);
+    }
 }
 
 fn draw_engine_badge(ui: &mut Ui, engine: ScanEngineKind) {
@@ -1015,20 +1459,86 @@ fn render_live_scan_banner(ui: &mut Ui, root: &Path, snap: &ScanProgress) {
         .rounding(Rounding::same(7.0))
         .inner_margin(Margin::symmetric(10.0, 5.0))
         .show(ui, |ui| {
+            ui.set_width(ui.available_width());
             let scanning_path = if snap.current_path.is_empty() {
                 format!("Scanning {} ({})...", root.display(), snap.engine)
             } else {
                 snap.current_path.clone()
             };
-            ui.add(
-                egui::Label::new(
-                    RichText::new(scanning_path)
-                        .size(11.0)
-                        .color(theme::CLEANER_ACCENT_LIGHT),
-                )
-                .truncate(),
+            let live_stats = format!(
+                "{} files · {}",
+                format_count(snap.files_scanned),
+                format_bytes(snap.bytes_scanned)
             );
+            ui.horizontal(|ui| {
+                ui.spinner();
+                let show_stats = ui.available_width() >= 260.0 && snap.files_scanned > 0;
+                let path_max_w = if show_stats {
+                    (ui.available_width() - 150.0).max(80.0)
+                } else {
+                    ui.available_width().max(80.0)
+                };
+                ui.allocate_ui_with_layout(
+                    Vec2::new(path_max_w, 16.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&scanning_path)
+                                    .size(11.0)
+                                    .color(theme::CLEANER_ACCENT_LIGHT),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(&scanning_path);
+                    },
+                );
+                if show_stats {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(live_stats)
+                                .size(10.5)
+                                .color(theme::TEXT_SECONDARY),
+                        );
+                    });
+                }
+            });
         });
+}
+
+fn render_initial_scanning_state(ui: &mut Ui, root: &Path, snap: &ScanProgress) {
+    let pad = (ui.available_height() * 0.22).clamp(20.0, 72.0);
+    ui.add_space(pad);
+    ui.vertical_centered(|ui| {
+        let (icon_rect, _) = ui.allocate_exact_size(Vec2::new(46.0, 40.0), Sense::hover());
+        theme::draw_drive_icon(
+            ui.painter(),
+            icon_rect.center(),
+            34.0,
+            theme::CLEANER_ACCENT_LIGHT,
+        );
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new(format!("Analyzing {}…", root.display()))
+                .size(14.0)
+                .strong()
+                .color(theme::TEXT_PRIMARY),
+        );
+        ui.add_space(4.0);
+        let summary = format!(
+            "{} files · {} folders · {} · {}",
+            format_count(snap.files_scanned),
+            format_count(snap.dirs_scanned),
+            format_bytes(snap.bytes_scanned),
+            format_duration_ms(snap.elapsed_ms)
+        );
+        ui.label(
+            RichText::new(summary)
+                .size(11.5)
+                .color(theme::TEXT_SECONDARY),
+        );
+    });
+    ui.add_space(24.0);
 }
 
 fn render_empty_prompt(ui: &mut Ui) {
@@ -1043,7 +1553,7 @@ fn render_empty_prompt(ui: &mut Ui) {
         );
         ui.add_space(6.0);
         ui.label(
-            RichText::new("Click any drive card above or press Scan")
+            RichText::new("Press Scan or click All drives to analyze storage")
                 .size(13.5)
                 .strong()
                 .color(theme::TEXT_PRIMARY),
@@ -1051,7 +1561,7 @@ fn render_empty_prompt(ui: &mut Ui) {
         ui.add_space(4.0);
         ui.label(
             RichText::new(
-                "Explore folders in Tree View, search largest files in File View, inspect File Types, and visualize space with the Squarified Treemap.",
+                "Explore space with cushion treemaps, rings, bands, age & change overlays, clean-up ideas, detailed tables, and duplicate verification.",
             )
             .size(11.5)
             .color(theme::TEXT_SECONDARY),
@@ -2432,6 +2942,13 @@ fn open_path_feedback(path: &Path) -> WizTreeFeedback {
     }
 }
 
+fn reveal_path_feedback(path: &Path) -> WizTreeFeedback {
+    match cleaner::open_in_explorer(path) {
+        Ok(()) => WizTreeFeedback::Info(format!("Revealed {} in Explorer", path.display())),
+        Err(err) => WizTreeFeedback::Error(format!("Explorer error: {err}")),
+    }
+}
+
 fn entry_matches_filter(entry: &DiskEntry, filter_lower: &str) -> bool {
     if filter_lower.is_empty() {
         return true;
@@ -2828,7 +3345,12 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let tree = cleaner::scan_disk_tree(&root, Default::default(), Default::default()).unwrap();
         let space = Arc::new(tree.to_space_tree());
-        tx.send(Ok((tree, space))).unwrap();
+        tx.send(Ok(ScanOutcome {
+            tree,
+            space,
+            accounting: None,
+        }))
+        .unwrap();
         state.scan_job = Some(DiskScanJob {
             root: root.clone(),
             progress: Default::default(),
@@ -2995,5 +3517,247 @@ mod tests {
                 "missing unaccounted breakdown at {width}"
             );
         }
+    }
+
+    #[test]
+    fn apply_space_settings_re_enables_space_open_and_verify_duplicates_preserves_pref() {
+        let ctx = Context::default();
+        let mut state = scanned_state(&ctx);
+        let mut outcome = WizTreeOutcome::default();
+
+        state.apply_space_settings("view=rings;open=0");
+        assert!(!state.space_open);
+        assert_eq!(state.take_space_settings_change(), None);
+
+        // `open=1` must re-enable Space Explorer when restoring settings.
+        state.apply_space_settings("view=map;open=1");
+        assert!(state.space_open);
+        assert_eq!(state.take_space_settings_change(), None);
+
+        // Jumping to File finder via VerifyDuplicates is a transient action and must not overwrite
+        // the user's saved `open=1` preference.
+        apply_space_action(
+            &mut state,
+            ExplorerAction::VerifyDuplicates { min_bytes: 32 << 20 },
+            &mut outcome,
+        );
+        assert!(state.finder_open && !state.space_open);
+        assert_eq!(state.take_space_settings_change(), None);
+    }
+
+    #[test]
+    fn recycling_parent_folder_clears_selected_descendants_in_both_views() {
+        let ctx = Context::default();
+        let mut state = scanned_state(&ctx);
+        let mut outcome = WizTreeOutcome::default();
+        let folder = PathBuf::from(r"D:\Games");
+        let child = PathBuf::from(r"D:\Games\big.pak");
+        let sibling = PathBuf::from(r"D:\Videos\a.mkv");
+
+        state
+            .analyze_tools
+            .set_selection([child.clone(), sibling.clone()]);
+        sync_space_selection(&mut state);
+        assert_eq!(state.space.checked_count(), 2);
+
+        // Recycle the parent folder; the selected child inside it must be cleared while the
+        // unrelated sibling remains selected in both AnalyzeTools and SpaceExplorer.
+        on_recycled(&ctx, &mut state, vec![folder], &mut outcome);
+        assert_eq!(state.analyze_tools.selected_paths(), vec![sibling.clone()]);
+        assert_eq!(state.space.checked_paths(), vec![sibling]);
+    }
+
+    #[test]
+    fn poll_scan_resets_stale_selection_and_syncs_space_explorer() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+        let ctx = Context::default();
+        let mut state = scanned_state(&ctx);
+        let stale = PathBuf::from(r"D:\Games\big.pak");
+        state.analyze_tools.set_selection([stale]);
+        sync_space_selection(&mut state);
+        assert_eq!(state.analyze_tools.selected_paths().len(), 1);
+
+        let (tx, rx) = mpsc::channel();
+        let tree = cleaner::scan_disk_tree(&root, Default::default(), Default::default()).unwrap();
+        let space = Arc::new(tree.to_space_tree());
+        tx.send(Ok(ScanOutcome {
+            tree,
+            space,
+            accounting: None,
+        }))
+        .unwrap();
+        state.scan_job = Some(DiskScanJob {
+            root,
+            progress: Default::default(),
+            cancel: Default::default(),
+            rx,
+        });
+        assert!(matches!(
+            state.poll_scan(&ctx),
+            Some(WizTreeFeedback::Success(_))
+        ));
+        assert!(state.analyze_tools.selected_paths().is_empty());
+        assert_eq!(state.space.checked_count(), 0);
+        assert_eq!(
+            state.space_selection_gen,
+            state.analyze_tools.selection_generation()
+        );
+    }
+
+    #[test]
+    fn space_explorer_host_fits_compact_and_wide_viewports_without_duplicate_selection_bar() {
+        let ctx = Context::default();
+        theme::apply_theme(&ctx);
+        let mut state = scanned_state(&ctx);
+        state.space_open = true;
+        let big = PathBuf::from(r"D:\Games\big.pak");
+        state.analyze_tools.set_selection([big]);
+
+        for (width, height) in [
+            (720.0_f32, 560.0_f32),
+            (900.0, 620.0),
+            (1200.0, 760.0),
+            (1920.0, 960.0),
+        ] {
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        Vec2::new(width, height),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let available = ui.available_width();
+                        let bottom = ui.max_rect().bottom();
+                        let _ = render_wiztree_view(ui, ctx, &mut state);
+                        assert!(
+                            ui.min_rect().width() <= available + 1.0,
+                            "Space Explorer host overflowed width at {width}x{height}: {:?}",
+                            ui.min_rect()
+                        );
+                        assert!(
+                            ui.min_rect().bottom() <= bottom + 1.0,
+                            "Space Explorer host overflowed height at {width}x{height}: {:?} > {bottom}",
+                            ui.min_rect()
+                        );
+                    });
+                },
+            );
+            // AnalyzeTools must NOT render its duplicate "Review Recycle Bin move" bar when
+            // Space Explorer's own sidebar selection block is active.
+            let texts: Vec<&str> = output
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text()),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                !texts.iter().any(|t| t.contains("Review Recycle Bin move")),
+                "duplicate AnalyzeTools selection bar appeared while Space Explorer was open"
+            );
+        }
+    }
+
+    #[test]
+    fn on_recycled_updates_accounting_and_matches_paths_case_insensitively() {
+        let ctx = Context::default();
+        let mut state = scanned_state(&ctx);
+        let mut outcome = WizTreeOutcome::default();
+        let initial_bytes = state.space.tree().unwrap().root().size;
+        state.accounting = Some(DiskSpaceAccounting {
+            volume_root: r"D:\".to_owned(),
+            volume_total_bytes: 2_000 << 20,
+            volume_used_bytes: 1_500 << 20,
+            volume_free_bytes: 500 << 20,
+            scanned_bytes: initial_bytes,
+            scanned_allocated_bytes: initial_bytes,
+            unaccounted_system_bytes: (1_500 << 20) - initial_bytes,
+            elevated: false,
+            explanation: String::new(),
+        });
+
+        let big = PathBuf::from(r"D:\Games\big.pak");
+        on_recycled(&ctx, &mut state, vec![big], &mut outcome);
+
+        assert!(state.is_recycled(Path::new(r"d:\games\BIG.PAK")));
+        assert!(state.is_recycled(Path::new(r"D:/Games/big.pak")));
+        let acc = state.accounting.as_ref().unwrap();
+        assert_eq!(acc.scanned_bytes, initial_bytes - (900 << 20));
+        assert_eq!(
+            acc.unaccounted_system_bytes,
+            acc.volume_used_bytes - acc.scanned_allocated_bytes.max(acc.scanned_bytes)
+        );
+    }
+
+    #[test]
+    fn verify_duplicates_return_flow_and_cross_view_directory_sync() {
+        let ctx = Context::default();
+        theme::apply_theme(&ctx);
+        let mut state = scanned_state(&ctx);
+        let mut outcome = WizTreeOutcome::default();
+
+        // 1. Space explorer -> Disk map/Detailed tables syncs drilled-in folder and focused item.
+        assert!(state.space.navigate_path(Path::new(r"D:\Games")));
+        assert!(state.space.focus_path(Path::new(r"D:\Games\big.pak")));
+        sync_from_space_to_classic(&mut state);
+        assert_eq!(state.current_dir, PathBuf::from(r"D:\Games"));
+        assert_eq!(
+            state.selected_path.as_deref(),
+            Some(Path::new(r"D:\Games\big.pak"))
+        );
+
+        // 2. Classic -> Space explorer syncs back to another subfolder and focused file.
+        state.set_current_dir(PathBuf::from(r"D:\Videos"));
+        state.selected_path = Some(PathBuf::from(r"D:\Videos\a.mkv"));
+        sync_from_classic_to_space(&mut state);
+        assert_eq!(
+            state.space.view_root_path().as_deref(),
+            Some(Path::new(r"D:\Videos"))
+        );
+        assert_eq!(
+            state.space.focused_path().as_deref(),
+            Some(Path::new(r"D:\Videos\a.mkv"))
+        );
+
+        // 3. VerifyDuplicates opens File finder with return banner and without clobbering open pref.
+        state.space_open = true;
+        apply_space_action(
+            &mut state,
+            ExplorerAction::VerifyDuplicates { min_bytes: 32 << 20 },
+            &mut outcome,
+        );
+        assert!(state.finder_open && state.finder_from_space && !state.space_open);
+        assert_eq!(state.take_space_settings_change(), None);
+
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(960.0, 620.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = render_wiztree_view(ui, ctx, &mut state);
+                });
+            },
+        );
+        let texts: Vec<&str> = output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            texts.iter().any(|t| t.contains("Back to Space explorer")),
+            "expected Back to Space explorer button when File finder was opened from VerifyDuplicates"
+        );
     }
 }

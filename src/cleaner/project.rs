@@ -261,12 +261,22 @@ pub struct PurgeSkippedItem {
     pub detail: String,
 }
 
+/// Detail for an artifact folder that was partially freed (e.g., locked files prevented removing
+/// the root folder, while other files inside it were deleted).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PurgePartialItem {
+    pub path: PathBuf,
+    pub freed_bytes: u64,
+    pub deleted_files: u64,
+}
+
 /// Detailed execution summary returned by [`purge_with_progress`] / [`purge_multi_root_with_progress`].
 #[derive(Debug, Clone, Default)]
 pub struct ProjectPurgeResult {
     pub mode: PurgeMode,
     pub freed_bytes: u64,
     pub purged_paths: Vec<PathBuf>,
+    pub partially_purged: Vec<PurgePartialItem>,
     pub deleted_files: u64,
     pub deleted_dirs: u64,
     pub skipped: Vec<PurgeSkippedItem>,
@@ -285,8 +295,9 @@ impl FolderMatch {
         match self {
             Self::Exact(expected) => name.eq_ignore_ascii_case(expected),
             Self::Prefix(prefix) => {
-                name.len() > prefix.len()
-                    && name[..prefix.len()].eq_ignore_ascii_case(prefix)
+                let name = name.as_bytes();
+                let prefix = prefix.as_bytes();
+                name.len() > prefix.len() && name[..prefix.len()].eq_ignore_ascii_case(prefix)
             }
         }
     }
@@ -299,7 +310,7 @@ enum MarkerCheck {
     UnityProject,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum ExtraVerify {
     /// Always-generated folder (still checks zero git-tracked files if inside a git repo).
     None,
@@ -309,6 +320,20 @@ enum ExtraVerify {
     CMakeCacheOrIgnore,
     /// Generic output folder (`dist`, `build`, `bin`, `out`): requires explicit git-ignore verification.
     GitIgnoredOnly,
+}
+
+impl ExtraVerify {
+    /// Lower number = stronger / more direct rule match when multiple ecosystems claim the same
+    /// folder name in a polyglot project (e.g. `CMakeLists.txt` + `package.json` both matching `build`).
+    #[inline]
+    fn priority(self) -> u8 {
+        match self {
+            Self::None => 0,
+            Self::PyVenvCfg => 1,
+            Self::CMakeCacheOrIgnore => 2,
+            Self::GitIgnoredOnly => 3,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -860,9 +885,8 @@ fn should_skip_descent(name: &str) -> bool {
     if name.starts_with('.') || name.starts_with('$') {
         return true;
     }
-    if name.len() > "cmake-build-".len()
-        && name[.."cmake-build-".len()].eq_ignore_ascii_case("cmake-build-")
-    {
+    let prefix = b"cmake-build-";
+    if name.len() > prefix.len() && name.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix) {
         return true;
     }
     ALWAYS_SKIP_DESCENT
@@ -870,9 +894,10 @@ fn should_skip_descent(name: &str) -> bool {
         .any(|skip| name.eq_ignore_ascii_case(skip))
 }
 
-/// Returns `true` when `name` matches any exact marker filename or marker extension in `RULES`
-/// (or Unity's `ProjectVersion.txt`), allowing MFT scanning to discard 99.9% of file names in O(1).
-fn is_marker_filename(name: &str) -> bool {
+/// Returns `true` when `name` matches any exact marker filename in `RULES`
+/// (or Unity's `ProjectVersion.txt`).
+#[inline]
+fn is_marker_exact_ascii(name: &str) -> bool {
     const EXACT: &[&str] = &[
         "Cargo.toml",
         "package.json",
@@ -897,7 +922,13 @@ fn is_marker_filename(name: &str) -> bool {
         "dune-project",
         "ProjectVersion.txt",
     ];
-    if EXACT.iter().any(|m| name.eq_ignore_ascii_case(m)) {
+    EXACT.iter().any(|m| name.eq_ignore_ascii_case(m))
+}
+
+/// Returns `true` when `name` matches any exact marker filename or marker extension in `RULES`
+/// (or Unity's `ProjectVersion.txt`), allowing MFT scanning to discard 99.9% of file names in O(1).
+fn is_marker_filename(name: &str) -> bool {
+    if is_marker_exact_ascii(name) {
         return true;
     }
     if let Some((stem, ext)) = name.rsplit_once('.') {
@@ -910,6 +941,45 @@ fn is_marker_filename(name: &str) -> bool {
         }
     }
     false
+}
+
+#[cfg(windows)]
+#[inline]
+fn wide_ends_with_ascii_ignore_case(units: &[u16], suffix: &[u8]) -> bool {
+    if units.len() <= suffix.len() {
+        return false;
+    }
+    let tail = &units[units.len() - suffix.len()..];
+    tail.iter()
+        .zip(suffix)
+        .all(|(&u, &b)| u < 0x80 && (u as u8).eq_ignore_ascii_case(&b))
+}
+
+/// Zero-allocation UTF-16 equivalent of [`is_marker_filename`] for hot Win32 directory enumeration.
+#[cfg(windows)]
+#[inline]
+fn is_marker_filename_wide(units: &[u16]) -> bool {
+    if units.len() < 5 {
+        return false;
+    }
+    if wide_ends_with_ascii_ignore_case(units, b".sln")
+        || wide_ends_with_ascii_ignore_case(units, b".csproj")
+        || wide_ends_with_ascii_ignore_case(units, b".fsproj")
+        || wide_ends_with_ascii_ignore_case(units, b".vbproj")
+    {
+        return true;
+    }
+    if units.len() > 19 {
+        return false;
+    }
+    let mut buf = [0u8; 20];
+    for (dst, &u) in buf[..units.len()].iter_mut().zip(units) {
+        if u >= 0x80 {
+            return false;
+        }
+        *dst = u as u8;
+    }
+    std::str::from_utf8(&buf[..units.len()]).is_ok_and(is_marker_exact_ascii)
 }
 
 /// Validates a specific project/workspace folder (legacy contract: rejects drive roots & profile roots).
@@ -1213,11 +1283,6 @@ pub fn scan_roots_streaming(
         }
 
         if !remaining_win32_roots.is_empty() {
-            let engine_now = if used_mft {
-                ProjectScanEngine::NtfsMft
-            } else {
-                ProjectScanEngine::Win32Parallel
-            };
             let win32_candidates = discover_win32_parallel(
                 &remaining_win32_roots,
                 cancel,
@@ -1225,7 +1290,7 @@ pub fn scan_roots_streaming(
                 &files_scanned,
                 &limited,
                 started,
-                engine_now,
+                ProjectScanEngine::Win32Parallel,
                 &on_event,
             )?;
             for c in win32_candidates {
@@ -1464,16 +1529,96 @@ pub fn scan_roots_streaming(
 // Phase 1A: NTFS $MFT Ultra-Fast In-Memory Discovery & Subtree Size Aggregation
 // =============================================================================
 
+/// Fast non-cryptographic hasher for internal MFT overflow ID maps.
+#[derive(Default)]
+struct FastMftHasher(u64);
+
+impl std::hash::Hasher for FastMftHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &b in bytes {
+            h = h.wrapping_mul(0x517c_c1b7_2722_0a95) ^ u64::from(b);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0 ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+type FastMftBuildHasher = std::hash::BuildHasherDefault<FastMftHasher>;
+
+/// Hybrid O(1) lookup table for NTFS MFT record IDs: flat `Vec<u32>` for dense IDs `< flat.len()`
+/// (turning 1M+ SipHash lookups into single L2/L3 array loads) with a fast hash fallback for
+/// sparse/high IDs.
+struct DirectIdMap {
+    flat: Vec<u32>,
+    overflow: HashMap<u64, u32, FastMftBuildHasher>,
+}
+
+impl DirectIdMap {
+    const MAX_FLAT_LEN: usize = 4_000_000;
+
+    fn with_max_id(max_dir_id: u64) -> Self {
+        let flat_len = usize::try_from(max_dir_id.saturating_add(1))
+            .unwrap_or(Self::MAX_FLAT_LEN)
+            .min(Self::MAX_FLAT_LEN);
+        Self {
+            flat: vec![u32::MAX; flat_len],
+            overflow: HashMap::with_hasher(FastMftBuildHasher::default()),
+        }
+    }
+
+    #[inline]
+    fn insert_if_vacant(&mut self, id: u64, val: u32) -> bool {
+        if let Ok(idx) = usize::try_from(id) {
+            if idx < self.flat.len() {
+                if self.flat[idx] == u32::MAX {
+                    self.flat[idx] = val;
+                    return true;
+                }
+                return false;
+            }
+        }
+        match self.overflow.entry(id) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(val);
+                true
+            }
+            std::collections::hash_map::Entry::Occupied(_) => false,
+        }
+    }
+
+    #[inline]
+    fn get(&self, id: u64) -> Option<u32> {
+        if let Ok(idx) = usize::try_from(id) {
+            if idx < self.flat.len() {
+                let v = self.flat[idx];
+                return (v != u32::MAX).then_some(v);
+            }
+        }
+        self.overflow.get(&id).copied()
+    }
+}
+
 struct MftDirNode {
     parent_idx: u32,
-    name: String,
+    name: Arc<str>,
     modified_unix: u64,
     max_source_mtime: u64,
     subtree_bytes: u64,
     subtree_files: u64,
     subdirs: Vec<u32>,
-    /// Only filenames matching `is_marker_filename` (99.9% of files take 0 String RAM).
-    marker_files: Vec<String>,
+    /// Only filenames matching `is_marker_filename` (shared `Arc<str>`, zero extra String RAM).
+    marker_files: Vec<Arc<str>>,
 }
 
 struct MftDiscoveryResult {
@@ -1493,8 +1638,19 @@ fn discover_from_mft_records(
         return Err(CleanerError::Cancelled);
     }
 
-    let drive_prefix = format!("{drive_letter}:\\");
-    let mut dirs: Vec<MftDirNode> = Vec::with_capacity(records.len() / 8 + 16);
+    let mut max_dir_id = NTFS_ROOT_RECORD_ID;
+    let mut dir_count_hint = 16usize;
+    for rec in &records {
+        if rec.is_dir {
+            dir_count_hint += 1;
+            if rec.record_id < DirectIdMap::MAX_FLAT_LEN as u64 && rec.record_id > max_dir_id {
+                max_dir_id = rec.record_id;
+            }
+        }
+    }
+
+    let drive_prefix: Arc<str> = Arc::from(format!("{drive_letter}:\\"));
+    let mut dirs: Vec<MftDirNode> = Vec::with_capacity(dir_count_hint);
     dirs.push(MftDirNode {
         parent_idx: u32::MAX,
         name: drive_prefix,
@@ -1506,20 +1662,19 @@ fn discover_from_mft_records(
         marker_files: Vec::new(),
     });
 
-    let mut id_to_dir: HashMap<u64, u32> = HashMap::with_capacity(records.len() / 8 + 16);
-    id_to_dir.insert(NTFS_ROOT_RECORD_ID, 0);
-    let mut dir_parent_ids: Vec<u64> = vec![NTFS_ROOT_RECORD_ID];
+    let mut id_to_dir = DirectIdMap::with_max_id(max_dir_id);
+    id_to_dir.insert_if_vacant(NTFS_ROOT_RECORD_ID, 0);
+    let mut dir_parent_ids: Vec<u64> = Vec::with_capacity(dir_count_hint);
+    dir_parent_ids.push(NTFS_ROOT_RECORD_ID);
 
-    // Pass 1: register all directory records.
+    // Pass 1: register all directory records (zero String copies — shares `Arc<str>` from MFT).
     for rec in &records {
         if rec.is_dir && rec.record_id != NTFS_ROOT_RECORD_ID {
-            if let std::collections::hash_map::Entry::Vacant(slot) = id_to_dir.entry(rec.record_id)
-            {
-                let idx = dirs.len() as u32;
-                slot.insert(idx);
+            let idx = dirs.len() as u32;
+            if id_to_dir.insert_if_vacant(rec.record_id, idx) {
                 dirs.push(MftDirNode {
                     parent_idx: u32::MAX,
-                    name: rec.name.clone(),
+                    name: Arc::clone(&rec.name),
                     modified_unix: rec.modified_unix,
                     max_source_mtime: 0,
                     subtree_bytes: 0,
@@ -1535,7 +1690,7 @@ fn discover_from_mft_records(
     // Pass 2: link children to parents.
     for idx in 1..dirs.len() {
         let parent_id = dir_parent_ids[idx];
-        if let Some(&parent_idx) = id_to_dir.get(&parent_id) {
+        if let Some(parent_idx) = id_to_dir.get(parent_id) {
             if parent_idx as usize != idx {
                 dirs[idx].parent_idx = parent_idx;
                 dirs[parent_idx as usize].subdirs.push(idx as u32);
@@ -1563,11 +1718,11 @@ fn discover_from_mft_records(
         dirs[u as usize].subdirs = clean;
     }
 
-    // Pass 4: attach direct file stats and retain ONLY marker filenames.
+    // Pass 4: attach direct file stats and retain ONLY marker filenames (zero String allocs).
     let mut total_mft_files = 0u64;
     for rec in records {
         if !rec.is_dir {
-            if let Some(&parent_idx) = id_to_dir.get(&rec.parent_id) {
+            if let Some(parent_idx) = id_to_dir.get(rec.parent_id) {
                 if reachable[parent_idx as usize] {
                     total_mft_files += 1;
                     let dir = &mut dirs[parent_idx as usize];
@@ -1620,11 +1775,19 @@ fn discover_from_mft_records(
             visited_count += 1;
             let node = &dirs[dir_idx as usize];
 
-            let mut matched_child_indices: HashSet<u32> = HashSet::new();
+            let mut matched_child_indices: Vec<u32> = Vec::new();
             if !node.subdirs.is_empty() {
                 let has_unity = has_mft_unity_markers(&dirs, node);
                 if has_unity || !node.marker_files.is_empty() {
-                    let mut matched_names: HashSet<String> = HashSet::new();
+                    // Track `(sub_idx, verify)` pairs so polyglot projects (e.g. `package.json` +
+                    // `CMakeLists.txt` both claiming `build`) can evaluate stronger verification
+                    // rules without being shadowed by an earlier `GitIgnoredOnly` rule.
+                    let mut matched_rules: Vec<(u32, ExtraVerify)> = Vec::new();
+                    let proj_mtime = if node.max_source_mtime > 0 {
+                        node.max_source_mtime
+                    } else {
+                        node.modified_unix
+                    };
                     for &rule in RULES {
                         if !marker_matches_snapshot(rule.marker, &node.marker_files, has_unity) {
                             continue;
@@ -1634,18 +1797,22 @@ fn discover_from_mft_records(
                             if !rule.folder.matches(&sub.name) {
                                 continue;
                             }
-                            let lower = sub.name.to_ascii_lowercase();
-                            if !matched_names.insert(lower) {
+                            if matched_rules.iter().any(|&(idx, v)| {
+                                idx == sub_idx && (v == ExtraVerify::None || v == rule.verify)
+                            }) {
                                 continue;
                             }
-                            matched_child_indices.insert(sub_idx);
-                            let art_path = dir_path.join(&sub.name);
+                            matched_rules.push((sub_idx, rule.verify));
+                            if !matched_child_indices.contains(&sub_idx) {
+                                matched_child_indices.push(sub_idx);
+                            }
+                            let art_path = dir_path.join(&*sub.name);
                             candidates.push(DiscoveredCandidate {
                                 project_root: dir_path.clone(),
                                 artifact_path: art_path,
                                 rule,
                                 mft_size: Some((sub.subtree_bytes, sub.subtree_files)),
-                                discovered_proj_mtime: node.max_source_mtime.max(node.modified_unix),
+                                discovered_proj_mtime: proj_mtime,
                                 discovered_art_mtime: sub.modified_unix,
                             });
                         }
@@ -1662,7 +1829,7 @@ fn discover_from_mft_records(
                     if should_skip_descent(&sub.name) {
                         continue;
                     }
-                    stack.push((sub_idx, dir_path.join(&sub.name), depth + 1));
+                    stack.push((sub_idx, dir_path.join(&*sub.name), depth + 1));
                 }
             }
         }
@@ -1725,8 +1892,222 @@ fn has_mft_unity_markers(dirs: &[MftDirNode], node: &MftDirNode) -> bool {
 }
 
 // =============================================================================
-// Phase 1B: Parallel Win32 FindFirstFileExW Work-Stealing Discovery
+// Phase 1B: Parallel Win32 FileFullDirectoryInfo Work-Stealing Discovery
 // =============================================================================
+
+#[cfg(windows)]
+struct DirHandleGuard(windows::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl Drop for DirHandleGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: `self.0` is an owned handle opened by `CreateFileW`.
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+// Reusable 8-byte-aligned 64 KiB per-thread buffer for `GetFileInformationByHandleEx(FileFullDirectoryInfo)`,
+// avoiding `FindFirstFileExW(FIND_FIRST_EX_LARGE_FETCH)`'s per-directory 64 KiB heap alloc/free
+// contention across thousands of small project & artifact directories.
+#[cfg(windows)]
+std::thread_local! {
+    static TLS_PROJECT_ENUM_BUF: std::cell::RefCell<Vec<u64>> =
+        std::cell::RefCell::new(vec![0u64; 8192]);
+}
+
+#[cfg(windows)]
+#[inline]
+fn filetime_ticks_to_unix(ticks: i64) -> u64 {
+    u64::try_from(ticks)
+        .unwrap_or(0)
+        .saturating_sub(super::mft::FILETIME_UNIX_EPOCH_DIFF_100NS)
+        / super::mft::FILETIME_TICKS_PER_SEC
+}
+
+#[cfg(windows)]
+#[inline]
+fn is_dot_slice(units: &[u16]) -> bool {
+    matches!(units, [c] if *c == b'.' as u16)
+        || matches!(units, [c1, c2] if *c1 == b'.' as u16 && *c2 == b'.' as u16)
+}
+
+#[cfg(windows)]
+#[inline]
+fn wide_name_slice(buf: &[u16]) -> &[u16] {
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    &buf[..len]
+}
+
+/// Decodes a UTF-16 filename slice to `String` with a zero-intermediate stack fast-path for pure ASCII.
+#[cfg(windows)]
+#[inline]
+fn decode_wide_to_string_fast(units: &[u16]) -> String {
+    let mut ascii = [0u8; 260];
+    if units.len() <= ascii.len() {
+        let mut all_ascii = true;
+        for (dst, &u) in ascii[..units.len()].iter_mut().zip(units) {
+            if u >= 0x80 {
+                all_ascii = false;
+                break;
+            }
+            *dst = u as u8;
+        }
+        if all_ascii {
+            if let Ok(s) = std::str::from_utf8(&ascii[..units.len()]) {
+                return s.to_owned();
+            }
+        }
+    }
+    String::from_utf16_lossy(units)
+}
+
+/// Decodes a directory UTF-16 name slice to `(String, Option<Box<[u16]>>)`, preserving raw UTF-16
+/// code units only if unpaired surrogates prevent lossless UTF-8 round-tripping.
+#[cfg(windows)]
+#[inline]
+fn decode_wide_dir_name_fast(units: &[u16]) -> (String, Option<Box<[u16]>>) {
+    let mut ascii = [0u8; 260];
+    if units.len() <= ascii.len() {
+        let mut all_ascii = true;
+        for (dst, &u) in ascii[..units.len()].iter_mut().zip(units) {
+            if u >= 0x80 {
+                all_ascii = false;
+                break;
+            }
+            *dst = u as u8;
+        }
+        if all_ascii {
+            if let Ok(s) = std::str::from_utf8(&ascii[..units.len()]) {
+                return (s.to_owned(), None);
+            }
+        }
+    }
+    match String::from_utf16(units) {
+        Ok(s) => (s, None),
+        Err(_) => (String::from_utf16_lossy(units), Some(units.into())),
+    }
+}
+
+/// Encodes `path` into an extended-length UTF-16 buffer (`\\?\C:\...` or `\\?\UNC\server\share\...`)
+/// without trailing NUL, ready for in-place child/NUL appending.
+#[cfg(windows)]
+fn to_extended_wide_dir_base(path: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+
+    const EXT_PREFIX: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+    const UNC_PREFIX: [u16; 8] = [
+        b'\\' as u16,
+        b'\\' as u16,
+        b'?' as u16,
+        b'\\' as u16,
+        b'U' as u16,
+        b'N' as u16,
+        b'C' as u16,
+        b'\\' as u16,
+    ];
+    const SLASH: u16 = b'/' as u16;
+    const BACKSLASH: u16 = b'\\' as u16;
+
+    let mut it = path
+        .as_os_str()
+        .encode_wide()
+        .map(|u| if u == SLASH { BACKSLASH } else { u });
+    let mut head = [0u16; 4];
+    let mut head_len = 0usize;
+    for slot in &mut head {
+        if let Some(u) = it.next() {
+            *slot = u;
+            head_len += 1;
+        } else {
+            break;
+        }
+    }
+
+    let mut wide = Vec::with_capacity(path.as_os_str().len() + 16);
+    if head_len == 4 && head == EXT_PREFIX {
+        wide.extend_from_slice(&head);
+    } else if head_len >= 2 && head[0] == BACKSLASH && head[1] == BACKSLASH {
+        wide.extend_from_slice(&UNC_PREFIX);
+        wide.extend_from_slice(&head[2..head_len]);
+    } else {
+        wide.extend_from_slice(&EXT_PREFIX);
+        wide.extend_from_slice(&head[..head_len]);
+    }
+    wide.extend(it);
+    wide
+}
+
+#[cfg(windows)]
+fn wide_dir_to_display_string(wide: &[u16]) -> String {
+    const EXT_PREFIX: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+    const UNC_PREFIX: [u16; 8] = [
+        b'\\' as u16,
+        b'\\' as u16,
+        b'?' as u16,
+        b'\\' as u16,
+        b'U' as u16,
+        b'N' as u16,
+        b'C' as u16,
+        b'\\' as u16,
+    ];
+    if let Some(rest) = wide.strip_prefix(&UNC_PREFIX) {
+        let mut s = String::with_capacity(rest.len() + 2);
+        s.push_str(r"\\");
+        s.push_str(&String::from_utf16_lossy(rest));
+        s
+    } else if let Some(rest) = wide.strip_prefix(&EXT_PREFIX) {
+        String::from_utf16_lossy(rest)
+    } else {
+        String::from_utf16_lossy(wide)
+    }
+}
+
+#[cfg(windows)]
+fn wide_dir_to_pathbuf(wide: &[u16]) -> PathBuf {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+
+    const EXT_PREFIX: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+    const UNC_PREFIX: [u16; 8] = [
+        b'\\' as u16,
+        b'\\' as u16,
+        b'?' as u16,
+        b'\\' as u16,
+        b'U' as u16,
+        b'N' as u16,
+        b'C' as u16,
+        b'\\' as u16,
+    ];
+    if let Some(rest) = wide.strip_prefix(&UNC_PREFIX) {
+        let mut out = Vec::with_capacity(rest.len() + 2);
+        out.push(b'\\' as u16);
+        out.push(b'\\' as u16);
+        out.extend_from_slice(rest);
+        PathBuf::from(OsString::from_wide(&out))
+    } else if let Some(rest) = wide.strip_prefix(&EXT_PREFIX) {
+        PathBuf::from(OsString::from_wide(rest))
+    } else {
+        PathBuf::from(OsString::from_wide(wide))
+    }
+}
+
+#[cfg(windows)]
+fn is_handle_reparse_point(handle: windows::Win32::Foundation::HANDLE) -> bool {
+    use windows::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT,
+    };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `handle` is an open Win32 handle and `info` is a stack out-struct.
+    if unsafe { GetFileInformationByHandle(handle, &mut info) }.is_ok() {
+        (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
+    } else {
+        true
+    }
+}
 
 struct Win32WalkCtx<'a, F: Fn(ProjectScanStreamEvent) + Sync> {
     cancel: &'a AtomicBool,
@@ -1768,12 +2149,28 @@ fn discover_win32_parallel<F: Fn(ProjectScanStreamEvent) + Sync>(
         on_event,
     };
 
-    if roots.len() > 1 {
-        roots.par_iter().for_each(|root| {
+    #[cfg(windows)]
+    {
+        if roots.len() > 1 {
+            roots.par_iter().for_each(|root| {
+                let mut wide = to_extended_wide_dir_base(root);
+                walk_dir_parallel_wide(&mut wide, 0, &ctx);
+            });
+        } else if let Some(root) = roots.first() {
+            let mut wide = to_extended_wide_dir_base(root);
+            walk_dir_parallel_wide(&mut wide, 0, &ctx);
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        if roots.len() > 1 {
+            roots.par_iter().for_each(|root| {
+                walk_dir_parallel(root, 0, &ctx);
+            });
+        } else if let Some(root) = roots.first() {
             walk_dir_parallel(root, 0, &ctx);
-        });
-    } else if let Some(root) = roots.first() {
-        walk_dir_parallel(root, 0, &ctx);
+        }
     }
 
     if cancel.load(Ordering::Relaxed) {
@@ -1786,18 +2183,217 @@ fn discover_win32_parallel<F: Fn(ProjectScanStreamEvent) + Sync>(
         .unwrap_or_else(|e| e.into_inner()))
 }
 
-struct DirSnapshot {
+#[cfg(windows)]
+struct DirectDirWide {
+    name: String,
+    raw_wide: Option<Box<[u16]>>,
+    modified_unix: u64,
+}
+
+#[cfg(windows)]
+#[inline]
+fn append_wide_dir_child(wide_dir: &mut Vec<u16>, sub: &DirectDirWide) {
+    const BACKSLASH: u16 = b'\\' as u16;
+    if wide_dir.last() != Some(&BACKSLASH) {
+        wide_dir.push(BACKSLASH);
+    }
+    if let Some(raw) = &sub.raw_wide {
+        wide_dir.extend_from_slice(raw);
+    } else if sub.name.is_ascii() {
+        wide_dir.extend(sub.name.bytes().map(u16::from));
+    } else {
+        wide_dir.extend(sub.name.encode_utf16());
+    }
+}
+
+#[cfg(windows)]
+struct DirSnapshotWide {
     direct_files: Vec<String>,
-    /// `(name, modified_unix)`
-    direct_dirs: Vec<(String, u64)>,
+    direct_dirs: Vec<DirectDirWide>,
     file_count: u64,
     max_source_mtime: u64,
 }
 
-/// Lists direct non-reparse files & subdirectories of `dir` in a single Win32
-/// `FindFirstFileExW(FindExInfoBasic, FIND_FIRST_EX_LARGE_FETCH)` batch call.
+/// Lists direct non-reparse marker files & subdirectories of `wide_dir` using native Win32
+/// `CreateFileW(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)` +
+/// `GetFileInformationByHandleEx(FileFullDirectoryInfo)` into a reusable thread-local 64 KiB
+/// buffer, allocating zero `String`s for 99.9% of files. Falls back cleanly to `FindFirstFileExW`
+/// on exotic filesystems (never on reparse points).
 #[cfg(windows)]
-fn read_dir_snapshot_fast(dir: &Path, cancel: &AtomicBool) -> Option<DirSnapshot> {
+fn read_dir_snapshot_wide(
+    wide_dir: &mut Vec<u16>,
+    cancel: &AtomicBool,
+    check_reparse_root: bool,
+) -> Option<DirSnapshotWide> {
+    use std::ffi::c_void;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{GetLastError, ERROR_HANDLE_EOF, ERROR_NO_MORE_FILES};
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FileFullDirectoryInfo, GetFileInformationByHandleEx,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_FULL_DIR_INFO, FILE_LIST_DIRECTORY, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+
+    let base_len = wide_dir.len();
+    wide_dir.push(0);
+
+    // SAFETY: `wide_dir` is NUL-terminated UTF-16 (`\\?\...`).
+    let handle = match unsafe {
+        CreateFileW(
+            PCWSTR(wide_dir.as_ptr()),
+            FILE_LIST_DIRECTORY.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+    } {
+        Ok(h) if !h.is_invalid() => DirHandleGuard(h),
+        _ => {
+            wide_dir.truncate(base_len);
+            return None;
+        }
+    };
+    wide_dir.truncate(base_len);
+
+    if check_reparse_root && is_handle_reparse_point(handle.0) {
+        return None;
+    }
+
+    let mut direct_files = Vec::new();
+    let mut direct_dirs = Vec::new();
+    let mut file_count = 0u64;
+    let mut max_source_mtime = 0u64;
+    let mut fallback_needed = false;
+    let mut cancelled = false;
+
+    TLS_PROJECT_ENUM_BUF.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        let buf_bytes = buf.len() * std::mem::size_of::<u64>();
+        let name_field_off = std::mem::offset_of!(FILE_FULL_DIR_INFO, FileName);
+        let mut first_batch = true;
+        let mut iter_count = 0u32;
+
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                cancelled = true;
+                return;
+            }
+
+            // SAFETY: `handle.0` is a live directory handle and `buf` is 8-byte aligned with
+            // capacity `buf_bytes`.
+            let ok = unsafe {
+                GetFileInformationByHandleEx(
+                    handle.0,
+                    FileFullDirectoryInfo,
+                    buf.as_mut_ptr().cast::<c_void>(),
+                    buf_bytes as u32,
+                )
+            };
+            if ok.is_err() {
+                if first_batch {
+                    // SAFETY: plain thread-local error query immediately after failed Win32 call.
+                    let err = unsafe { GetLastError() };
+                    if err != ERROR_NO_MORE_FILES && err != ERROR_HANDLE_EOF {
+                        fallback_needed = true;
+                    }
+                }
+                break;
+            }
+            first_batch = false;
+
+            let base_ptr = buf.as_ptr().cast::<u8>();
+            let mut offset = 0usize;
+            let struct_size = std::mem::size_of::<FILE_FULL_DIR_INFO>();
+            while offset + struct_size <= buf_bytes {
+                if (iter_count & 63) == 0 && cancel.load(Ordering::Relaxed) {
+                    cancelled = true;
+                    return;
+                }
+                iter_count = iter_count.wrapping_add(1);
+
+                // SAFETY: `offset + size_of::<FILE_FULL_DIR_INFO>() <= buf_bytes`; read unaligned for safety.
+                let info = unsafe {
+                    std::ptr::read_unaligned(base_ptr.add(offset).cast::<FILE_FULL_DIR_INFO>())
+                };
+                let name_byte_len = info.FileNameLength as usize;
+                let name_start = offset + name_field_off;
+                if name_start.saturating_add(name_byte_len) > buf_bytes {
+                    break;
+                }
+                let u16_len = name_byte_len / 2;
+                // SAFETY: `name_start + u16_len * 2 <= buf_bytes` and `FileName` is 2-byte aligned.
+                let name_wide = unsafe {
+                    std::slice::from_raw_parts(base_ptr.add(name_start).cast::<u16>(), u16_len)
+                };
+
+                if !is_dot_slice(name_wide) {
+                    let attrs = info.FileAttributes;
+                    if (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) == 0 {
+                        let mtime = filetime_ticks_to_unix(info.LastWriteTime);
+                        if (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
+                            let (name, raw_wide) = decode_wide_dir_name_fast(name_wide);
+                            direct_dirs.push(DirectDirWide {
+                                name,
+                                raw_wide,
+                                modified_unix: mtime,
+                            });
+                        } else {
+                            file_count += 1;
+                            if mtime > max_source_mtime {
+                                max_source_mtime = mtime;
+                            }
+                            if is_marker_filename_wide(name_wide) {
+                                direct_files.push(decode_wide_to_string_fast(name_wide));
+                            }
+                        }
+                    }
+                }
+
+                let step = info.NextEntryOffset as usize;
+                if step == 0 {
+                    break;
+                }
+                offset = match offset.checked_add(step) {
+                    Some(next) if next < buf_bytes => next,
+                    _ => break,
+                };
+            }
+        }
+    });
+
+    if cancelled {
+        return None;
+    }
+
+    if fallback_needed {
+        // Never fall back to `FindFirstFileExW` on a reparse point (junction/symlink safety).
+        let is_reparse_dir = is_handle_reparse_point(handle.0);
+        drop(handle);
+        if is_reparse_dir {
+            return None;
+        }
+        return read_dir_snapshot_find_wide(wide_dir, cancel);
+    }
+
+    drop(handle);
+    Some(DirSnapshotWide {
+        direct_files,
+        direct_dirs,
+        file_count,
+        max_source_mtime,
+    })
+}
+
+/// Fallback Win32 `FindFirstFileExW` directory snapshot when `FileFullDirectoryInfo` is not
+/// supported by a virtual or legacy filesystem.
+#[cfg(windows)]
+fn read_dir_snapshot_find_wide(
+    wide_dir: &mut Vec<u16>,
+    cancel: &AtomicBool,
+) -> Option<DirSnapshotWide> {
     use std::ffi::c_void;
     use windows::core::PCWSTR;
     use windows::Win32::Storage::FileSystem::{
@@ -1807,15 +2403,23 @@ fn read_dir_snapshot_fast(dir: &Path, cancel: &AtomicBool) -> Option<DirSnapshot
     };
 
     use super::mft::filetime_to_unix_secs;
-    use super::scanner::{decode_wide_name, is_dot_or_dotdot, to_extended_wide, FindHandleGuard};
+    use super::scanner::{is_dot_or_dotdot, FindHandleGuard};
 
-    let pattern = to_extended_wide(dir, Some("*"));
+    const BACKSLASH: u16 = b'\\' as u16;
+    const STAR: u16 = b'*' as u16;
+
+    let base_len = wide_dir.len();
+    if wide_dir.last() != Some(&BACKSLASH) {
+        wide_dir.push(BACKSLASH);
+    }
+    wide_dir.push(STAR);
+    wide_dir.push(0);
+
     let mut data = WIN32_FIND_DATAW::default();
-
-    // SAFETY: `pattern` is NUL-terminated UTF-16 and `data` is a valid `WIN32_FIND_DATAW` out-struct.
+    // SAFETY: `wide_dir` is NUL-terminated UTF-16 and `data` is a valid `WIN32_FIND_DATAW` out-struct.
     let handle = match unsafe {
         FindFirstFileExW(
-            PCWSTR(pattern.as_ptr()),
+            PCWSTR(wide_dir.as_ptr()),
             FindExInfoBasic,
             (&mut data as *mut WIN32_FIND_DATAW).cast::<c_void>(),
             FindExSearchNameMatch,
@@ -1824,35 +2428,45 @@ fn read_dir_snapshot_fast(dir: &Path, cancel: &AtomicBool) -> Option<DirSnapshot
         )
     } {
         Ok(h) if !h.is_invalid() => FindHandleGuard(h),
-        _ => return None,
+        _ => {
+            wide_dir.truncate(base_len);
+            return None;
+        }
     };
+    wide_dir.truncate(base_len);
 
     let mut direct_files = Vec::new();
     let mut direct_dirs = Vec::new();
     let mut file_count = 0u64;
     let mut max_source_mtime = 0u64;
+    let mut iter_count = 0u32;
 
     loop {
-        if cancel.load(Ordering::Relaxed) {
+        if (iter_count & 63) == 0 && cancel.load(Ordering::Relaxed) {
             return None;
         }
+        iter_count = iter_count.wrapping_add(1);
         if !is_dot_or_dotdot(&data.cFileName) {
             let attrs = data.dwFileAttributes;
             if (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) == 0 {
                 let ft = ((data.ftLastWriteTime.dwHighDateTime as u64) << 32)
                     | (data.ftLastWriteTime.dwLowDateTime as u64);
                 let mtime = filetime_to_unix_secs(ft);
+                let name_wide = wide_name_slice(&data.cFileName);
                 if (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
-                    let name = decode_wide_name(&data.cFileName);
-                    direct_dirs.push((name, mtime));
+                    let (name, raw_wide) = decode_wide_dir_name_fast(name_wide);
+                    direct_dirs.push(DirectDirWide {
+                        name,
+                        raw_wide,
+                        modified_unix: mtime,
+                    });
                 } else {
                     file_count += 1;
                     if mtime > max_source_mtime {
                         max_source_mtime = mtime;
                     }
-                    let name = decode_wide_name(&data.cFileName);
-                    if is_marker_filename(&name) {
-                        direct_files.push(name);
+                    if is_marker_filename_wide(name_wide) {
+                        direct_files.push(decode_wide_to_string_fast(name_wide));
                     }
                 }
             }
@@ -1863,12 +2477,174 @@ fn read_dir_snapshot_fast(dir: &Path, cancel: &AtomicBool) -> Option<DirSnapshot
         }
     }
 
-    Some(DirSnapshot {
+    Some(DirSnapshotWide {
         direct_files,
         direct_dirs,
         file_count,
         max_source_mtime,
     })
+}
+
+#[cfg(windows)]
+fn walk_dir_parallel_wide<F: Fn(ProjectScanStreamEvent) + Sync>(
+    wide_dir: &mut Vec<u16>,
+    depth: usize,
+    ctx: &Win32WalkCtx<'_, F>,
+) {
+    if ctx.cancel.load(Ordering::Relaxed) {
+        return;
+    }
+    let visited = ctx.dirs_visited.fetch_add(1, Ordering::Relaxed) + 1;
+    if visited > MAX_DIRECTORIES {
+        ctx.limited.store(true, Ordering::Relaxed);
+        return;
+    }
+
+    let Some(snap) = read_dir_snapshot_wide(wide_dir, ctx.cancel, depth == 0) else {
+        return;
+    };
+    let total_files = if snap.file_count > 0 {
+        ctx.files_scanned
+            .fetch_add(snap.file_count, Ordering::Relaxed)
+            + snap.file_count
+    } else {
+        ctx.files_scanned.load(Ordering::Relaxed)
+    };
+
+    if visited == 1 || visited.is_multiple_of(128) {
+        (ctx.on_event)(ProjectScanStreamEvent::Progress(ProjectStreamProgress {
+            progress: ProjectScanProgress {
+                phase: "Discovering projects",
+                dirs_visited: visited,
+                projects_found: ctx.projects_found.load(Ordering::Relaxed),
+                artifacts_found: ctx.artifacts_found.load(Ordering::Relaxed),
+                artifacts_measured: 0,
+                bytes_found: 0,
+                current_path: wide_dir_to_display_string(wide_dir),
+                elapsed_ms: ctx.started.elapsed().as_millis() as u64,
+            },
+            engine: ctx.engine,
+            files_scanned: total_files,
+        }));
+    }
+
+    let mut matched_dir_indices: Vec<usize> = Vec::new();
+    let mut local_candidates: Vec<DiscoveredCandidate> = Vec::new();
+
+    if !snap.direct_dirs.is_empty() {
+        let maybe_unity = snap
+            .direct_dirs
+            .iter()
+            .any(|d| d.name.eq_ignore_ascii_case("Assets"))
+            && snap
+                .direct_dirs
+                .iter()
+                .any(|d| d.name.eq_ignore_ascii_case("ProjectSettings"));
+
+        let mut dir_path_cache: Option<PathBuf> = None;
+        let has_unity = maybe_unity && {
+            let dp = dir_path_cache.get_or_insert_with(|| wide_dir_to_pathbuf(wide_dir));
+            is_plain_file(&dp.join("ProjectSettings").join("ProjectVersion.txt"))
+        };
+
+        if has_unity || !snap.direct_files.is_empty() {
+            let mut matched_rules: Vec<(usize, ExtraVerify)> = Vec::new();
+            for &rule in RULES {
+                if !marker_matches_snapshot(rule.marker, &snap.direct_files, has_unity) {
+                    continue;
+                }
+                for (sub_i, sub) in snap.direct_dirs.iter().enumerate() {
+                    if !rule.folder.matches(&sub.name) {
+                        continue;
+                    }
+                    if matched_rules.iter().any(|&(idx, v)| {
+                        idx == sub_i && (v == ExtraVerify::None || v == rule.verify)
+                    }) {
+                        continue;
+                    }
+                    matched_rules.push((sub_i, rule.verify));
+                    if !matched_dir_indices.contains(&sub_i) {
+                        matched_dir_indices.push(sub_i);
+                    }
+                    let dp = dir_path_cache.get_or_insert_with(|| wide_dir_to_pathbuf(wide_dir));
+                    local_candidates.push(DiscoveredCandidate {
+                        project_root: dp.clone(),
+                        artifact_path: dp.join(&sub.name),
+                        rule,
+                        mft_size: None,
+                        discovered_proj_mtime: snap.max_source_mtime,
+                        discovered_art_mtime: sub.modified_unix,
+                    });
+                }
+            }
+        }
+    }
+
+    if !local_candidates.is_empty() {
+        ctx.projects_found.fetch_add(1, Ordering::Relaxed);
+        ctx.artifacts_found
+            .fetch_add(matched_dir_indices.len(), Ordering::Relaxed);
+        if let Ok(mut guard) = ctx.candidates.lock() {
+            guard.extend(local_candidates);
+        }
+    }
+
+    let mut children: Vec<DirectDirWide> = Vec::new();
+    let mut skipped_by_depth = false;
+    for (sub_i, sub) in snap.direct_dirs.into_iter().enumerate() {
+        if matched_dir_indices.contains(&sub_i) || should_skip_descent(&sub.name) {
+            continue;
+        }
+        if depth < MAX_DEPTH {
+            children.push(sub);
+        } else {
+            skipped_by_depth = true;
+        }
+    }
+    if skipped_by_depth {
+        ctx.limited.store(true, Ordering::Relaxed);
+    }
+
+    if children.is_empty() || ctx.cancel.load(Ordering::Relaxed) {
+        return;
+    }
+
+    // Fan out across Rayon workers near the top of the tree (depth < 4) or on wide directories
+    // (>= 8 subdirs). Deep small folders traverse sequentially in-place, reusing `wide_dir` with
+    // zero per-subdir path allocations or UTF-8 <-> UTF-16 transcoding.
+    let parallelize = (depth < 4 && children.len() > 1) || children.len() >= 8;
+    if parallelize {
+        let parent_wide: &[u16] = wide_dir.as_slice();
+        children.into_par_iter().for_each(|sub| {
+            let extra = sub
+                .raw_wide
+                .as_ref()
+                .map_or(sub.name.len(), |r| r.len());
+            let mut child_wide = Vec::with_capacity(parent_wide.len() + extra + 8);
+            child_wide.extend_from_slice(parent_wide);
+            append_wide_dir_child(&mut child_wide, &sub);
+            walk_dir_parallel_wide(&mut child_wide, depth + 1, ctx);
+        });
+    } else {
+        let base_len = wide_dir.len();
+        for sub in children {
+            append_wide_dir_child(wide_dir, &sub);
+            walk_dir_parallel_wide(wide_dir, depth + 1, ctx);
+            wide_dir.truncate(base_len);
+            if ctx.cancel.load(Ordering::Relaxed) {
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+struct DirSnapshot {
+    direct_files: Vec<String>,
+    /// `(name, modified_unix)`
+    direct_dirs: Vec<(String, u64)>,
+    file_count: u64,
+    max_source_mtime: u64,
 }
 
 #[cfg(not(windows))]
@@ -1918,6 +2694,7 @@ fn read_dir_snapshot_fast(dir: &Path, cancel: &AtomicBool) -> Option<DirSnapshot
     })
 }
 
+#[cfg(not(windows))]
 fn walk_dir_parallel<F: Fn(ProjectScanStreamEvent) + Sync>(
     dir: &Path,
     depth: usize,
@@ -1957,7 +2734,7 @@ fn walk_dir_parallel<F: Fn(ProjectScanStreamEvent) + Sync>(
         }));
     }
 
-    let mut matched_dir_keys: HashSet<String> = HashSet::new();
+    let mut matched_dir_indices: Vec<usize> = Vec::new();
     let mut local_candidates: Vec<DiscoveredCandidate> = Vec::new();
 
     if !snap.direct_dirs.is_empty() {
@@ -1972,17 +2749,23 @@ fn walk_dir_parallel<F: Fn(ProjectScanStreamEvent) + Sync>(
             && is_plain_file(&dir.join("ProjectSettings").join("ProjectVersion.txt"));
 
         if has_unity || !snap.direct_files.is_empty() {
+            let mut matched_rules: Vec<(usize, ExtraVerify)> = Vec::new();
             for &rule in RULES {
                 if !marker_matches_snapshot(rule.marker, &snap.direct_files, has_unity) {
                     continue;
                 }
-                for (sub_name, sub_mtime) in &snap.direct_dirs {
+                for (sub_i, (sub_name, sub_mtime)) in snap.direct_dirs.iter().enumerate() {
                     if !rule.folder.matches(sub_name) {
                         continue;
                     }
-                    let lower = sub_name.to_ascii_lowercase();
-                    if !matched_dir_keys.insert(lower) {
+                    if matched_rules.iter().any(|&(idx, v)| {
+                        idx == sub_i && (v == ExtraVerify::None || v == rule.verify)
+                    }) {
                         continue;
+                    }
+                    matched_rules.push((sub_i, rule.verify));
+                    if !matched_dir_indices.contains(&sub_i) {
+                        matched_dir_indices.push(sub_i);
                     }
                     local_candidates.push(DiscoveredCandidate {
                         project_root: dir.to_path_buf(),
@@ -2000,7 +2783,7 @@ fn walk_dir_parallel<F: Fn(ProjectScanStreamEvent) + Sync>(
     if !local_candidates.is_empty() {
         ctx.projects_found.fetch_add(1, Ordering::Relaxed);
         ctx.artifacts_found
-            .fetch_add(local_candidates.len(), Ordering::Relaxed);
+            .fetch_add(matched_dir_indices.len(), Ordering::Relaxed);
         if let Ok(mut guard) = ctx.candidates.lock() {
             guard.extend(local_candidates);
         }
@@ -2008,10 +2791,8 @@ fn walk_dir_parallel<F: Fn(ProjectScanStreamEvent) + Sync>(
 
     let mut children: Vec<PathBuf> = Vec::new();
     let mut skipped_by_depth = false;
-    for (sub_name, _) in snap.direct_dirs {
-        if matched_dir_keys.contains(&sub_name.to_ascii_lowercase())
-            || should_skip_descent(&sub_name)
-        {
+    for (sub_i, (sub_name, _)) in snap.direct_dirs.into_iter().enumerate() {
+        if matched_dir_indices.contains(&sub_i) || should_skip_descent(&sub_name) {
             continue;
         }
         if depth < MAX_DEPTH {
@@ -2034,11 +2815,12 @@ fn walk_dir_parallel<F: Fn(ProjectScanStreamEvent) + Sync>(
 }
 
 // =============================================================================
-// Phase 2B Helper: Zero-File-Name-Alloc Parallel Win32 Artifact Tree Sizer
+// Phase 2B Helper: Zero-Alloc Parallel Win32 FileFullDirectoryInfo Artifact Tree Sizer
 // =============================================================================
 
-/// Parallel Win32 `FindFirstFileExW` tree sizer that accumulates `(bytes, files)` without
-/// allocating `String` filenames for files, never crosses reparse points, and honors `cancel`.
+/// Parallel Win32 `FileFullDirectoryInfo` tree sizer that accumulates `(bytes, files)` without
+/// allocating `String` filenames or `PathBuf`s, never crosses reparse points (even if `dir`
+/// itself is a junction/symlink), and honors `cancel`.
 fn measure_dir_tree_fast(dir: &Path, cancel: &AtomicBool) -> (u64, u64) {
     if cancel.load(Ordering::Relaxed) {
         return (0, 0);
@@ -2046,121 +2828,555 @@ fn measure_dir_tree_fast(dir: &Path, cancel: &AtomicBool) -> (u64, u64) {
 
     #[cfg(windows)]
     {
-        use std::ffi::c_void;
-        use windows::core::PCWSTR;
-        use windows::Win32::Storage::FileSystem::{
-            FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
-            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FIND_FIRST_EX_LARGE_FETCH,
-            WIN32_FIND_DATAW,
-        };
-
-        use super::scanner::{decode_wide_name, is_dot_or_dotdot, to_extended_wide, FindHandleGuard};
-
-        let pattern = to_extended_wide(dir, Some("*"));
-        let mut data = WIN32_FIND_DATAW::default();
-
-        // SAFETY: `pattern` is NUL-terminated UTF-16 and `data` is a valid `WIN32_FIND_DATAW` out-struct.
-        let handle = match unsafe {
-            FindFirstFileExW(
-                PCWSTR(pattern.as_ptr()),
-                FindExInfoBasic,
-                (&mut data as *mut WIN32_FIND_DATAW).cast::<c_void>(),
-                FindExSearchNameMatch,
-                None,
-                FIND_FIRST_EX_LARGE_FETCH,
-            )
-        } {
-            Ok(h) if !h.is_invalid() => FindHandleGuard(h),
-            _ => return (0, 0),
-        };
-
-        let mut direct_bytes = 0u64;
-        let mut direct_files = 0u64;
-        let mut subdirs: Vec<PathBuf> = Vec::new();
-        let mut iter_count = 0u32;
-
-        loop {
-            iter_count = iter_count.wrapping_add(1);
-            if iter_count.is_multiple_of(256) && cancel.load(Ordering::Relaxed) {
-                return (direct_bytes, direct_files);
-            }
-            if !is_dot_or_dotdot(&data.cFileName) {
-                let attrs = data.dwFileAttributes;
-                if (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) == 0 {
-                    if (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
-                        let name = decode_wide_name(&data.cFileName);
-                        subdirs.push(dir.join(name));
-                    } else {
-                        let size =
-                            ((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64);
-                        direct_bytes = direct_bytes.saturating_add(size);
-                        direct_files += 1;
-                    }
-                }
-            }
-            // SAFETY: `handle.0` is a live `FindFirstFileExW` handle and `data` is a valid out-struct.
-            if unsafe { FindNextFileW(handle.0, &mut data) }.is_err() {
-                break;
-            }
-        }
-        drop(handle);
-
-        if cancel.load(Ordering::Relaxed) || subdirs.is_empty() {
-            return (direct_bytes, direct_files);
-        }
-
-        let (sub_bytes, sub_files) = if subdirs.len() > 1 {
-            subdirs
-                .par_iter()
-                .map(|sub| measure_dir_tree_fast(sub, cancel))
-                .reduce(
-                    || (0u64, 0u64),
-                    |(b1, f1), (b2, f2)| (b1.saturating_add(b2), f1.saturating_add(f2)),
-                )
-        } else {
-            measure_dir_tree_fast(&subdirs[0], cancel)
-        };
-
-        (
-            direct_bytes.saturating_add(sub_bytes),
-            direct_files.saturating_add(sub_files),
-        )
+        let mut wide_dir = to_extended_wide_dir_base(dir);
+        measure_dir_tree_wide(&mut wide_dir, 0, cancel)
     }
 
     #[cfg(not(windows))]
     {
-        let Ok(entries) = std::fs::read_dir(dir) else {
+        let Ok(root_meta) = std::fs::symlink_metadata(dir) else {
             return (0, 0);
         };
-        let mut bytes = 0u64;
-        let mut files = 0u64;
-        let mut subdirs = Vec::new();
+        if is_reparse(&root_meta) || !root_meta.is_dir() {
+            return (0, 0);
+        }
+        measure_dir_tree_heap(dir, cancel)
+    }
+}
+
+/// Counts a directory tree with an explicit heap stack. Used once a Win32 walk gets deep
+/// enough that another recursive call could overflow the scan thread.
+fn measure_dir_tree_heap(dir: &Path, cancel: &AtomicBool) -> (u64, u64) {
+    let mut stack = vec![dir.to_path_buf()];
+    let mut bytes = 0u64;
+    let mut files = 0u64;
+    while let Some(current) = stack.pop() {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let Ok(entries) = std::fs::read_dir(&current) else {
+            continue;
+        };
         for entry in entries.flatten() {
-            if cancel.load(Ordering::Relaxed) {
-                return (bytes, files);
-            }
-            let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
                 continue;
             };
             if is_reparse(&meta) {
                 continue;
             }
             if meta.is_dir() {
-                subdirs.push(entry.path());
+                stack.push(path);
             } else if meta.is_file() {
                 bytes = bytes.saturating_add(meta.len());
                 files += 1;
             }
         }
-        let (sb, sf) = subdirs
-            .par_iter()
-            .map(|sub| measure_dir_tree_fast(sub, cancel))
+    }
+    (bytes, files)
+}
+
+#[cfg(windows)]
+fn path_from_wide(wide: &[u16]) -> PathBuf {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    PathBuf::from(OsString::from_wide(wide))
+}
+
+/// One directory listing via `FileFullDirectoryInfo` (sizes included, no per-file `stat`).
+#[cfg(windows)]
+fn list_measure_level(
+    wide_dir: &mut Vec<u16>,
+    cancel: &AtomicBool,
+) -> (u64, u64, Vec<Box<[u16]>>, bool) {
+    use std::ffi::c_void;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{GetLastError, ERROR_HANDLE_EOF, ERROR_NO_MORE_FILES};
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FileFullDirectoryInfo, GetFileInformationByHandleEx,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_FULL_DIR_INFO, FILE_LIST_DIRECTORY, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+
+    let base_len = wide_dir.len();
+    wide_dir.push(0);
+    let handle = match unsafe {
+        CreateFileW(
+            PCWSTR(wide_dir.as_ptr()),
+            FILE_LIST_DIRECTORY.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+    } {
+        Ok(h) if !h.is_invalid() => DirHandleGuard(h),
+        _ => {
+            wide_dir.truncate(base_len);
+            return (0, 0, Vec::new(), false);
+        }
+    };
+    wide_dir.truncate(base_len);
+    if is_handle_reparse_point(handle.0) {
+        return (0, 0, Vec::new(), false);
+    }
+
+    let mut bytes = 0u64;
+    let mut files = 0u64;
+    let mut subdirs: Vec<Box<[u16]>> = Vec::new();
+    let mut fallback = false;
+    TLS_PROJECT_ENUM_BUF.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        let buf_bytes = buf.len() * std::mem::size_of::<u64>();
+        let name_field_off = std::mem::offset_of!(FILE_FULL_DIR_INFO, FileName);
+        let mut first_batch = true;
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            let ok = unsafe {
+                GetFileInformationByHandleEx(
+                    handle.0,
+                    FileFullDirectoryInfo,
+                    buf.as_mut_ptr().cast::<c_void>(),
+                    buf_bytes as u32,
+                )
+            };
+            if ok.is_err() {
+                if first_batch {
+                    let err = unsafe { GetLastError() };
+                    if err != ERROR_NO_MORE_FILES && err != ERROR_HANDLE_EOF {
+                        fallback = true;
+                    }
+                }
+                break;
+            }
+            first_batch = false;
+            let base_ptr = buf.as_ptr().cast::<u8>();
+            let mut offset = 0usize;
+            let struct_size = std::mem::size_of::<FILE_FULL_DIR_INFO>();
+            while offset + struct_size <= buf_bytes {
+                let info = unsafe {
+                    std::ptr::read_unaligned(base_ptr.add(offset).cast::<FILE_FULL_DIR_INFO>())
+                };
+                let name_byte_len = info.FileNameLength as usize;
+                let name_start = offset + name_field_off;
+                if name_start.saturating_add(name_byte_len) > buf_bytes {
+                    break;
+                }
+                let name_wide = unsafe {
+                    std::slice::from_raw_parts(
+                        base_ptr.add(name_start).cast::<u16>(),
+                        name_byte_len / 2,
+                    )
+                };
+                if !is_dot_slice(name_wide) {
+                    let attrs = info.FileAttributes;
+                    if (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) == 0 {
+                        if (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
+                            subdirs.push(name_wide.into());
+                        } else {
+                            bytes = bytes.saturating_add(u64::try_from(info.EndOfFile).unwrap_or(0));
+                            files += 1;
+                        }
+                    }
+                }
+                let step = info.NextEntryOffset as usize;
+                if step == 0 {
+                    break;
+                }
+                offset = match offset.checked_add(step) {
+                    Some(next) if next < buf_bytes => next,
+                    _ => break,
+                };
+            }
+        }
+    });
+    (bytes, files, subdirs, fallback)
+}
+
+/// Deep artifact trees stay on `FileFullDirectoryInfo`, but the walk is a heap stack.
+/// Wide directories fan out once; workers do not recurse, so `node_modules` cannot blow the stack.
+#[cfg(windows)]
+fn measure_fast_iter(start: &[u16], cancel: &AtomicBool, parallel: bool) -> (u64, u64) {
+    const BACKSLASH: u16 = b'\\' as u16;
+    let mut stack = vec![start.to_vec()];
+    let mut total_b = 0u64;
+    let mut total_f = 0u64;
+    while let Some(mut dir) = stack.pop() {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let (bytes, files, subdirs, fallback) = list_measure_level(&mut dir, cancel);
+        if fallback {
+            let (b, f) = measure_dir_tree_find_wide(&mut dir, 0, cancel);
+            total_b = total_b.saturating_add(b);
+            total_f = total_f.saturating_add(f);
+            continue;
+        }
+        total_b = total_b.saturating_add(bytes);
+        total_f = total_f.saturating_add(files);
+        if subdirs.is_empty() {
+            continue;
+        }
+        let fan_out = parallel && subdirs.len() >= 8;
+        if fan_out {
+            let parent = dir;
+            let (b, f) = subdirs
+                .into_par_iter()
+                .map(|sub| {
+                    let mut child = Vec::with_capacity(parent.len() + sub.len() + 1);
+                    child.extend_from_slice(&parent);
+                    if child.last() != Some(&BACKSLASH) {
+                        child.push(BACKSLASH);
+                    }
+                    child.extend_from_slice(&sub);
+                    measure_fast_iter(&child, cancel, false)
+                })
+                .reduce(
+                    || (0u64, 0u64),
+                    |(b1, f1), (b2, f2)| (b1.saturating_add(b2), f1.saturating_add(f2)),
+                );
+            total_b = total_b.saturating_add(b);
+            total_f = total_f.saturating_add(f);
+        } else {
+            for sub in subdirs {
+                let mut child = Vec::with_capacity(dir.len() + sub.len() + 1);
+                child.extend_from_slice(&dir);
+                if child.last() != Some(&BACKSLASH) {
+                    child.push(BACKSLASH);
+                }
+                child.extend_from_slice(&sub);
+                stack.push(child);
+            }
+        }
+    }
+    (total_b, total_f)
+}
+
+#[cfg(windows)]
+fn measure_dir_tree_wide(wide_dir: &mut Vec<u16>, depth: u32, cancel: &AtomicBool) -> (u64, u64) {
+    use std::ffi::c_void;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{GetLastError, ERROR_HANDLE_EOF, ERROR_NO_MORE_FILES};
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FileFullDirectoryInfo, GetFileInformationByHandleEx,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_FULL_DIR_INFO, FILE_LIST_DIRECTORY, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+
+    const BACKSLASH: u16 = b'\\' as u16;
+
+    if cancel.load(Ordering::Relaxed) {
+        return (0, 0);
+    }
+    if depth >= 8 {
+        return measure_fast_iter(wide_dir, cancel, true);
+    }
+
+    let base_len = wide_dir.len();
+    wide_dir.push(0);
+
+    // SAFETY: `wide_dir` is NUL-terminated UTF-16 (`\\?\...`).
+    let handle = match unsafe {
+        CreateFileW(
+            PCWSTR(wide_dir.as_ptr()),
+            FILE_LIST_DIRECTORY.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+    } {
+        Ok(h) if !h.is_invalid() => DirHandleGuard(h),
+        _ => {
+            wide_dir.truncate(base_len);
+            return (0, 0);
+        }
+    };
+    wide_dir.truncate(base_len);
+
+    // Guarantee we never traverse into a reparse point even if passed directly as the root.
+    if depth == 0 && is_handle_reparse_point(handle.0) {
+        return (0, 0);
+    }
+
+    let mut direct_bytes = 0u64;
+    let mut direct_files = 0u64;
+    let mut subdirs: Vec<Box<[u16]>> = Vec::new();
+    let mut fallback_needed = false;
+
+    TLS_PROJECT_ENUM_BUF.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        let buf_bytes = buf.len() * std::mem::size_of::<u64>();
+        let name_field_off = std::mem::offset_of!(FILE_FULL_DIR_INFO, FileName);
+        let mut first_batch = true;
+        let mut iter_count = 0u32;
+
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+
+            // SAFETY: `handle.0` is an open directory handle and `buf` is 8-byte aligned with
+            // capacity `buf_bytes`.
+            let ok = unsafe {
+                GetFileInformationByHandleEx(
+                    handle.0,
+                    FileFullDirectoryInfo,
+                    buf.as_mut_ptr().cast::<c_void>(),
+                    buf_bytes as u32,
+                )
+            };
+            if ok.is_err() {
+                if first_batch {
+                    // SAFETY: plain thread-local error query immediately after failed Win32 call.
+                    let err = unsafe { GetLastError() };
+                    if err != ERROR_NO_MORE_FILES && err != ERROR_HANDLE_EOF {
+                        fallback_needed = true;
+                    }
+                }
+                break;
+            }
+            first_batch = false;
+
+            let base_ptr = buf.as_ptr().cast::<u8>();
+            let mut offset = 0usize;
+            let struct_size = std::mem::size_of::<FILE_FULL_DIR_INFO>();
+            while offset + struct_size <= buf_bytes {
+                if (iter_count & 127) == 0 && cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                iter_count = iter_count.wrapping_add(1);
+
+                // SAFETY: `offset + size_of::<FILE_FULL_DIR_INFO>() <= buf_bytes`; read unaligned for safety.
+                let info = unsafe {
+                    std::ptr::read_unaligned(base_ptr.add(offset).cast::<FILE_FULL_DIR_INFO>())
+                };
+                let name_byte_len = info.FileNameLength as usize;
+                let name_start = offset + name_field_off;
+                if name_start.saturating_add(name_byte_len) > buf_bytes {
+                    break;
+                }
+                let u16_len = name_byte_len / 2;
+                // SAFETY: `name_start + u16_len * 2 <= buf_bytes` and `FileName` is 2-byte aligned.
+                let name_wide = unsafe {
+                    std::slice::from_raw_parts(base_ptr.add(name_start).cast::<u16>(), u16_len)
+                };
+
+                if !is_dot_slice(name_wide) {
+                    let attrs = info.FileAttributes;
+                    if (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) == 0 {
+                        if (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
+                            subdirs.push(name_wide.into());
+                        } else {
+                            let size = u64::try_from(info.EndOfFile).unwrap_or(0);
+                            direct_bytes = direct_bytes.saturating_add(size);
+                            direct_files += 1;
+                        }
+                    }
+                }
+
+                let step = info.NextEntryOffset as usize;
+                if step == 0 {
+                    break;
+                }
+                offset = match offset.checked_add(step) {
+                    Some(next) if next < buf_bytes => next,
+                    _ => break,
+                };
+            }
+        }
+    });
+
+    if fallback_needed {
+        let is_reparse_dir = is_handle_reparse_point(handle.0);
+        drop(handle);
+        if is_reparse_dir {
+            return (0, 0);
+        }
+        return measure_dir_tree_find_wide(wide_dir, depth, cancel);
+    }
+    drop(handle);
+
+    if cancel.load(Ordering::Relaxed) || subdirs.is_empty() {
+        return (direct_bytes, direct_files);
+    }
+
+    let next_depth = depth.saturating_add(1);
+    let parallelize = (depth < 3 && subdirs.len() > 1) || subdirs.len() >= 8;
+    let (sub_bytes, sub_files) = if parallelize {
+        let parent_wide: &[u16] = wide_dir.as_slice();
+        subdirs
+            .into_par_iter()
+            .map(|sub_wide| {
+                let mut child_wide = Vec::with_capacity(parent_wide.len() + sub_wide.len() + 8);
+                child_wide.extend_from_slice(parent_wide);
+                if child_wide.last() != Some(&BACKSLASH) {
+                    child_wide.push(BACKSLASH);
+                }
+                child_wide.extend_from_slice(&sub_wide);
+                measure_dir_tree_wide(&mut child_wide, next_depth, cancel)
+            })
             .reduce(
                 || (0u64, 0u64),
                 |(b1, f1), (b2, f2)| (b1.saturating_add(b2), f1.saturating_add(f2)),
-            );
-        (bytes.saturating_add(sb), files.saturating_add(sf))
+            )
+    } else {
+        let mut acc_b = 0u64;
+        let mut acc_f = 0u64;
+        for sub_wide in subdirs {
+            if wide_dir.last() != Some(&BACKSLASH) {
+                wide_dir.push(BACKSLASH);
+            }
+            wide_dir.extend_from_slice(&sub_wide);
+            let (sb, sf) = measure_dir_tree_wide(wide_dir, next_depth, cancel);
+            wide_dir.truncate(base_len);
+            acc_b = acc_b.saturating_add(sb);
+            acc_f = acc_f.saturating_add(sf);
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+        }
+        (acc_b, acc_f)
+    };
+
+    (
+        direct_bytes.saturating_add(sub_bytes),
+        direct_files.saturating_add(sub_files),
+    )
+}
+
+/// Fallback Win32 `FindFirstFileExW` tree sizer when `FileFullDirectoryInfo` is unavailable.
+#[cfg(windows)]
+fn measure_dir_tree_find_wide(
+    wide_dir: &mut Vec<u16>,
+    depth: u32,
+    cancel: &AtomicBool,
+) -> (u64, u64) {
+    use std::ffi::c_void;
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::{
+        FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FIND_FIRST_EX_LARGE_FETCH,
+        WIN32_FIND_DATAW,
+    };
+
+    use super::scanner::{is_dot_or_dotdot, FindHandleGuard};
+
+    const BACKSLASH: u16 = b'\\' as u16;
+    const STAR: u16 = b'*' as u16;
+
+    if depth >= 8 {
+        return measure_dir_tree_heap(&path_from_wide(wide_dir), cancel);
     }
+
+    let base_len = wide_dir.len();
+    if wide_dir.last() != Some(&BACKSLASH) {
+        wide_dir.push(BACKSLASH);
+    }
+    wide_dir.push(STAR);
+    wide_dir.push(0);
+
+    let mut data = WIN32_FIND_DATAW::default();
+    // SAFETY: `wide_dir` is NUL-terminated UTF-16 and `data` is a valid `WIN32_FIND_DATAW` out-struct.
+    let handle = match unsafe {
+        FindFirstFileExW(
+            PCWSTR(wide_dir.as_ptr()),
+            FindExInfoBasic,
+            (&mut data as *mut WIN32_FIND_DATAW).cast::<c_void>(),
+            FindExSearchNameMatch,
+            None,
+            FIND_FIRST_EX_LARGE_FETCH,
+        )
+    } {
+        Ok(h) if !h.is_invalid() => FindHandleGuard(h),
+        _ => {
+            wide_dir.truncate(base_len);
+            return (0, 0);
+        }
+    };
+    wide_dir.truncate(base_len);
+
+    let mut direct_bytes = 0u64;
+    let mut direct_files = 0u64;
+    let mut subdirs: Vec<Box<[u16]>> = Vec::new();
+    let mut iter_count = 0u32;
+
+    loop {
+        iter_count = iter_count.wrapping_add(1);
+        if iter_count.is_multiple_of(256) && cancel.load(Ordering::Relaxed) {
+            return (direct_bytes, direct_files);
+        }
+        if !is_dot_or_dotdot(&data.cFileName) {
+            let attrs = data.dwFileAttributes;
+            if (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) == 0 {
+                if (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
+                    subdirs.push(wide_name_slice(&data.cFileName).into());
+                } else {
+                    let size = ((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64);
+                    direct_bytes = direct_bytes.saturating_add(size);
+                    direct_files += 1;
+                }
+            }
+        }
+        // SAFETY: `handle.0` is a live `FindFirstFileExW` handle and `data` is a valid out-struct.
+        if unsafe { FindNextFileW(handle.0, &mut data) }.is_err() {
+            break;
+        }
+    }
+    drop(handle);
+
+    if cancel.load(Ordering::Relaxed) || subdirs.is_empty() {
+        return (direct_bytes, direct_files);
+    }
+
+    let next_depth = depth.saturating_add(1);
+    let parallelize = (depth < 3 && subdirs.len() > 1) || subdirs.len() >= 8;
+    let (sub_bytes, sub_files) = if parallelize {
+        let parent_wide: &[u16] = wide_dir.as_slice();
+        subdirs
+            .into_par_iter()
+            .map(|sub_wide| {
+                let mut child_wide = Vec::with_capacity(parent_wide.len() + sub_wide.len() + 8);
+                child_wide.extend_from_slice(parent_wide);
+                if child_wide.last() != Some(&BACKSLASH) {
+                    child_wide.push(BACKSLASH);
+                }
+                child_wide.extend_from_slice(&sub_wide);
+                measure_dir_tree_find_wide(&mut child_wide, next_depth, cancel)
+            })
+            .reduce(
+                || (0u64, 0u64),
+                |(b1, f1), (b2, f2)| (b1.saturating_add(b2), f1.saturating_add(f2)),
+            )
+    } else {
+        let mut acc_b = 0u64;
+        let mut acc_f = 0u64;
+        for sub_wide in subdirs {
+            if wide_dir.last() != Some(&BACKSLASH) {
+                wide_dir.push(BACKSLASH);
+            }
+            wide_dir.extend_from_slice(&sub_wide);
+            let (sb, sf) = measure_dir_tree_find_wide(wide_dir, next_depth, cancel);
+            wide_dir.truncate(base_len);
+            acc_b = acc_b.saturating_add(sb);
+            acc_f = acc_f.saturating_add(sf);
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+        }
+        (acc_b, acc_f)
+    };
+
+    (
+        direct_bytes.saturating_add(sub_bytes),
+        direct_files.saturating_add(sub_files),
+    )
 }
 
 // =============================================================================
@@ -2263,7 +3479,11 @@ fn parse_git_index_v2_v3(data: &[u8]) -> Option<Vec<String>> {
         }
 
         // Normalize to lowercase forward-slash for case-insensitive Windows prefix checks.
-        let normalized = if path_str.bytes().any(|b| b.is_ascii_uppercase() || b == b'\\') {
+        let normalized = if path_str.is_ascii()
+            && !path_str.bytes().any(|b| b.is_ascii_uppercase() || b == b'\\')
+        {
+            path_str.to_owned()
+        } else if path_str.bytes().any(|b| b == b'\\') {
             path_str.replace('\\', "/").to_lowercase()
         } else {
             path_str.to_lowercase()
@@ -2388,7 +3608,7 @@ fn find_git_root_cached(dir: &Path, cache: &mut HashMap<String, Option<PathBuf>>
             break;
         }
         chain.push((key, ancestor.to_path_buf()));
-        if ancestor.join(".git").exists() {
+        if std::fs::symlink_metadata(ancestor.join(".git")).is_ok() {
             found = Some(normalize_display_path(ancestor));
             break;
         }
@@ -2421,7 +3641,7 @@ fn verify_candidates_batched(
         // Live filesystem safety rails (essential for both Win32 and NTFS MFT candidates).
         if !is_plain_dir(&cand.artifact_path)
             || !is_analyze_recyclable(&cand.artifact_path)
-            || cand.artifact_path.join(".git").exists()
+            || std::fs::symlink_metadata(cand.artifact_path.join(".git")).is_ok()
         {
             continue;
         }
@@ -2470,7 +3690,35 @@ fn verify_candidates_batched(
     }
 
     non_git_verified.append(&mut repo_verified);
-    Ok(non_git_verified)
+    Ok(deduplicate_verified_candidates(non_git_verified))
+}
+
+/// Deduplicates verified candidates sharing the exact same `artifact_path` (which can occur when
+/// a polyglot project matches multiple rules with different `ExtraVerify` modes, e.g. `build/`
+/// under both `package.json` and `CMakeLists.txt`), keeping the strongest rule priority.
+fn deduplicate_verified_candidates(
+    verified: Vec<(DiscoveredCandidate, bool)>,
+) -> Vec<(DiscoveredCandidate, bool)> {
+    let mut best_by_key: HashMap<String, usize> = HashMap::with_capacity(verified.len());
+    let mut out: Vec<(DiscoveredCandidate, bool)> = Vec::with_capacity(verified.len());
+    for (cand, git_verified) in verified {
+        let key = normalize_key(&cand.artifact_path);
+        if let Some(&existing_idx) = best_by_key.get(&key) {
+            let existing = &out[existing_idx];
+            if cand.rule.verify.priority() < existing.0.rule.verify.priority()
+                || (cand.rule.verify.priority() == existing.0.rule.verify.priority()
+                    && git_verified
+                    && !existing.1)
+            {
+                out[existing_idx] = (cand, git_verified);
+            }
+        } else {
+            let idx = out.len();
+            best_by_key.insert(key, idx);
+            out.push((cand, git_verified));
+        }
+    }
+    out
 }
 
 fn verify_repo_group(
@@ -2479,7 +3727,11 @@ fn verify_repo_group(
     cancel: &AtomicBool,
     counters: &GitVerifyCounters,
 ) -> Vec<(DiscoveredCandidate, bool)> {
-    if cancel.load(Ordering::Relaxed) || group.is_empty() || !is_plain_path(&repo.join(".git")) {
+    if cancel.load(Ordering::Relaxed) || group.is_empty() {
+        return Vec::new();
+    }
+    let git_entry = repo.join(".git");
+    if !is_plain_path(&git_entry) || (!is_plain_dir(&git_entry) && !is_plain_file(&git_entry)) {
         return Vec::new();
     }
 
@@ -2496,9 +3748,12 @@ fn verify_repo_group(
         return Vec::new();
     }
 
-    // Step 1: Verify zero tracked files — prefer native `.git/index` v2/v3 parser (<1 ms, 0 spawns).
+    // Verify zero tracked files — prefer native `.git/index` v2/v3 parser (<1 ms, 0 spawns),
+    // but only when `.git` is a real directory (`try_load_native_git_index` returns `None` for
+    // git worktrees/submodules where `.git` is a file, falling back cleanly to `git.exe`).
+    let has_native_index = try_load_native_git_index(repo);
     let untracked_survivors: Vec<(PreCheckedCandidate, String, String)> =
-        if let Some(native_index) = try_load_native_git_index(repo) {
+        if let Some(native_index) = has_native_index {
             counters
                 .native_checks
                 .fetch_add(items.len(), Ordering::Relaxed);
@@ -2717,11 +3972,19 @@ pub fn recycle(root: &Path, paths: Vec<PathBuf>) -> Vec<(PathBuf, Result<(), Cle
     } else {
         Vec::new()
     };
+    let norm_paths: Vec<PathBuf> = paths.iter().map(|p| normalize_display_path(p)).collect();
+    let never_cancel = AtomicBool::new(false);
+    let verified_keys = if valid_roots.is_empty() {
+        HashSet::new()
+    } else {
+        verify_artifacts_under_any_root_batched(&valid_roots, &norm_paths, &never_cancel)
+            .unwrap_or_default()
+    };
     paths
         .into_iter()
-        .map(|path| {
-            let norm = normalize_display_path(&path);
-            let valid = !valid_roots.is_empty() && verify_artifact_under_any_root(&valid_roots, &norm);
+        .zip(norm_paths)
+        .map(|(path, norm)| {
+            let valid = verified_keys.contains(&normalize_key(&norm));
             let result = if valid {
                 move_to_recycle_bin(&norm).and_then(|()| match std::fs::symlink_metadata(&norm) {
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -2768,7 +4031,10 @@ pub fn purge_multi_root_with_progress(
         .map(|r| normalize_display_path(r))
         .filter(|r| validate_scan_root(r).is_ok())
         .collect();
-    let deduped = deduplicate_nested_paths(paths);
+    let deduped: Vec<PathBuf> = deduplicate_nested_paths(paths)
+        .into_iter()
+        .map(|p| normalize_display_path(&p))
+        .collect();
     let total = deduped.len();
 
     let mut result = ProjectPurgeResult {
@@ -2776,31 +4042,62 @@ pub fn purge_multi_root_with_progress(
         ..Default::default()
     };
 
-    for (idx, path) in deduped.into_iter().enumerate() {
-        if cancel.load(Ordering::Relaxed) {
-            result.cancelled = true;
-            break;
-        }
-        let norm = normalize_display_path(&path);
-        on_progress(ProjectPurgeProgress {
-            completed: idx,
-            total,
-            current_path: norm.to_string_lossy().into_owned(),
-            freed_bytes_so_far: result.freed_bytes,
-            elapsed_ms: started.elapsed().as_millis() as u64,
-        });
+    if deduped.is_empty() {
+        result.duration_ms = started.elapsed().as_millis() as u64;
+        return result;
+    }
+    if cancel.load(Ordering::Relaxed) {
+        result.cancelled = true;
+        result.duration_ms = started.elapsed().as_millis() as u64;
+        return result;
+    }
 
-        if valid_roots.is_empty() || !verify_artifact_under_any_root(&valid_roots, &norm) {
+    // Batch-verify all candidate paths once (one `.git/index` read & batched git CLI per repo).
+    let verified_keys = if valid_roots.is_empty() {
+        HashSet::new()
+    } else {
+        match verify_artifacts_under_any_root_batched(&valid_roots, &deduped, cancel) {
+            Ok(keys) => keys,
+            Err(CleanerError::Cancelled) => {
+                result.cancelled = true;
+                result.duration_ms = started.elapsed().as_millis() as u64;
+                return result;
+            }
+            Err(_) => HashSet::new(),
+        }
+    };
+
+    let mut verified_targets = Vec::with_capacity(deduped.len());
+    for norm in deduped {
+        if verified_keys.contains(&normalize_key(&norm)) {
+            verified_targets.push(norm);
+        } else {
             result.skipped.push(PurgeSkippedItem {
                 path: norm,
                 reason: SkippedItemReason::RuleNotMatched,
                 detail: "The artifact changed or could not be verified. Scan again.".into(),
             });
-            continue;
         }
+    }
 
-        match mode {
-            PurgeMode::RecycleBin => {
+    let initial_completed = result.skipped.len();
+    match mode {
+        PurgeMode::RecycleBin => {
+            // Recycle Bin COM STA shell operations must run sequentially to avoid lock contention.
+            for (idx, norm) in verified_targets.into_iter().enumerate() {
+                if cancel.load(Ordering::Relaxed) {
+                    result.cancelled = true;
+                    break;
+                }
+                let completed_before = initial_completed + idx;
+                on_progress(ProjectPurgeProgress {
+                    completed: completed_before,
+                    total,
+                    current_path: norm.to_string_lossy().into_owned(),
+                    freed_bytes_so_far: result.freed_bytes,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                });
+
                 let (bytes, files) = measure_dir_tree_fast(&norm, cancel);
                 if cancel.load(Ordering::Relaxed) {
                     result.cancelled = true;
@@ -2812,11 +4109,11 @@ pub fn purge_multi_root_with_progress(
                             result.freed_bytes = result.freed_bytes.saturating_add(bytes);
                             result.deleted_files = result.deleted_files.saturating_add(files);
                             result.deleted_dirs = result.deleted_dirs.saturating_add(1);
-                            result.purged_paths.push(norm);
+                            result.purged_paths.push(norm.clone());
                         }
                         _ => {
                             result.skipped.push(PurgeSkippedItem {
-                                path: norm,
+                                path: norm.clone(),
                                 reason: SkippedItemReason::InUseLocked,
                                 detail: "Windows did not confirm that the folder moved to the Recycle Bin."
                                     .into(),
@@ -2837,20 +4134,78 @@ pub fn purge_multi_root_with_progress(
                             SkippedItemReason::InUseLocked
                         };
                         result.skipped.push(PurgeSkippedItem {
-                            path: norm,
+                            path: norm.clone(),
                             reason,
                             detail: msg,
                         });
                     }
                 }
+
+                on_progress(ProjectPurgeProgress {
+                    completed: completed_before + 1,
+                    total,
+                    current_path: norm.to_string_lossy().into_owned(),
+                    freed_bytes_so_far: result.freed_bytes,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                });
             }
-            PurgeMode::Permanent => {
+        }
+        PurgeMode::Permanent => {
+            let completed_atomic = AtomicUsize::new(initial_completed);
+            let freed_atomic = AtomicU64::new(0);
+            if let Some(first) = verified_targets.first() {
+                on_progress(ProjectPurgeProgress {
+                    completed: initial_completed,
+                    total,
+                    current_path: first.to_string_lossy().into_owned(),
+                    freed_bytes_so_far: 0,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                });
+            }
+
+            let delete_one = |norm: PathBuf| {
+                if cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
                 let stats = super::targets::delete_directory_tree_permanently(&norm, Some(cancel));
+                let done = completed_atomic.fetch_add(1, Ordering::Relaxed) + 1;
+                let freed = freed_atomic.fetch_add(stats.freed_bytes, Ordering::Relaxed)
+                    + stats.freed_bytes;
+                on_progress(ProjectPurgeProgress {
+                    completed: done,
+                    total,
+                    current_path: norm.to_string_lossy().into_owned(),
+                    freed_bytes_so_far: freed,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                });
+                Some((norm, stats))
+            };
+
+            let outcomes: Vec<(PathBuf, super::targets::PermanentDeleteStats)> =
+                if verified_targets.len() > 1 {
+                    verified_targets
+                        .into_par_iter()
+                        .filter_map(delete_one)
+                        .collect()
+                } else {
+                    verified_targets
+                        .into_iter()
+                        .filter_map(delete_one)
+                        .collect()
+                };
+
+            for (norm, stats) in outcomes {
                 result.freed_bytes = result.freed_bytes.saturating_add(stats.freed_bytes);
                 result.deleted_files = result.deleted_files.saturating_add(stats.deleted_files);
                 result.deleted_dirs = result.deleted_dirs.saturating_add(stats.deleted_dirs);
                 if stats.removed_root {
                     result.purged_paths.push(norm);
+                } else if stats.freed_bytes > 0 || stats.deleted_files > 0 {
+                    result.partially_purged.push(PurgePartialItem {
+                        path: norm,
+                        freed_bytes: stats.freed_bytes,
+                        deleted_files: stats.deleted_files,
+                    });
                 }
                 for item in stats.skipped_items {
                     result.skipped.push(PurgeSkippedItem {
@@ -2861,14 +4216,6 @@ pub fn purge_multi_root_with_progress(
                 }
             }
         }
-
-        on_progress(ProjectPurgeProgress {
-            completed: idx + 1,
-            total,
-            current_path: path.to_string_lossy().into_owned(),
-            freed_bytes_so_far: result.freed_bytes,
-            elapsed_ms: started.elapsed().as_millis() as u64,
-        });
     }
 
     if cancel.load(Ordering::Relaxed) {
@@ -2878,40 +4225,73 @@ pub fn purge_multi_root_with_progress(
     result
 }
 
-fn verify_artifact_under_any_root(valid_roots: &[PathBuf], norm_artifact: &Path) -> bool {
-    let art_key = normalize_key(norm_artifact);
-    let is_descendant = valid_roots.iter().any(|root| {
-        let root_key = normalize_key(root);
-        art_key
-            .strip_prefix(&root_key)
-            .is_some_and(|tail| tail.starts_with('\\'))
-    });
-    if !is_descendant || !is_plain_dir(norm_artifact) || !is_analyze_recyclable(norm_artifact) {
-        return false;
+/// Batch-verifies all `norm_artifacts` under `valid_roots` in a single pass (reading each repo's
+/// `.git/index` and invoking batched `git` commands at most once per repository).
+fn verify_artifacts_under_any_root_batched(
+    valid_roots: &[PathBuf],
+    norm_artifacts: &[PathBuf],
+    cancel: &AtomicBool,
+) -> Result<HashSet<String>, CleanerError> {
+    if valid_roots.is_empty() || norm_artifacts.is_empty() {
+        return Ok(HashSet::new());
     }
-    let Some(parent) = norm_artifact.parent() else {
-        return false;
-    };
-    let Some(folder_name) = norm_artifact.file_name().and_then(|n| n.to_str()) else {
-        return false;
-    };
-    let counters = GitVerifyCounters::default();
-    let never_cancel = AtomicBool::new(false);
-    RULES.iter().any(|&rule| {
-        if !rule.folder.matches(folder_name) || !marker_exists_on_disk(parent, rule.marker) {
-            return false;
+    let root_keys: Vec<String> = valid_roots.iter().map(|r| normalize_key(r)).collect();
+    let mut candidates = Vec::with_capacity(norm_artifacts.len());
+
+    for norm_artifact in norm_artifacts {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(CleanerError::Cancelled);
         }
-        let cand = DiscoveredCandidate {
-            project_root: parent.to_path_buf(),
-            artifact_path: norm_artifact.to_path_buf(),
-            rule,
-            mft_size: None,
-            discovered_proj_mtime: 0,
-            discovered_art_mtime: 0,
+        let art_key = normalize_key(norm_artifact);
+        let is_descendant = root_keys.iter().any(|root_key| {
+            art_key
+                .strip_prefix(root_key.as_str())
+                .is_some_and(|tail| tail.starts_with('\\'))
+        });
+        if !is_descendant || !is_plain_dir(norm_artifact) || !is_analyze_recyclable(norm_artifact) {
+            continue;
+        }
+        let Some(parent) = norm_artifact.parent() else {
+            continue;
         };
-        verify_candidates_batched(vec![cand], &never_cancel, &counters)
-            .is_ok_and(|verified| !verified.is_empty())
-    })
+        let Some(folder_name) = norm_artifact.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let mut seen_verifies: Vec<ExtraVerify> = Vec::new();
+        for &rule in RULES {
+            if !rule.folder.matches(folder_name) {
+                continue;
+            }
+            if seen_verifies
+                .iter()
+                .any(|&v| v == ExtraVerify::None || v == rule.verify)
+            {
+                continue;
+            }
+            if !marker_exists_on_disk(parent, rule.marker) {
+                continue;
+            }
+            seen_verifies.push(rule.verify);
+            candidates.push(DiscoveredCandidate {
+                project_root: parent.to_path_buf(),
+                artifact_path: norm_artifact.to_path_buf(),
+                rule,
+                mft_size: None,
+                discovered_proj_mtime: 0,
+                discovered_art_mtime: 0,
+            });
+        }
+    }
+
+    if candidates.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let counters = GitVerifyCounters::default();
+    let verified = verify_candidates_batched(candidates, cancel, &counters)?;
+    Ok(verified
+        .into_iter()
+        .map(|(cand, _)| normalize_key(&cand.artifact_path))
+        .collect())
 }
 
 fn extract_any_drive_letter(path: &Path) -> Option<char> {
@@ -2936,10 +4316,10 @@ fn deduplicate_nested_candidates(
     candidates: Vec<DiscoveredCandidate>,
 ) -> Vec<DiscoveredCandidate> {
     let mut unique: Vec<(String, DiscoveredCandidate)> = Vec::with_capacity(candidates.len());
-    let mut seen = HashSet::with_capacity(candidates.len());
+    let mut seen: HashSet<(String, ExtraVerify)> = HashSet::with_capacity(candidates.len());
     for c in candidates {
         let key = normalize_key(&c.artifact_path);
-        if seen.insert(key.clone()) {
+        if seen.insert((key.clone(), c.rule.verify)) {
             unique.push((key, c));
         }
     }
@@ -2974,13 +4354,18 @@ fn deduplicate_nested_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
         .collect()
 }
 
-fn marker_matches_snapshot(marker: MarkerCheck, direct_files: &[String], has_unity: bool) -> bool {
+fn marker_matches_snapshot<S: AsRef<str>>(
+    marker: MarkerCheck,
+    direct_files: &[S],
+    has_unity: bool,
+) -> bool {
     match marker {
-        MarkerCheck::ExactFile(target) => {
-            direct_files.iter().any(|f| f.eq_ignore_ascii_case(target))
-        }
+        MarkerCheck::ExactFile(target) => direct_files
+            .iter()
+            .any(|f| f.as_ref().eq_ignore_ascii_case(target)),
         MarkerCheck::Extension(ext) => direct_files.iter().any(|f| {
-            f.rsplit_once('.')
+            f.as_ref()
+                .rsplit_once('.')
                 .is_some_and(|(stem, suffix)| !stem.is_empty() && suffix.eq_ignore_ascii_case(ext))
         }),
         MarkerCheck::UnityProject => has_unity,
@@ -3638,7 +5023,7 @@ mod tests {
         let rec = |id, parent, name: &str, size, is_dir| MftRecordSummary {
             record_id: id,
             parent_id: parent,
-            name: name.to_owned(),
+            name: Arc::from(name),
             size_bytes: size,
             allocated_bytes: size,
             modified_unix: 1_700_000_000,
@@ -3749,10 +5134,280 @@ mod tests {
         );
         assert!(!purge.cancelled);
         assert_eq!(purge.purged_paths.len(), 2);
+        assert!(purge.partially_purged.is_empty());
         assert_eq!(purge.freed_bytes, 2048 + 4096);
         assert!(purge.skipped.is_empty());
 
         let _ = fs::remove_dir_all(&root_a);
         let _ = fs::remove_dir_all(&root_b);
+    }
+
+    #[test]
+    fn multi_ecosystem_overlapping_folder_name_prefers_verifiable_rule() {
+        // Polyglot repo with BOTH `package.json` (`build` = GitIgnoredOnly) and `CMakeLists.txt`
+        // (`build` = CMakeCacheOrIgnore). Outside a git repo, `package.json`'s rule cannot verify
+        // `build`, so `CMakeLists.txt` with `build/CMakeCache.txt` MUST still succeed (Win32 & MFT).
+        let root = make_temp_workspace("polyglot_build");
+        let app = root.join("hybrid-app");
+        fs::create_dir_all(app.join("build")).unwrap();
+        fs::write(app.join("package.json"), b"{}").unwrap();
+        fs::write(app.join("CMakeLists.txt"), b"cmake_minimum_required(VERSION 3.20)").unwrap();
+        fs::write(app.join("build").join("CMakeCache.txt"), b"# cache").unwrap();
+        fs::write(app.join("build").join("app.obj"), vec![5u8; 4096]).unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let scanned = scan(&root, &cancel).unwrap();
+        assert_eq!(scanned.artifacts.len(), 1);
+        assert_eq!(
+            scanned.artifacts[0].path,
+            normalize_display_path(&app.join("build"))
+        );
+        assert_eq!(scanned.artifacts[0].ecosystem, ProjectEcosystem::CppCMake);
+        assert_eq!(scanned.artifacts[0].bytes, 4096 + 7);
+
+        // Verify MFT in-memory discovery produces the same overlapping-rule candidates and
+        // preserves source-file mtime rather than letting directory mtime clobber stale age.
+        let old_src_mtime = 1_650_000_000u64;
+        let fresh_dir_mtime = 1_750_000_000u64;
+        let rec = |id, parent, name: &str, size, mtime, is_dir| MftRecordSummary {
+            record_id: id,
+            parent_id: parent,
+            name: Arc::from(name),
+            size_bytes: size,
+            allocated_bytes: size,
+            modified_unix: mtime,
+            is_dir,
+        };
+        let records = vec![
+            rec(10, NTFS_ROOT_RECORD_ID, "hybrid-app", 0, fresh_dir_mtime, true),
+            rec(11, 10, "package.json", 2, old_src_mtime, false),
+            rec(12, 10, "CMakeLists.txt", 36, old_src_mtime, false),
+            rec(13, 10, "build", 0, fresh_dir_mtime, true),
+            rec(14, 13, "CMakeCache.txt", 7, old_src_mtime, false),
+            rec(15, 13, "app.obj", 4096, old_src_mtime, false),
+        ];
+        let mft_res =
+            discover_from_mft_records('E', &[PathBuf::from(r"E:\")], records, &cancel).unwrap();
+        assert!(
+            mft_res
+                .candidates
+                .iter()
+                .any(|c| c.rule.ecosystem == ProjectEcosystem::CppCMake
+                    && c.rule.verify == ExtraVerify::CMakeCacheOrIgnore),
+            "MFT must not let package.json GitIgnoredOnly shadow CMakeLists.txt CMakeCacheOrIgnore"
+        );
+        for c in &mft_res.candidates {
+            assert_eq!(
+                c.discovered_proj_mtime, old_src_mtime,
+                "MFT project mtime should prefer source file mtime over newer directory mtime"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn measure_dir_tree_fast_skips_direct_junction_and_nested_junction() {
+        let root = make_temp_workspace("junc_direct");
+        let external = make_temp_workspace("junc_direct_ext");
+        fs::write(external.join("secret.bin"), vec![9u8; 65_536]).unwrap();
+
+        let direct_link = root.join("link_root");
+        make_junction(&direct_link, &external);
+
+        let cancel = AtomicBool::new(false);
+        // Passing a junction directly as the root must return (0, 0) and never traverse `external`.
+        assert_eq!(measure_dir_tree_fast(&direct_link, &cancel), (0, 0));
+
+        // Scanning a directory containing a junction named `target` next to `Cargo.toml` must skip it.
+        let proj = root.join("rust-junc");
+        fs::create_dir_all(&proj).unwrap();
+        fs::write(proj.join("Cargo.toml"), b"[package]\nname=\"j\"").unwrap();
+        let target_link = proj.join("target");
+        make_junction(&target_link, &external);
+
+        let scanned = scan(&root, &cancel).unwrap();
+        assert!(
+            scanned.artifacts.is_empty(),
+            "junction artifact directory must never be returned as a purgeable candidate"
+        );
+
+        let _ = fs::remove_dir(&direct_link);
+        let _ = fs::remove_dir(&target_link);
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&external);
+    }
+
+    #[test]
+    fn permanent_purge_reports_partially_purged_and_deletes_multiple_artifacts_in_parallel() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::{
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+
+        let root = make_temp_workspace("partial_par");
+        let mut to_purge = Vec::new();
+        for idx in 0..4 {
+            let proj = root.join(format!("crate-{idx}"));
+            fs::create_dir_all(proj.join("target")).unwrap();
+            fs::write(proj.join("Cargo.toml"), b"[package]\nname=\"c\"").unwrap();
+            fs::write(proj.join("target").join("out.bin"), vec![1u8; 1024]).unwrap();
+            to_purge.push(proj.join("target"));
+        }
+
+        // One artifact with a locked file so it is partially purged (deletes free.js, keeps busy.bin).
+        let locked_proj = root.join("partial-node");
+        fs::create_dir_all(locked_proj.join("node_modules")).unwrap();
+        fs::write(locked_proj.join("package.json"), b"{}").unwrap();
+        let busy = locked_proj.join("node_modules").join("busy.bin");
+        fs::write(&busy, vec![2u8; 256]).unwrap();
+        fs::write(
+            locked_proj.join("node_modules").join("free.js"),
+            vec![3u8; 2048],
+        )
+        .unwrap();
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
+            .open(&busy)
+            .unwrap();
+        to_purge.push(locked_proj.join("node_modules"));
+
+        let cancel = AtomicBool::new(false);
+        let res = purge_with_progress(&root, to_purge, PurgeMode::Permanent, &cancel, |_| {});
+        assert!(!res.cancelled);
+        assert_eq!(res.purged_paths.len(), 4);
+        assert_eq!(res.partially_purged.len(), 1);
+        assert_eq!(
+            res.partially_purged[0],
+            PurgePartialItem {
+                path: normalize_display_path(&locked_proj.join("node_modules")),
+                freed_bytes: 2048,
+                deleted_files: 1,
+            }
+        );
+        assert_eq!(res.freed_bytes, 4 * 1024 + 2048);
+
+        drop(lock);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn verify_repo_group_supports_git_worktree_dot_git_file() {
+        let Some(git) = installed_git() else {
+            return;
+        };
+        let root = make_temp_workspace("git_worktree");
+        let main_repo = root.join("main");
+        let worktree = root.join("wt");
+        fs::create_dir_all(&main_repo).unwrap();
+
+        let run_git = |cwd: &Path, args: &[&str]| {
+            let status = crate::backend::tools::hidden_program(git)
+                .current_dir(cwd)
+                .args(args)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {:?} failed", args);
+        };
+
+        run_git(&main_repo, &["init", "--quiet"]);
+        run_git(&main_repo, &["config", "user.email", "test@example.com"]);
+        run_git(&main_repo, &["config", "user.name", "Tester"]);
+        fs::write(main_repo.join("Cargo.toml"), b"[package]\nname=\"wt\"").unwrap();
+        fs::write(main_repo.join(".gitignore"), b"/dist/\n").unwrap();
+        run_git(&main_repo, &["add", "Cargo.toml", ".gitignore"]);
+        run_git(&main_repo, &["commit", "-m", "init", "--quiet"]);
+        run_git(
+            &main_repo,
+            &["worktree", "add", "--detach", worktree.to_str().unwrap()],
+        );
+
+        // Worktree `.git` is a plain file (`gitdir: ...`), not a directory!
+        assert!(is_plain_file(&worktree.join(".git")));
+        fs::create_dir_all(worktree.join("target")).unwrap();
+        fs::write(worktree.join("target").join("app.bin"), vec![1u8; 512]).unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let out = scan(&worktree, &cancel).unwrap();
+        assert_eq!(out.artifacts.len(), 1);
+        assert!(
+            out.artifacts[0].git_verified,
+            "worktree `.git` file repo should fall back to git CLI and verify artifacts"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn is_marker_filename_wide_matches_exact_and_extensions_zero_alloc() {
+        let cases = [
+            ("Cargo.toml", true),
+            ("CARGO.TOML", true),
+            ("package.json", true),
+            ("settings.gradle.kts", true),
+            ("ProjectVersion.txt", true),
+            ("App.csproj", true),
+            ("MyLib.FSPROJ", true),
+            ("Solution.sln", true),
+            ("アプリ.csproj", true),
+            (".csproj", false),
+            (".sln", false),
+            ("a.rs", false),
+            ("README.md", false),
+            ("not_a_marker_file_at_all.txt", false),
+            ("go.mod", true),
+            ("mix.exs", true),
+        ];
+        for (name, expected) in cases {
+            let wide: Vec<u16> = name.encode_utf16().collect();
+            assert_eq!(
+                is_marker_filename(name),
+                expected,
+                "is_marker_filename mismatch for {name:?}"
+            );
+            assert_eq!(
+                is_marker_filename_wide(&wide),
+                expected,
+                "is_marker_filename_wide mismatch for {name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn deep_directory_is_measured_without_blowing_the_stack() {
+        let root = make_temp_workspace("deep-measure");
+        let mut dir = root.clone();
+        for i in 0..48 {
+            dir.push(format!("d{i}"));
+        }
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("leaf.bin"), [1u8; 10]).unwrap();
+        let side = root.join("d0").join("side.bin");
+        fs::write(&side, [2u8; 25]).unwrap();
+        let cancel = AtomicBool::new(false);
+        let measured = root.clone();
+        let joined = std::thread::Builder::new()
+            .stack_size(96 * 1024)
+            .spawn(move || measure_dir_tree_fast(&measured, &cancel))
+            .unwrap()
+            .join();
+        assert!(joined.is_ok(), "measure panicked: {joined:?}");
+        assert_eq!(joined.unwrap(), (35, 2));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn unicode_names_do_not_panic_when_matching_cmake_prefix() {
+        // 11 ASCII bytes, then U+00E4 (2 bytes). Index 12 sits inside that character.
+        let name = "12345678901\u{00e4}X";
+        assert!(name.len() > 12);
+        assert!(!name.is_char_boundary(12));
+        assert!(!should_skip_descent(name));
+        assert!(should_skip_descent("cmake-build-debug"));
+        assert!(FolderMatch::Prefix("cmake-build-").matches("CMake-Build-RelWithDebInfo"));
+        assert!(!FolderMatch::Prefix("cmake-build-").matches(name));
     }
 }

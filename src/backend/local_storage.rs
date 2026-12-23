@@ -44,6 +44,18 @@ impl Default for Preferences {
     }
 }
 
+impl Preferences {
+    /// Defaults for the Storage recording form. Background and Space explorer settings are edited elsewhere.
+    pub fn restore_recording_defaults(&self) -> Self {
+        Self {
+            run_in_background: self.run_in_background,
+            start_minimized: self.start_minimized,
+            space_explorer: self.space_explorer.clone(),
+            ..Self::default()
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Scan = 1,
@@ -314,6 +326,13 @@ impl Database {
                 "ALTER TABLE preferences ADD COLUMN space_explorer TEXT NOT NULL DEFAULT '';",
             )?;
         }
+        conn.execute(
+            "INSERT OR IGNORE INTO preferences (
+                id, start_page, keep_days, scans, operations,
+                run_in_background, start_minimized, space_explorer
+             ) VALUES (1, 'controls', 90, 1, 1, 1, 0, '')",
+            [],
+        )?;
         Ok(Self {
             conn,
             path: path.to_owned(),
@@ -551,6 +570,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn restore_recording_defaults_keeps_background_and_space_explorer() {
+        let current = Preferences {
+            start_page: "analyze".into(),
+            keep_days: 30,
+            scans: false,
+            operations: false,
+            run_in_background: false,
+            start_minimized: true,
+            space_explorer: "view=rings;color=age".into(),
+        };
+        let restored = current.restore_recording_defaults();
+        assert_eq!(restored.start_page, "controls");
+        assert_eq!(restored.keep_days, 90);
+        assert!(restored.scans && restored.operations);
+        assert!(!restored.run_in_background);
+        assert!(restored.start_minimized);
+        assert_eq!(restored.space_explorer, current.space_explorer);
+    }
+
+    #[test]
     fn preferences_history_clear_and_compaction_are_independent() {
         let mut db = Database::open(Path::new(":memory:")).unwrap();
         let query = Query {
@@ -675,6 +714,50 @@ mod tests {
         assert_eq!(reopened.preferences().unwrap(), updated);
         drop(reopened);
 
+        for suffix in ["", "-wal", "-shm"] {
+            let candidate = PathBuf::from(format!("{}{suffix}", db_path.display()));
+            let _ = std::fs::remove_file(candidate);
+        }
+    }
+
+    #[test]
+    fn database_open_heals_missing_preferences_singleton_row() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db_path = std::env::temp_dir().join(format!(
+            "lumina-local-storage-heal-{}-{stamp}.sqlite3",
+            std::process::id()
+        ));
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE preferences (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    start_page TEXT NOT NULL,
+                    keep_days INTEGER NOT NULL,
+                    scans INTEGER NOT NULL,
+                    operations INTEGER NOT NULL,
+                    run_in_background INTEGER NOT NULL DEFAULT 1,
+                    start_minimized INTEGER NOT NULL DEFAULT 0,
+                    space_explorer TEXT NOT NULL DEFAULT ''
+                );
+                CREATE TABLE activity (
+                    id INTEGER PRIMARY KEY,
+                    kind INTEGER NOT NULL CHECK (kind IN (1, 2)),
+                    created INTEGER NOT NULL DEFAULT (unixepoch()),
+                    title TEXT NOT NULL,
+                    path TEXT,
+                    detail TEXT NOT NULL
+                );
+                PRAGMA user_version = 1;",
+            )
+            .unwrap();
+        }
+        let db = Database::open(&db_path).unwrap();
+        assert_eq!(db.preferences().unwrap(), Preferences::default());
+        drop(db);
         for suffix in ["", "-wal", "-shm"] {
             let candidate = PathBuf::from(format!("{}{suffix}", db_path.display()));
             let _ = std::fs::remove_file(candidate);

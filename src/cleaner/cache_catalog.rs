@@ -458,7 +458,7 @@ fn extend_existing(base: &Path, leaves: &[&str], output: &mut Vec<PathBuf>) {
 
 /// Faster check when `base` has already passed [`is_plain_dir`]: only inspects `path`
 /// and any intermediate directories strictly below `base` (never re-checking ancestors of `base`).
-fn is_plain_dir_under_verified_base(base: &Path, path: &Path) -> bool {
+pub(super) fn is_plain_dir_under_verified_base(base: &Path, path: &Path) -> bool {
     if !is_local_absolute(path) {
         return false;
     }
@@ -548,7 +548,7 @@ pub(super) fn is_plain_dir(path: &Path) -> bool {
 }
 
 #[cfg(windows)]
-fn windows_file_attrs(path: &Path) -> Option<u32> {
+pub(super) fn windows_file_attrs(path: &Path) -> Option<u32> {
     use std::os::windows::ffi::OsStrExt;
     use windows::core::PCWSTR;
     use windows::Win32::Storage::FileSystem::{GetFileAttributesW, INVALID_FILE_ATTRIBUTES};

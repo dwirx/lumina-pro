@@ -35,6 +35,7 @@ A fast, standalone, native **Windows 10/11 desktop & CLI utility written in Rust
 - [Administrator Mode & NTFS MFT Turbo](#administrator-mode--ntfs-mft-turbo)
 - [GUI Keyboard Shortcuts](#gui-keyboard-shortcuts)
 - [CLI Reference](#cli-reference)
+- [MCP](docs/mcp.md)
 - [Safety & Privacy Guarantees](#safety--privacy-guarantees)
 - [Architecture & Project Layout](#architecture--project-layout)
 - [Building from Source](#building-from-source)
@@ -298,6 +299,8 @@ lumina-pro.exe --toggle-mute              # Toggle mute state
 lumina-pro.exe --set 70 --volume-set 50   # Combine brightness & volume in one call
 ```
 
+To let an agent drive the same commands, run `lumina-pro.exe --mcp`. See [docs/mcp.md](docs/mcp.md).
+
 ### Drives, CCleaner+ & WizTree Pro
 
 ```powershell
@@ -345,6 +348,7 @@ lumina-pro.exe --help
 ```text
 src/
 ├── main.rs                  # Entry point, lazy CLI backends, smart FreeConsole detach
+├── mcp.rs                   # stdio MCP server (--mcp) for brightness, volume, and tabs
 ├── types.rs                 # Shared data contracts, FileCategory classifier, format_bytes
 ├── cli.rs                   # Full clap CLI parser, command handlers & mock-tested suites
 ├── backend/

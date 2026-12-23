@@ -419,6 +419,8 @@ fn drive_map(
 ) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
     ui.painter().rect_filled(rect, 10.0, theme::BG_DARK);
+    ui.painter()
+        .rect_stroke(rect, 10.0, Stroke::new(1.0_f32, theme::BORDER_SUBTLE));
     let mut map_items: Vec<_> = items
         .iter()
         .take(MAP_ITEMS)

@@ -157,7 +157,10 @@ impl StorageTab {
 
     /// Keeps the Space explorer's view settings with the other preferences (saved by the caller).
     pub fn set_space_explorer(&mut self, settings: String) {
-        self.preferences.space_explorer = settings;
+        self.preferences.space_explorer.clone_from(&settings);
+        if let Some(snapshot) = &mut self.snapshot {
+            snapshot.preferences.space_explorer = settings;
+        }
     }
 
     pub fn refresh(&mut self, ctx: &egui::Context) {
@@ -708,12 +711,14 @@ impl StorageTab {
                     });
                 });
                 ui.label(RichText::new("Saving removes records older than the retention period. Up to 2,000 records are kept in each section.").small().color(theme::TEXT_SECONDARY));
-                if ui.add_enabled(self.snapshot.as_ref().is_some_and(|s| s.preferences != self.preferences), egui::Button::new("Save preferences")).clicked() {
-                    self.query(Change::Save(self.preferences.clone()));
-                }
-                if ui.add_enabled(self.preferences != Preferences::default(), egui::Button::new("Restore defaults")).on_hover_text("Loads the defaults for review. Save preferences to apply them.").clicked() {
-                    self.preferences = Preferences::default();
-                }
+                ui.horizontal_wrapped(|ui| {
+                    if ui.add_enabled(self.snapshot.as_ref().is_some_and(|s| s.preferences != self.preferences), egui::Button::new("Save preferences")).clicked() {
+                        self.query(Change::Save(self.preferences.clone()));
+                    }
+                    if ui.add_enabled(self.preferences != self.preferences.restore_recording_defaults(), egui::Button::new("Restore defaults")).on_hover_text("Loads the defaults for review. Save preferences to apply them. Space explorer and background settings stay.").clicked() {
+                        self.preferences = self.preferences.restore_recording_defaults();
+                    }
+                });
             });
         });
         card(ui, |ui| {
@@ -771,9 +776,11 @@ impl StorageTab {
                         let scans = std::mem::take(&mut self.clear_scan);
                         let operations = std::mem::take(&mut self.clear_log);
                         if scans {
-                            // Space explorer snapshots are scan history too.
+                            // Space explorer snapshots are scan history too; delete off the UI thread.
                             if let Some(base) = spacemap::snapshot::base_dir() {
-                                spacemap::snapshot::clear_all(&base);
+                                let _ = std::thread::Builder::new()
+                                    .name("lumina-clear-snapshots".into())
+                                    .spawn(move || spacemap::snapshot::clear_all(&base));
                             }
                         }
                         self.query(Change::Clear { scans, operations });

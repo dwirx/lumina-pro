@@ -78,8 +78,9 @@ pub struct MftRecordSummary {
     pub record_id: u64,
     /// 48-bit NTFS MFT record number of the parent directory (`5` = volume root `X:\`).
     pub parent_id: u64,
-    /// Preferred filename (`Win32` / `Win32&DOS` / `POSIX` preferred over DOS 8.3).
-    pub name: String,
+    /// Preferred filename (`Win32` / `Win32&DOS` / `POSIX` preferred over DOS 8.3), shared as
+    /// `Arc<str>` straight into `DiskTree` and `SpaceTree` with zero extra copies.
+    pub name: Arc<str>,
     /// Logical file size in bytes (`0` for directories).
     pub size_bytes: u64,
     /// On-disk allocated bytes (`0` for directories).
@@ -114,7 +115,7 @@ struct ParsedRecord {
     record_id: u64,
     base_record_id: u64,
     parent_id: u64,
-    name: String,
+    name: Option<Arc<str>>,
     name_priority: u8,
     size_bytes: u64,
     allocated_bytes: u64,
@@ -425,12 +426,45 @@ fn extract_mft_vcn_runs_and_ext_ids(record: &[u8]) -> Result<(VcnRunList, Vec<u6
     Ok((vcn_runs, ext_record_ids))
 }
 
-/// Parses a single raw MFT record buffer (applies USA fixups on a local copy so the caller's
-/// chunk buffer remains immutable and shareable across `rayon` threads).
+/// Decodes an NTFS UTF-16LE `$FILE_NAME` byte slice directly into a shared `Arc<str>` with a
+/// zero-intermediate-allocation stack fast-path for pure ASCII filenames (>99% of entries).
+#[inline]
+fn decode_utf16_le_to_arc_str(utf16_le: &[u8]) -> Arc<str> {
+    let chunks = utf16_le.as_chunks::<2>().0;
+    if chunks.is_empty() {
+        return Arc::from("");
+    }
+    let mut ascii = [0u8; 256];
+    if chunks.len() <= ascii.len() {
+        let mut all_ascii = true;
+        for (dst, &[lo, hi]) in ascii[..chunks.len()].iter_mut().zip(chunks) {
+            if hi != 0 || lo >= 0x80 {
+                all_ascii = false;
+                break;
+            }
+            *dst = lo;
+        }
+        if all_ascii {
+            if let Ok(s) = std::str::from_utf8(&ascii[..chunks.len()]) {
+                return Arc::from(s);
+            }
+        }
+    }
+    // Non-ASCII fallback: NTFS `$FILE_NAME` length is a u8 (<= 255 UTF-16 code units).
+    let mut units = [0u16; 256];
+    let count = chunks.len().min(units.len());
+    for (dst, &c) in units[..count].iter_mut().zip(&chunks[..count]) {
+        *dst = u16::from_le_bytes(c);
+    }
+    Arc::from(String::from_utf16_lossy(&units[..count]))
+}
+
+/// Parses a single raw MFT record buffer in place (mutating the owned chunk slice directly for
+/// USA fixups — zero 1024-byte stack copy per record across `rayon` threads).
 ///
 /// Returns `None` for deleted, unused, corrupted, or non-`FILE` records.
-fn parse_raw_mft_record(
-    raw: &[u8],
+fn parse_raw_mft_record_in_place(
+    raw: &mut [u8],
     record_id: u64,
     sector_size_hint: usize,
 ) -> Option<ParsedRecord> {
@@ -438,26 +472,32 @@ fn parse_raw_mft_record(
         return None;
     }
 
-    // Fast-path skip for deleted/unused records before copying or fixing up.
+    // Fast-path skip for deleted/unused records before applying USA fixups.
     let flags = read_u16_le(raw, 0x16)?;
     if (flags & MFT_FLAG_IN_USE) == 0 {
         return None;
     }
 
-    // Use a zero-allocation stack buffer for the universal 1024-byte MFT record size.
+    if !apply_usa_fixups(raw, sector_size_hint) {
+        return None;
+    }
+    parse_fixed_mft_record(raw, record_id)
+}
+
+/// Test helper that parses an immutable raw MFT record buffer by copying into a local buffer first.
+#[cfg(test)]
+fn parse_raw_mft_record(
+    raw: &[u8],
+    record_id: u64,
+    sector_size_hint: usize,
+) -> Option<ParsedRecord> {
     if raw.len() == 1024 {
         let mut local = [0u8; 1024];
         local.copy_from_slice(raw);
-        if !apply_usa_fixups(&mut local, sector_size_hint) {
-            return None;
-        }
-        parse_fixed_mft_record(&local, record_id)
+        parse_raw_mft_record_in_place(&mut local, record_id, sector_size_hint)
     } else {
         let mut local = raw.to_vec();
-        if !apply_usa_fixups(&mut local, sector_size_hint) {
-            return None;
-        }
-        parse_fixed_mft_record(&local, record_id)
+        parse_raw_mft_record_in_place(&mut local, record_id, sector_size_hint)
     }
 }
 
@@ -489,7 +529,9 @@ fn parse_fixed_mft_record(record: &[u8], record_id: u64) -> Option<ParsedRecord>
     let mut is_reparse = (flags & MFT_FLAG_REPARSE_U16) != 0;
 
     let mut parent_id = 0u64;
-    let mut name = String::new();
+    // Defer UTF-16 -> Arc<str> decoding until after the attribute loop so discarded DOS 8.3
+    // short names never allocate when a Win32/POSIX name follows in the same record.
+    let mut best_name_utf16: &[u8] = &[];
     let mut name_priority = 0u8;
     let mut size_bytes = 0u64;
     let mut allocated_bytes = 0u64;
@@ -569,15 +611,7 @@ fn parse_fixed_mft_record(record: &[u8], record_id: u64) -> Option<ParsedRecord>
                                     if prio > name_priority {
                                         parent_id =
                                             read_u64_le(val, 0x00).unwrap_or(0) & FILE_REF_RECORD_MASK;
-                                        let utf16_slice = &val[0x42..name_end];
-                                        // NTFS `$FILE_NAME` length is a u8 (<= 255 UTF-16 code units).
-                                        let mut units = [0u16; 256];
-                                        let chunks = utf16_slice.as_chunks::<2>().0;
-                                        let count = chunks.len().min(units.len());
-                                        for (dst, &c) in units[..count].iter_mut().zip(&chunks[..count]) {
-                                            *dst = u16::from_le_bytes(c);
-                                        }
-                                        name = String::from_utf16_lossy(&units[..count]);
+                                        best_name_utf16 = &val[0x42..name_end];
                                         name_priority = prio;
 
                                         fn_allocated_bytes = read_u64_le(val, 0x28).unwrap_or(0);
@@ -627,7 +661,18 @@ fn parse_fixed_mft_record(record: &[u8], record_id: u64) -> Option<ParsedRecord>
             ATTR_TYPE_DATA if non_resident != 0 && attr_name_is(attr, WOF_STREAM_NAME) => {
                 // Allocation of the compressed copy (resident copies take no clusters).
                 if attr.len() >= 64 && read_u64_le(attr, 0x10).unwrap_or(1) == 0 {
-                    wof_allocated_bytes = read_u64_le(attr, 0x28).unwrap_or(0);
+                    let alloc = read_u64_le(attr, 0x28).unwrap_or(0);
+                    let mapping_off = read_u16_le(attr, 0x20).unwrap_or(0) as usize;
+                    let is_compressed_or_sparse =
+                        (attr_flags & (ATTR_FLAG_COMPRESSED | ATTR_FLAG_SPARSE)) != 0;
+                    wof_allocated_bytes = if is_compressed_or_sparse
+                        && mapping_off >= 72
+                        && attr.len() >= 72
+                    {
+                        read_u64_le(attr, 0x40).unwrap_or(alloc)
+                    } else {
+                        alloc
+                    };
                 }
             }
             ATTR_TYPE_REPARSE_POINT => {
@@ -644,6 +689,12 @@ fn parse_fixed_mft_record(record: &[u8], record_id: u64) -> Option<ParsedRecord>
 
         offset = attr_end;
     }
+
+    let name = if best_name_utf16.is_empty() {
+        None
+    } else {
+        Some(decode_utf16_le_to_arc_str(best_name_utf16))
+    };
 
     Some(ParsedRecord {
         record_id,
@@ -686,11 +737,11 @@ fn attr_name_is(attr: &[u8], want: &str) -> bool {
 }
 
 /// Merges extension MFT records (`base_record_id != 0`) into their base records, filters out
-/// reparse points and NTFS internal metafiles, and produces clean [`MftRecordSummary`] entries.
-fn finalize_parsed_records(
+/// reparse points and NTFS internal metafiles, and returns `(summaries, files, dirs, bytes)`.
+fn finalize_parsed_records_with_stats(
     mut base_records: Vec<ParsedRecord>,
     extension_records: Vec<ParsedRecord>,
-) -> Vec<MftRecordSummary> {
+) -> (Vec<MftRecordSummary>, u64, u64, u64) {
     if !extension_records.is_empty() {
         // `base_records` is typically already sorted by `record_id`, so check before sorting.
         let is_sorted = base_records
@@ -736,6 +787,10 @@ fn finalize_parsed_records(
     }
 
     let mut summaries = Vec::with_capacity(base_records.len());
+    let mut files_count = 0u64;
+    let mut dirs_count = 0u64;
+    let mut total_bytes = 0u64;
+
     for rec in base_records {
         // Skip links (symlinks, junctions, mount points); keep files stored as reparse points
         // (cloud placeholders, CompactOS, dedup) and OneDrive folders, like the Win32 walk.
@@ -749,32 +804,42 @@ fn finalize_parsed_records(
         if rec.record_id < NTFS_FIRST_USER_RECORD_ID {
             continue;
         }
-        if rec.name.is_empty() {
+        let Some(name) = rec.name else {
+            continue;
+        };
+        if name.is_empty() {
             continue;
         }
         // Ignore NTFS internal metafiles at the volume root starting with '$'.
-        if rec.parent_id == NTFS_ROOT_RECORD_ID && rec.name.starts_with('$') {
+        if rec.parent_id == NTFS_ROOT_RECORD_ID && name.starts_with('$') {
             continue;
         }
 
         let (size_bytes, allocated_bytes) = if rec.is_dir {
+            dirs_count += 1;
             (0, 0)
-        } else if rec.has_unnamed_data {
-            (
-                rec.size_bytes,
-                rec.allocated_bytes + rec.wof_allocated_bytes,
-            )
         } else {
-            (
-                rec.fn_size_bytes,
-                rec.fn_allocated_bytes + rec.wof_allocated_bytes,
-            )
+            let (sz, alloc) = if rec.has_unnamed_data {
+                (
+                    rec.size_bytes,
+                    rec.allocated_bytes.saturating_add(rec.wof_allocated_bytes),
+                )
+            } else {
+                (
+                    rec.fn_size_bytes,
+                    rec.fn_allocated_bytes
+                        .saturating_add(rec.wof_allocated_bytes),
+                )
+            };
+            files_count += 1;
+            total_bytes = total_bytes.saturating_add(sz);
+            (sz, alloc)
         };
 
         summaries.push(MftRecordSummary {
             record_id: rec.record_id,
             parent_id: rec.parent_id,
-            name: rec.name,
+            name,
             size_bytes,
             allocated_bytes,
             modified_unix: rec.modified_unix,
@@ -782,7 +847,15 @@ fn finalize_parsed_records(
         });
     }
 
-    summaries
+    (summaries, files_count, dirs_count, total_bytes)
+}
+
+#[cfg(test)]
+fn finalize_parsed_records(
+    base_records: Vec<ParsedRecord>,
+    extension_records: Vec<ParsedRecord>,
+) -> Vec<MftRecordSummary> {
+    finalize_parsed_records_with_stats(base_records, extension_records).0
 }
 
 /// Scans an NTFS volume directly by reading its `$MFT` extents via Win32 volume handles
@@ -833,18 +906,21 @@ pub(crate) fn scan_ntfs_volume_with_cancel(
         }
     }
 
-    fn seek_and_read_exact(
-        handle: HANDLE,
-        byte_offset: u64,
-        buf: &mut [u8],
-    ) -> Result<usize, MftError> {
+    fn seek_volume(handle: HANDLE, byte_offset: u64) -> Result<(), MftError> {
         let offset_i64 = i64::try_from(byte_offset)
             .map_err(|_| MftError::Io(format!("volume byte offset overflow: {byte_offset}")))?;
         let mut new_pos = 0i64;
         // SAFETY: `handle` is an open volume handle and `new_pos` is a valid stack out-param.
         unsafe { SetFilePointerEx(handle, offset_i64, Some(&mut new_pos), FILE_BEGIN) }
             .map_err(|e| MftError::Io(format!("SetFilePointerEx({byte_offset}) failed: {e}")))?;
+        Ok(())
+    }
 
+    fn read_exact_sequential(
+        handle: HANDLE,
+        byte_offset_hint: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, MftError> {
         let mut total_read = 0usize;
         while total_read < buf.len() {
             let mut bytes_read = 0u32;
@@ -857,13 +933,22 @@ pub(crate) fn scan_ntfs_volume_with_cancel(
                     None,
                 )
             }
-            .map_err(|e| MftError::Io(format!("ReadFile at {byte_offset} failed: {e}")))?;
+            .map_err(|e| MftError::Io(format!("ReadFile at {byte_offset_hint} failed: {e}")))?;
             if bytes_read == 0 {
                 break;
             }
             total_read += bytes_read as usize;
         }
         Ok(total_read)
+    }
+
+    fn seek_and_read_exact(
+        handle: HANDLE,
+        byte_offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, MftError> {
+        seek_volume(handle, byte_offset)?;
+        read_exact_sequential(handle, byte_offset, buf)
     }
 
     fn read_from_extents(
@@ -1029,87 +1114,152 @@ pub(crate) fn scan_ntfs_volume_with_cancel(
         });
     }
 
-    // Align chunk buffer size to both `bytes_per_sector` and `record_size`.
+    // Align chunk buffer size to both `bytes_per_sector` and `record_size`, clamped to the
+    // volume's MFT length so small volumes do not allocate unnecessary multi-MiB buffers.
     let align = bytes_per_sector.max(record_size);
-    let chunk_cap = (MFT_READ_CHUNK_BYTES / align).max(1) * align;
-    let mut read_buf = vec![0u8; chunk_cap];
+    let max_needed_chunk = usize::try_from(mft_valid_data_length)
+        .unwrap_or(MFT_READ_CHUNK_BYTES)
+        .div_ceil(align)
+        .saturating_mul(align)
+        .max(align);
+    let chunk_cap = ((MFT_READ_CHUNK_BYTES / align).max(1) * align).min(max_needed_chunk);
     let mut carry = Vec::<u8>::new();
 
     let estimated_records = ((mft_valid_data_length / record_size as u64) as usize).min(4_000_000);
     let mut base_records = Vec::<ParsedRecord>::with_capacity(estimated_records / 2);
     let mut extension_records = Vec::<ParsedRecord>::new();
 
-    let mut bytes_processed = 0u64;
     let mut next_record_id = 0u64;
     let mut files_so_far = 0u64;
     let mut dirs_so_far = 0u64;
     let mut bytes_so_far = 0u64;
 
-    for extent in &mft_extents {
-        if bytes_processed >= mft_valid_data_length {
-            break;
+    // Double-buffered I/O + CPU pipeline: a scoped reader thread streams 8 MiB aligned chunks
+    // sequentially (seeking once per extent) while Rayon parses the previous chunk in-place.
+    struct MftChunk {
+        buf: Vec<u8>,
+        valid_len: usize,
+        bytes_processed: u64,
+        sparse_reset_record_id: Option<u64>,
+    }
+
+    // SAFETY: `handle` stays alive until after `std::thread::scope` joins the reader thread, and
+    // only the reader thread accesses the Win32 volume handle during the scope.
+    let raw_handle_addr = handle.0 .0 as usize;
+    let pipeline_res: Result<(), MftError> = std::thread::scope(|scope| {
+        const PIPELINE_BUFFERS: usize = 3;
+        let (free_tx, free_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(PIPELINE_BUFFERS);
+        let (full_tx, full_rx) =
+            std::sync::mpsc::sync_channel::<Result<MftChunk, MftError>>(PIPELINE_BUFFERS - 1);
+
+        for _ in 0..PIPELINE_BUFFERS {
+            let _ = free_tx.send(vec![0u8; chunk_cap]);
         }
-        if cancel.load(Ordering::Relaxed) {
-            if let Ok(mut guard) = progress.lock() {
-                guard.cancelled = true;
-                guard.finished = true;
-                guard.elapsed_ms = started.elapsed().as_millis() as u64;
-            }
-            return Err(MftError::Cancelled);
-        }
 
-        let extent_total = extent.cluster_count.saturating_mul(bytes_per_cluster);
-        let remaining_valid = mft_valid_data_length - bytes_processed;
-        let extent_to_read = extent_total.min(remaining_valid);
-        if extent_to_read == 0 {
-            continue;
-        }
+        let extents_ref = &mft_extents;
+        scope.spawn(move || {
+            let vol_handle = HANDLE(raw_handle_addr as *mut c_void);
+            let mut reader_bytes = 0u64;
+            let mut pending_sparse_next_id: Option<u64> = None;
 
-        let Some(lcn) = extent.lcn else {
-            // Sparse extent inside `$MFT`: skip without I/O while keeping record IDs aligned.
-            carry.clear();
-            bytes_processed = bytes_processed.saturating_add(extent_to_read);
-            next_record_id = bytes_processed / record_size as u64;
-            continue;
-        };
-
-        let mut extent_offset = 0u64;
-        let base_phys = lcn.saturating_mul(bytes_per_cluster);
-
-        while extent_offset < extent_to_read {
-            if cancel.load(Ordering::Relaxed) {
-                if let Ok(mut guard) = progress.lock() {
-                    guard.cancelled = true;
-                    guard.finished = true;
-                    guard.elapsed_ms = started.elapsed().as_millis() as u64;
+            for extent in extents_ref {
+                if reader_bytes >= mft_valid_data_length {
+                    break;
                 }
+                if cancel.load(Ordering::Relaxed) {
+                    let _ = full_tx.send(Err(MftError::Cancelled));
+                    return;
+                }
+
+                let extent_total = extent.cluster_count.saturating_mul(bytes_per_cluster);
+                let remaining_valid = mft_valid_data_length - reader_bytes;
+                let extent_to_read = extent_total.min(remaining_valid);
+                if extent_to_read == 0 {
+                    continue;
+                }
+
+                let Some(lcn) = extent.lcn else {
+                    // Sparse extent inside `$MFT`: skip without I/O while keeping record IDs aligned.
+                    reader_bytes = reader_bytes.saturating_add(extent_to_read);
+                    pending_sparse_next_id = Some(reader_bytes / record_size as u64);
+                    continue;
+                };
+
+                let base_phys = lcn.saturating_mul(bytes_per_cluster);
+                // Seek ONCE at the start of the extent; subsequent chunks stream sequentially.
+                if let Err(err) = seek_volume(vol_handle, base_phys) {
+                    let _ = full_tx.send(Err(err));
+                    return;
+                }
+
+                let mut extent_offset = 0u64;
+                while extent_offset < extent_to_read {
+                    if cancel.load(Ordering::Relaxed) {
+                        let _ = full_tx.send(Err(MftError::Cancelled));
+                        return;
+                    }
+                    let Ok(mut buf) = free_rx.recv() else {
+                        return;
+                    };
+                    let raw_want = (extent_to_read - extent_offset).min(chunk_cap as u64) as usize;
+                    // Raw volume ReadFile requests must be sector-aligned.
+                    let aligned_want = raw_want
+                        .div_ceil(bytes_per_sector)
+                        .saturating_mul(bytes_per_sector)
+                        .min(chunk_cap);
+
+                    let phys_hint = base_phys.saturating_add(extent_offset);
+                    let actually_read =
+                        match read_exact_sequential(vol_handle, phys_hint, &mut buf[..aligned_want])
+                        {
+                            Ok(n) => n,
+                            Err(err) => {
+                                let _ = full_tx.send(Err(err));
+                                return;
+                            }
+                        };
+                    if actually_read == 0 {
+                        break;
+                    }
+
+                    let valid_len = actually_read.min(raw_want);
+                    extent_offset = extent_offset.saturating_add(valid_len as u64);
+                    reader_bytes = reader_bytes.saturating_add(valid_len as u64);
+
+                    let chunk = MftChunk {
+                        buf,
+                        valid_len,
+                        bytes_processed: reader_bytes,
+                        sparse_reset_record_id: pending_sparse_next_id.take(),
+                    };
+                    if full_tx.send(Ok(chunk)).is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+
+        for item in full_rx {
+            if cancel.load(Ordering::Relaxed) {
                 return Err(MftError::Cancelled);
             }
+            let mut chunk = item?;
 
-            let raw_want = (extent_to_read - extent_offset).min(chunk_cap as u64) as usize;
-            // Raw volume ReadFile requests must be sector-aligned.
-            let aligned_want = raw_want
-                .div_ceil(bytes_per_sector)
-                .saturating_mul(bytes_per_sector)
-                .min(chunk_cap);
-
-            let phys = base_phys.saturating_add(extent_offset);
-            let actually_read = seek_and_read_exact(handle.0, phys, &mut read_buf[..aligned_want])?;
-            if actually_read == 0 {
-                break;
+            if let Some(new_id) = chunk.sparse_reset_record_id {
+                carry.clear();
+                next_record_id = new_id;
             }
 
-            let valid_len = actually_read.min(raw_want);
-            let mut slice = &read_buf[..valid_len];
+            let mut slice = &mut chunk.buf[..chunk.valid_len];
 
             // Stitch any sub-record carryover from a previous extent boundary.
             if !carry.is_empty() {
                 let need = record_size.saturating_sub(carry.len());
                 if slice.len() >= need {
                     carry.extend_from_slice(&slice[..need]);
-                    slice = &slice[need..];
+                    slice = &mut slice[need..];
                     if let Some(parsed) =
-                        parse_raw_mft_record(&carry, next_record_id, bytes_per_sector)
+                        parse_raw_mft_record_in_place(&mut carry, next_record_id, bytes_per_sector)
                     {
                         if parsed.base_record_id == 0 {
                             if parsed.is_dir {
@@ -1127,7 +1277,7 @@ pub(crate) fn scan_ntfs_volume_with_cancel(
                     carry.clear();
                 } else {
                     carry.extend_from_slice(slice);
-                    slice = &[];
+                    slice = &mut [];
                 }
             }
 
@@ -1136,30 +1286,48 @@ pub(crate) fn scan_ntfs_volume_with_cancel(
             let chunk_start_id = next_record_id;
 
             if full_records > 0 {
-                let parsed_batch: Vec<ParsedRecord> = slice[..full_bytes]
-                    .par_chunks_exact(record_size)
+                #[derive(Default)]
+                struct ParsedBatch {
+                    bases: Vec<ParsedRecord>,
+                    exts: Vec<ParsedRecord>,
+                    files: u64,
+                    dirs: u64,
+                    bytes: u64,
+                }
+
+                // Parse in-place across Rayon workers (zero 1024-byte stack copies), splitting
+                // base vs extension records and tallying stats in parallel per worker chunk.
+                let batches: Vec<ParsedBatch> = slice[..full_bytes]
+                    .par_chunks_exact_mut(record_size)
                     .enumerate()
-                    .filter_map(|(i, raw_rec)| {
-                        parse_raw_mft_record(
+                    .fold(ParsedBatch::default, |mut acc, (i, raw_rec)| {
+                        if let Some(parsed) = parse_raw_mft_record_in_place(
                             raw_rec,
                             chunk_start_id + i as u64,
                             bytes_per_sector,
-                        )
+                        ) {
+                            if parsed.base_record_id == 0 {
+                                if parsed.is_dir {
+                                    acc.dirs += 1;
+                                } else {
+                                    acc.files += 1;
+                                    acc.bytes = acc.bytes.saturating_add(parsed.size_bytes);
+                                }
+                                acc.bases.push(parsed);
+                            } else {
+                                acc.exts.push(parsed);
+                            }
+                        }
+                        acc
                     })
                     .collect();
 
-                for parsed in parsed_batch {
-                    if parsed.base_record_id == 0 {
-                        if parsed.is_dir {
-                            dirs_so_far += 1;
-                        } else {
-                            files_so_far += 1;
-                            bytes_so_far = bytes_so_far.saturating_add(parsed.size_bytes);
-                        }
-                        base_records.push(parsed);
-                    } else {
-                        extension_records.push(parsed);
-                    }
+                for mut batch in batches {
+                    base_records.append(&mut batch.bases);
+                    extension_records.append(&mut batch.exts);
+                    files_so_far += batch.files;
+                    dirs_so_far += batch.dirs;
+                    bytes_so_far = bytes_so_far.saturating_add(batch.bytes);
                 }
 
                 next_record_id += full_records as u64;
@@ -1169,8 +1337,9 @@ pub(crate) fn scan_ntfs_volume_with_cancel(
                 carry.extend_from_slice(&slice[full_bytes..]);
             }
 
-            extent_offset = extent_offset.saturating_add(valid_len as u64);
-            bytes_processed = bytes_processed.saturating_add(valid_len as u64);
+            let bytes_processed = chunk.bytes_processed;
+            // Recycle buffer immediately so the reader thread stays ahead of CPU parsing.
+            let _ = free_tx.send(chunk.buf);
 
             if let Ok(mut guard) = progress.try_lock() {
                 guard.engine = ScanEngineKind::NtfsMft;
@@ -1183,6 +1352,19 @@ pub(crate) fn scan_ntfs_volume_with_cancel(
                 guard.current_path = format!(r"{drive}:\$MFT ({pct:.0}%)");
             }
         }
+
+        Ok(())
+    });
+
+    if let Err(err) = pipeline_res {
+        if matches!(err, MftError::Cancelled) {
+            if let Ok(mut guard) = progress.lock() {
+                guard.cancelled = true;
+                guard.finished = true;
+                guard.elapsed_ms = started.elapsed().as_millis() as u64;
+            }
+        }
+        return Err(err);
     }
 
     if cancel.load(Ordering::Relaxed) {
@@ -1194,18 +1376,15 @@ pub(crate) fn scan_ntfs_volume_with_cancel(
         return Err(MftError::Cancelled);
     }
 
-    let records = finalize_parsed_records(base_records, extension_records);
+    let (records, files_scanned, dirs_scanned, bytes_scanned) =
+        finalize_parsed_records_with_stats(base_records, extension_records);
     let duration_ms = started.elapsed().as_millis() as u64;
 
     if let Ok(mut guard) = progress.lock() {
         guard.engine = ScanEngineKind::NtfsMft;
-        guard.files_scanned = records.iter().filter(|r| !r.is_dir).count() as u64;
-        guard.dirs_scanned = records.iter().filter(|r| r.is_dir).count() as u64;
-        guard.bytes_scanned = records
-            .iter()
-            .filter(|r| !r.is_dir)
-            .map(|r| r.size_bytes)
-            .fold(0u64, u64::saturating_add);
+        guard.files_scanned = files_scanned;
+        guard.dirs_scanned = dirs_scanned;
+        guard.bytes_scanned = bytes_scanned;
         guard.elapsed_ms = duration_ms;
         guard.current_path = format!(r"{drive}:\$MFT (building tree)");
     }
@@ -1445,7 +1624,7 @@ mod tests {
         let res_raw = res_b.build();
 
         let res_parsed = parse_raw_mft_record(&res_raw, 100, 512).expect("valid resident record");
-        assert_eq!(res_parsed.name, "hello.txt");
+        assert_eq!(res_parsed.name.as_deref(), Some("hello.txt"));
         assert_eq!(res_parsed.parent_id, NTFS_ROOT_RECORD_ID);
         assert_eq!(res_parsed.size_bytes, 42);
         assert_eq!(res_parsed.allocated_bytes, 42);
@@ -1460,7 +1639,7 @@ mod tests {
         let nr_raw = nr_b.build();
 
         let nr_parsed = parse_raw_mft_record(&nr_raw, 101, 512).expect("valid non-resident");
-        assert_eq!(nr_parsed.name, "movie.mkv");
+        assert_eq!(nr_parsed.name.as_deref(), Some("movie.mkv"));
         assert_eq!(nr_parsed.size_bytes, 5 * 1024 * 1024);
         assert_eq!(nr_parsed.allocated_bytes, 8 * 1024 * 1024);
 
@@ -1533,7 +1712,7 @@ mod tests {
         let raw = b.build();
 
         let parsed = parse_raw_mft_record(&raw, 40, 512).expect("valid dir record");
-        assert_eq!(parsed.name, "Program Files");
+        assert_eq!(parsed.name.as_deref(), Some("Program Files"));
         assert!(parsed.is_dir);
 
         // Also test reverse order: Win32 first, DOS second -> Win32 still wins
@@ -1543,7 +1722,7 @@ mod tests {
         let raw2 = b2.build();
 
         let parsed2 = parse_raw_mft_record(&raw2, 41, 512).expect("valid file record");
-        assert_eq!(parsed2.name, "Long Document Name.pdf");
+        assert_eq!(parsed2.name.as_deref(), Some("Long Document Name.pdf"));
     }
 
     #[test]
@@ -1579,9 +1758,9 @@ mod tests {
             .collect();
         assert_eq!(bases[0].reparse_tag, 0xA000_000C);
         let finalized = finalize_parsed_records(bases, Vec::new());
-        let names: Vec<&str> = finalized.iter().map(|r| r.name.as_str()).collect();
+        let names: Vec<&str> = finalized.iter().map(|r| &*r.name).collect();
         assert_eq!(names, ["online.docx", "OneDrive", "notepad.exe"]);
-        let wof = finalized.iter().find(|r| r.name == "notepad.exe").unwrap();
+        let wof = finalized.iter().find(|r| &*r.name == "notepad.exe").unwrap();
         assert_eq!(wof.size_bytes, 360_000);
         assert_eq!(wof.allocated_bytes, 163_840);
     }
@@ -1623,7 +1802,7 @@ mod tests {
         let finalized = finalize_parsed_records(bases, Vec::new());
         assert_eq!(finalized.len(), 1);
         assert_eq!(finalized[0].record_id, 204);
-        assert_eq!(finalized[0].name, "normal.bin");
+        assert_eq!(&*finalized[0].name, "normal.bin");
         assert_eq!(finalized[0].size_bytes, 4);
     }
 
@@ -1655,7 +1834,7 @@ mod tests {
         let item = &finalized[0];
         assert_eq!(item.record_id, 500);
         assert_eq!(item.parent_id, NTFS_ROOT_RECORD_ID);
-        assert_eq!(item.name, "Big Archive Backup.zip");
+        assert_eq!(&*item.name, "Big Archive Backup.zip");
         assert_eq!(item.size_bytes, 60 * 1024 * 1024);
         assert_eq!(item.allocated_bytes, 64 * 1024 * 1024);
         assert_eq!(item.modified_unix, mod_unix);
@@ -1711,7 +1890,7 @@ mod tests {
         raw[60..64].copy_from_slice(&0u32.to_le_bytes());
         // Must terminate cleanly instead of looping or panicking
         let parsed = parse_raw_mft_record(&raw, 300, 512).expect("graceful parse");
-        assert!(parsed.name.is_empty());
+        assert!(parsed.name.is_none());
 
         // Truncated buffer shorter than MFT header returns None cleanly
         assert!(parse_raw_mft_record(b"FILE", 301, 512).is_none());
@@ -1732,5 +1911,32 @@ mod tests {
         assert_eq!(res, Err(MftError::Cancelled));
         #[cfg(not(windows))]
         assert_eq!(res, Err(MftError::NotNtfs));
+    }
+
+    #[test]
+    fn decodes_unicode_names_and_saturates_wof_allocation_with_exact_single_pass_stats() {
+        let mut uni = SyntheticRecordBuilder::new(MFT_FLAG_IN_USE, 0, 0x0088);
+        uni.push_file_name(NTFS_ROOT_RECORD_ID, "SHORT~1.DAT", 2, 0x20);
+        uni.push_file_name(NTFS_ROOT_RECORD_ID, "日本語_レポート.dat", 1, 0x20);
+        uni.push_non_resident_data(0, u64::MAX - 10, 4096, 0, None, &[0x00]);
+        uni.push_named_non_resident_data(WOF_STREAM_NAME, 1024, 512);
+        let mut raw_uni = uni.build();
+        let parsed_uni = parse_raw_mft_record_in_place(&mut raw_uni, 600, 512)
+            .expect("valid unicode record");
+        assert_eq!(parsed_uni.name.as_deref(), Some("日本語_レポート.dat"));
+
+        let mut dir = SyntheticRecordBuilder::new(MFT_FLAG_IN_USE | MFT_FLAG_DIRECTORY, 0, 0x0089);
+        dir.push_file_name(NTFS_ROOT_RECORD_ID, "Docs", 3, 0x10);
+        let mut raw_dir = dir.build();
+        let parsed_dir =
+            parse_raw_mft_record_in_place(&mut raw_dir, 601, 512).expect("valid dir record");
+
+        let (summaries, files, dirs, bytes) =
+            finalize_parsed_records_with_stats(vec![parsed_uni, parsed_dir], Vec::new());
+        assert_eq!(summaries.len(), 2);
+        assert_eq!(files, 1);
+        assert_eq!(dirs, 1);
+        assert_eq!(bytes, 4096);
+        assert_eq!(summaries[0].allocated_bytes, u64::MAX);
     }
 }

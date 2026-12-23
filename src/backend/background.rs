@@ -1,6 +1,7 @@
 //! Background execution helpers: Windows auto-start registry integration and single-instance GUI guard.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Win32 class name of the hidden system tray message window (`src/ui/status_tray.rs`).
 #[allow(
@@ -15,6 +16,32 @@ pub const MAIN_WINDOW_TITLE: &str = "Lumina Pro";
 /// Custom `WM_APP + 5` message posted to `LuminaProStatusTray` when a secondary GUI launch
 /// requests restoring and focusing the already-running instance.
 pub const WM_TRAY_ACTIVATE_MAIN: u32 = 0x8000 + 5;
+
+/// Custom `WM_APP + 8` message posted to `LuminaProStatusTray` by a newly elevated instance
+/// (`--elevated-relaunch`) as a safety net to ensure the exiting non-elevated instance quits
+/// cleanly instead of hiding to the tray.
+pub const WM_TRAY_QUIT_FOR_RELAUNCH: u32 = 0x8000 + 8;
+
+/// Process-wide signal set immediately after an elevated relaunch (`ShellExecuteExW("runas")`)
+/// succeeds, ensuring `BrightnessApp` bypasses `run_in_background` / close-to-tray interception
+/// and exits cleanly on the same frame.
+static RELAUNCH_EXIT_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// Marks this process as exiting for an elevated Administrator relaunch and immediately releases
+/// the primary GUI single-instance mutex so the newly spawned elevated process can claim it
+/// without waiting for UI/GPU teardown.
+///
+/// MUST only be called after the elevated child process has actually been launched (never when
+/// the user cancels UAC).
+pub fn request_relaunch_exit() {
+    RELAUNCH_EXIT_REQUESTED.store(true, Ordering::Release);
+    let _ = release_gui_instance_for_relaunch();
+}
+
+/// Returns `true` once [`request_relaunch_exit`] has been triggered in this process.
+pub fn is_relaunch_exit_requested() -> bool {
+    RELAUNCH_EXIT_REQUESTED.load(Ordering::Acquire)
+}
 
 const WIN32_WS_CHILD: u32 = 0x4000_0000;
 const WIN32_WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000;
@@ -47,14 +74,20 @@ pub enum ExistingInstanceAction {
     /// Foreground launch could not locate any tray or main window for the other holder;
     /// retry once and fall back to opening the GUI so the user is never locked out.
     RetryThenFallbackLaunch,
+    /// An explicit `--elevated-relaunch` timed out waiting for the previous instance to exit;
+    /// proceed directly to launching the elevated GUI instead of silently disappearing.
+    LaunchAnyway,
 }
 
 /// Decides how GUI startup should react to [`InstanceLock::AlreadyRunning`].
 pub fn resolve_existing_instance_action(
     activated_existing: bool,
     start_hidden: bool,
+    elevated_relaunch: bool,
 ) -> ExistingInstanceAction {
-    if activated_existing || start_hidden {
+    if elevated_relaunch {
+        ExistingInstanceAction::LaunchAnyway
+    } else if activated_existing || start_hidden {
         ExistingInstanceAction::ExitSilently
     } else {
         ExistingInstanceAction::RetryThenFallbackLaunch
@@ -68,13 +101,23 @@ pub fn encode_tab_wparam(tab: Option<&str>) -> usize {
     };
     if raw.eq_ignore_ascii_case("controls") {
         1
-    } else if raw.eq_ignore_ascii_case("clean") {
+    } else if raw.eq_ignore_ascii_case("clean") || raw.eq_ignore_ascii_case("cleaner") {
         2
     } else if raw.eq_ignore_ascii_case("apps") {
         3
     } else if raw.eq_ignore_ascii_case("optimize") {
         4
-    } else if raw.eq_ignore_ascii_case("analyze") {
+    } else if raw.eq_ignore_ascii_case("analyze")
+        || raw.eq_ignore_ascii_case("explorer")
+        || raw.eq_ignore_ascii_case("wiztree")
+        || raw
+            .split_once(':')
+            .is_some_and(|(prefix, _)| {
+                prefix.eq_ignore_ascii_case("analyze")
+                    || prefix.eq_ignore_ascii_case("explorer")
+                    || prefix.eq_ignore_ascii_case("wiztree")
+            })
+    {
         5
     } else if raw.eq_ignore_ascii_case("status") {
         6
@@ -86,6 +129,15 @@ pub fn encode_tab_wparam(tab: Option<&str>) -> usize {
         9
     } else if raw.eq_ignore_ascii_case("system-cleanup") {
         10
+    } else if raw.eq_ignore_ascii_case("project-purge")
+        || raw.eq_ignore_ascii_case("purge")
+        || raw.eq_ignore_ascii_case("clean:project-purge")
+    {
+        11
+    } else if raw.eq_ignore_ascii_case("startup") || raw.eq_ignore_ascii_case("apps:startup") {
+        12
+    } else if raw.eq_ignore_ascii_case("network:applications") {
+        13
     } else {
         0
     }
@@ -108,6 +160,9 @@ pub fn decode_tab_wparam(code: usize) -> Option<&'static str> {
         8 => Some("network"),
         9 => Some("storage"),
         10 => Some("system-cleanup"),
+        11 => Some("project-purge"),
+        12 => Some("startup"),
+        13 => Some("network:applications"),
         _ => None,
     }
 }
@@ -136,8 +191,8 @@ pub enum InstanceLock {
 
 #[cfg(windows)]
 pub use windows_impl::{
-    acquire_gui_instance, is_auto_start_enabled, set_auto_start, sync_auto_start_args,
-    SingleInstanceGuard,
+    acquire_gui_instance, acquire_gui_instance_for_elevated_relaunch, is_auto_start_enabled,
+    release_gui_instance_for_relaunch, set_auto_start, sync_auto_start_args, SingleInstanceGuard,
 };
 
 #[cfg(not(windows))]
@@ -163,11 +218,23 @@ pub fn acquire_gui_instance(_initial_tab: Option<&str>, _activate_existing: bool
     InstanceLock::Primary(SingleInstanceGuard)
 }
 
+#[cfg(not(windows))]
+pub fn acquire_gui_instance_for_elevated_relaunch() -> InstanceLock {
+    InstanceLock::Primary(SingleInstanceGuard)
+}
+
+#[cfg(not(windows))]
+pub fn release_gui_instance_for_relaunch() -> bool {
+    false
+}
+
 #[cfg(windows)]
 mod windows_impl {
+    use std::ffi::c_void;
     use std::io::ErrorKind;
+    use std::sync::atomic::{AtomicIsize, Ordering};
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use anyhow::{Context as _, Result};
     use windows::core::{HSTRING, PCWSTR};
@@ -185,23 +252,89 @@ mod windows_impl {
 
     use super::{
         encode_tab_wparam, format_auto_start_command, is_candidate_main_window, InstanceLock,
-        TRAY_WINDOW_CLASS_NAME, WM_TRAY_ACTIVATE_MAIN,
+        TRAY_WINDOW_CLASS_NAME, WM_TRAY_ACTIVATE_MAIN, WM_TRAY_QUIT_FOR_RELAUNCH,
     };
 
     const RUN_KEY_PATH: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
     const RUN_VALUE_NAME: &str = "LuminaPro";
     const SINGLE_INSTANCE_MUTEX: &str = r"Local\LuminaPro.SingleInstance.v1";
+    const RELAUNCH_HANDOFF_TIMEOUT: Duration = Duration::from_millis(3500);
+    const RELAUNCH_HANDOFF_POLL: Duration = Duration::from_millis(25);
+
+    /// Owns the live `SINGLE_INSTANCE_MUTEX` handle for the primary GUI process so
+    /// [`release_gui_instance_for_relaunch`] can release it immediately after spawning an
+    /// elevated child, without risking double-close in [`SingleInstanceGuard::drop`].
+    static PRIMARY_MUTEX_HANDLE: AtomicIsize = AtomicIsize::new(0);
 
     /// RAII wrapper over the Windows named mutex representing the primary GUI instance.
-    pub struct SingleInstanceGuard(HANDLE);
+    pub struct SingleInstanceGuard {
+        is_global: bool,
+        local_handle: AtomicIsize,
+    }
+
+    impl SingleInstanceGuard {
+        fn global(handle: HANDLE) -> Self {
+            let prev = PRIMARY_MUTEX_HANDLE.swap(handle.0 as isize, Ordering::AcqRel);
+            if prev != 0 {
+                // SAFETY: `prev` was an owned mutex handle stored by an earlier primary acquisition.
+                let _ = unsafe { CloseHandle(HANDLE(prev as *mut c_void)) };
+            }
+            Self {
+                is_global: true,
+                local_handle: AtomicIsize::new(0),
+            }
+        }
+
+        fn local(handle: HANDLE) -> Self {
+            Self {
+                is_global: false,
+                local_handle: AtomicIsize::new(handle.0 as isize),
+            }
+        }
+
+        /// Releases this guard's underlying mutex handle early. Safe to call multiple times.
+        #[cfg(test)]
+        pub(super) fn release_now(&self) -> bool {
+            if self.is_global {
+                release_gui_instance_for_relaunch()
+            } else {
+                let raw = self.local_handle.swap(0, Ordering::AcqRel);
+                if raw != 0 {
+                    // SAFETY: `raw` is an exclusively owned mutex handle swapped out once.
+                    let _ = unsafe { CloseHandle(HANDLE(raw as *mut c_void)) };
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
 
     impl Drop for SingleInstanceGuard {
         fn drop(&mut self) {
-            if !self.0.is_invalid() {
-                // SAFETY: `self.0` is an exclusively owned mutex handle created by `CreateMutexW`,
-                // closed once when the primary GUI process exits.
-                let _ = unsafe { CloseHandle(self.0) };
+            if self.is_global {
+                let _ = release_gui_instance_for_relaunch();
+            } else {
+                let raw = self.local_handle.swap(0, Ordering::AcqRel);
+                if raw != 0 {
+                    // SAFETY: `raw` is an exclusively owned mutex handle created by `CreateMutexW`,
+                    // closed once when the guard drops.
+                    let _ = unsafe { CloseHandle(HANDLE(raw as *mut c_void)) };
+                }
             }
+        }
+    }
+
+    /// Immediately releases the primary GUI single-instance mutex handle held by this process.
+    /// Safe to call multiple times (at most one `CloseHandle` is ever executed).
+    pub fn release_gui_instance_for_relaunch() -> bool {
+        let raw = PRIMARY_MUTEX_HANDLE.swap(0, Ordering::AcqRel);
+        if raw != 0 {
+            // SAFETY: `raw` was stored by `SingleInstanceGuard::global` and atomically swapped out once.
+            let _ = unsafe { CloseHandle(HANDLE(raw as *mut c_void)) };
+            true
+        } else {
+            false
         }
     }
 
@@ -255,11 +388,37 @@ mod windows_impl {
     /// Acquires the named GUI single-instance mutex. If another GUI instance is already running
     /// and `activate_existing` is `true`, notifies its hidden tray window to restore and focus.
     pub fn acquire_gui_instance(initial_tab: Option<&str>, activate_existing: bool) -> InstanceLock {
-        acquire_named_mutex(SINGLE_INSTANCE_MUTEX, initial_tab, activate_existing)
+        acquire_named_mutex_internal(SINGLE_INSTANCE_MUTEX, true, initial_tab, activate_existing)
     }
 
+    /// Acquires the primary GUI single-instance mutex during an `--elevated-relaunch` handoff.
+    ///
+    /// Unlike [`acquire_gui_instance`], this NEVER focuses the previous non-elevated instance and
+    /// exits. Instead, if the exiting instance still holds the mutex for a few milliseconds, it
+    /// posts [`WM_TRAY_QUIT_FOR_RELAUNCH`] as a safety net and retries in a bounded loop until
+    /// ownership transfers cleanly.
+    pub fn acquire_gui_instance_for_elevated_relaunch() -> InstanceLock {
+        acquire_named_mutex_for_relaunch(
+            SINGLE_INSTANCE_MUTEX,
+            true,
+            RELAUNCH_HANDOFF_TIMEOUT,
+            RELAUNCH_HANDOFF_POLL,
+            true,
+        )
+    }
+
+    #[cfg(test)]
     pub(super) fn acquire_named_mutex(
         mutex_name: &str,
+        initial_tab: Option<&str>,
+        activate_existing: bool,
+    ) -> InstanceLock {
+        acquire_named_mutex_internal(mutex_name, false, initial_tab, activate_existing)
+    }
+
+    fn acquire_named_mutex_internal(
+        mutex_name: &str,
+        is_global: bool,
         initial_tab: Option<&str>,
         activate_existing: bool,
     ) -> InstanceLock {
@@ -267,7 +426,7 @@ mod windows_impl {
         // SAFETY: `wide_name` is a valid NUL-terminated UTF-16 `HSTRING`; returned handle is
         // either wrapped in `SingleInstanceGuard` or closed immediately below.
         let Ok(handle) = (unsafe { CreateMutexW(None, false, &wide_name) }) else {
-            return InstanceLock::Primary(SingleInstanceGuard(HANDLE::default()));
+            return InstanceLock::Primary(SingleInstanceGuard::local(HANDLE::default()));
         };
         // SAFETY: `GetLastError` reads this thread's Win32 error set immediately by `CreateMutexW`.
         let last_err = unsafe { GetLastError() };
@@ -281,7 +440,77 @@ mod windows_impl {
             };
             return InstanceLock::AlreadyRunning { activated_existing };
         }
-        InstanceLock::Primary(SingleInstanceGuard(handle))
+        let guard = if is_global {
+            SingleInstanceGuard::global(handle)
+        } else {
+            SingleInstanceGuard::local(handle)
+        };
+        InstanceLock::Primary(guard)
+    }
+
+    pub(super) fn acquire_named_mutex_for_relaunch(
+        mutex_name: &str,
+        is_global: bool,
+        timeout: Duration,
+        poll_interval: Duration,
+        signal_tray: bool,
+    ) -> InstanceLock {
+        let wide_name = HSTRING::from(mutex_name);
+        let class_name = HSTRING::from(TRAY_WINDOW_CLASS_NAME);
+        let current_pid = std::process::id();
+        let deadline = Instant::now() + timeout;
+        let step = poll_interval.max(Duration::from_millis(5));
+        let mut attempt = 0usize;
+
+        loop {
+            // SAFETY: `wide_name` is a valid NUL-terminated UTF-16 `HSTRING`.
+            let Ok(handle) = (unsafe { CreateMutexW(None, false, &wide_name) }) else {
+                return InstanceLock::Primary(SingleInstanceGuard::local(HANDLE::default()));
+            };
+            // SAFETY: `GetLastError` reads the error set immediately by `CreateMutexW`.
+            let last_err = unsafe { GetLastError() };
+            if last_err != ERROR_ALREADY_EXISTS {
+                let guard = if is_global {
+                    SingleInstanceGuard::global(handle)
+                } else {
+                    SingleInstanceGuard::local(handle)
+                };
+                return InstanceLock::Primary(guard);
+            }
+            // SAFETY: `handle` is a duplicate reference to the existing mutex; close before retrying.
+            let _ = unsafe { CloseHandle(handle) };
+
+            if signal_tray && attempt.is_multiple_of(10) {
+                let _ = try_signal_tray_quit_for_relaunch(&class_name, current_pid);
+            }
+
+            if Instant::now() >= deadline {
+                return InstanceLock::AlreadyRunning {
+                    activated_existing: false,
+                };
+            }
+            attempt = attempt.saturating_add(1);
+            thread::sleep(step);
+        }
+    }
+
+    fn try_signal_tray_quit_for_relaunch(class_name: &HSTRING, current_pid: u32) -> bool {
+        // SAFETY: `class_name` is a valid NUL-terminated UTF-16 `HSTRING`.
+        let Ok(hwnd) = (unsafe { FindWindowW(class_name, PCWSTR::null()) }) else {
+            return false;
+        };
+        if hwnd.0.is_null() {
+            return false;
+        }
+        let mut target_pid = 0u32;
+        // SAFETY: `hwnd` was returned by `FindWindowW` and `target_pid` is a valid out-pointer.
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut target_pid)) };
+        if target_pid == 0 || target_pid == current_pid {
+            return false;
+        }
+        // SAFETY: `hwnd` is another Lumina Pro instance's hidden tray window; posting
+        // `WM_TRAY_QUIT_FOR_RELAUNCH` triggers its clean exit path (bypassing close-to-tray).
+        unsafe { PostMessageW(hwnd, WM_TRAY_QUIT_FOR_RELAUNCH, WPARAM(0), LPARAM(0)) }.is_ok()
     }
 
     struct OtherMainSearch {
@@ -415,6 +644,9 @@ mod tests {
             ("network", 8),
             ("storage", 9),
             ("system-cleanup", 10),
+            ("project-purge", 11),
+            ("startup", 12),
+            ("network:applications", 13),
         ] {
             let code = encode_tab_wparam(Some(name));
             assert_eq!(code, expected_code, "tab {name}");
@@ -424,6 +656,14 @@ mod tests {
                 expected_code
             );
         }
+        // Aliases map to canonical codes.
+        assert_eq!(encode_tab_wparam(Some("cleaner")), 2);
+        assert_eq!(encode_tab_wparam(Some("wiztree")), 5);
+        assert_eq!(encode_tab_wparam(Some(r"analyze:D:\Projects")), 5);
+        assert_eq!(encode_tab_wparam(Some("power")), 7);
+        assert_eq!(encode_tab_wparam(Some("purge")), 11);
+        assert_eq!(encode_tab_wparam(Some("clean:project-purge")), 11);
+        assert_eq!(encode_tab_wparam(Some("apps:startup")), 12);
         assert_eq!(encode_tab_wparam(Some("unknown-tab")), 0);
         assert_eq!(decode_tab_wparam(999), None);
     }
@@ -552,23 +792,102 @@ mod tests {
         ));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn elevated_relaunch_handoff_waits_for_previous_holder_release() {
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let name = format!(r"Local\LuminaPro.TestRelaunchHandoff.{}.{stamp}", std::process::id());
+
+        let first = windows_impl::acquire_named_mutex(&name, None, false);
+        let guard = match first {
+            InstanceLock::Primary(g) => Arc::new(Mutex::new(Some(g))),
+            InstanceLock::AlreadyRunning { .. } => panic!("expected initial mutex acquisition"),
+        };
+
+        let releaser = Arc::clone(&guard);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(75));
+            if let Some(g) = releaser.lock().unwrap().as_ref() {
+                assert!(g.release_now(), "expected first early release to close handle");
+                assert!(!g.release_now(), "second early release must be an idempotent no-op");
+            }
+        });
+
+        let acquired = windows_impl::acquire_named_mutex_for_relaunch(
+            &name,
+            false,
+            Duration::from_secs(2),
+            Duration::from_millis(15),
+            false,
+        );
+        handle.join().unwrap();
+        assert!(
+            matches!(acquired, InstanceLock::Primary(_)),
+            "elevated relaunch should acquire mutex once previous instance releases it"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn elevated_relaunch_handoff_respects_timeout_without_hanging() {
+        use std::time::Duration;
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let name = format!(r"Local\LuminaPro.TestRelaunchTimeout.{}.{stamp}", std::process::id());
+
+        let _holder = windows_impl::acquire_named_mutex(&name, None, false);
+        assert!(matches!(_holder, InstanceLock::Primary(_)));
+
+        let res = windows_impl::acquire_named_mutex_for_relaunch(
+            &name,
+            false,
+            Duration::from_millis(50),
+            Duration::from_millis(10),
+            false,
+        );
+        assert!(matches!(
+            res,
+            InstanceLock::AlreadyRunning {
+                activated_existing: false
+            }
+        ));
+    }
+
     #[test]
     fn existing_instance_policy_exits_when_activated_or_background_and_recovers_otherwise() {
         assert_eq!(
-            resolve_existing_instance_action(true, false),
+            resolve_existing_instance_action(true, false, false),
             ExistingInstanceAction::ExitSilently
         );
         assert_eq!(
-            resolve_existing_instance_action(true, true),
+            resolve_existing_instance_action(true, true, false),
             ExistingInstanceAction::ExitSilently
         );
         assert_eq!(
-            resolve_existing_instance_action(false, true),
+            resolve_existing_instance_action(false, true, false),
             ExistingInstanceAction::ExitSilently
         );
         assert_eq!(
-            resolve_existing_instance_action(false, false),
+            resolve_existing_instance_action(false, false, false),
             ExistingInstanceAction::RetryThenFallbackLaunch
+        );
+        // Elevated relaunch never silently exits into an old non-elevated instance.
+        assert_eq!(
+            resolve_existing_instance_action(false, false, true),
+            ExistingInstanceAction::LaunchAnyway
+        );
+        assert_eq!(
+            resolve_existing_instance_action(true, true, true),
+            ExistingInstanceAction::LaunchAnyway
         );
     }
 }

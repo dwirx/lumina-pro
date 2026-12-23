@@ -1,6 +1,7 @@
 mod backend;
 mod cleaner;
 mod cli;
+mod mcp;
 mod types;
 mod ui;
 
@@ -264,8 +265,41 @@ fn reset_std_handles_to_nul() {
 #[cfg(not(windows))]
 fn detach_console_if_sole_owner() {}
 
+fn run_mcp_tool(flags: &[String]) -> Result<String, String> {
+    let mut argv = Vec::with_capacity(flags.len() + 1);
+    argv.push("lumina-pro".to_string());
+    argv.extend(flags.iter().cloned());
+    let args = CliArgs::try_parse_from(&argv).map_err(|err| err.to_string())?;
+    let mut brightness = LazyBrightness::new();
+    let mut audio = LazyAudio::new();
+    let mut cleaner = RealCleaner;
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    match execute_cli(
+        &args,
+        &mut brightness,
+        &mut audio,
+        &mut cleaner,
+        &mut out,
+        &mut err,
+    ) {
+        Ok(()) => {
+            let mut text = String::from_utf8_lossy(&out).into_owned();
+            if !err.is_empty() {
+                text.push_str(&String::from_utf8_lossy(&err));
+            }
+            Ok(text)
+        }
+        Err(err) => Err(err.to_string()),
+    }
+}
+
 fn run() -> anyhow::Result<()> {
     let args = CliArgs::parse();
+
+    if args.mcp {
+        return crate::mcp::serve(run_mcp_tool);
+    }
 
     if args.has_cli_mode() {
         let mut brightness = LazyBrightness::new();
@@ -283,17 +317,22 @@ fn run() -> anyhow::Result<()> {
         )
     } else {
         detach_console_if_sole_owner();
-        let _instance_guard = match backend::background::acquire_gui_instance(
-            args.tab.as_deref(),
-            !args.background,
-        ) {
+        let start_hidden = args.background && !args.elevated_relaunch;
+        let lock = if args.elevated_relaunch {
+            backend::background::acquire_gui_instance_for_elevated_relaunch()
+        } else {
+            backend::background::acquire_gui_instance(args.tab.as_deref(), !start_hidden)
+        };
+        let _instance_guard = match lock {
             backend::background::InstanceLock::Primary(guard) => Some(guard),
             backend::background::InstanceLock::AlreadyRunning { activated_existing } => {
                 match backend::background::resolve_existing_instance_action(
                     activated_existing,
-                    args.background,
+                    start_hidden,
+                    args.elevated_relaunch,
                 ) {
                     backend::background::ExistingInstanceAction::ExitSilently => return Ok(()),
+                    backend::background::ExistingInstanceAction::LaunchAnyway => None,
                     backend::background::ExistingInstanceAction::RetryThenFallbackLaunch => {
                         std::thread::sleep(std::time::Duration::from_millis(150));
                         match backend::background::acquire_gui_instance(args.tab.as_deref(), true) {
@@ -316,7 +355,7 @@ fn run() -> anyhow::Result<()> {
         };
         ui::run_gui_deferred(ui::GuiLaunchOptions {
             initial_tab: args.tab,
-            start_hidden: args.background,
+            start_hidden,
         })
     }
 }

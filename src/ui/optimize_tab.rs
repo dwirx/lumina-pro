@@ -67,6 +67,7 @@ pub struct OptimizeTab {
     pending_request: Option<OptimizeRequest>,
     results: Vec<DetailedOperationResult>,
     error: Option<String>,
+    notice: Option<String>,
 }
 
 impl OptimizeTab {
@@ -113,6 +114,7 @@ impl OptimizeTab {
         self.retrim = false;
         self.check_image = false;
         self.error = None;
+        self.notice = None;
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
         if let Err(error) = thread::Builder::new()
@@ -166,6 +168,7 @@ impl OptimizeTab {
             self.error = Some(format!("Could not start Optimize. {error}"));
         } else {
             self.error = None;
+            self.notice = None;
             self.results.clear();
             self.worker = Some(rx);
             self.run = Some(Run {
@@ -692,6 +695,9 @@ impl OptimizeTab {
         if let Some(error) = &self.error {
             ui.add_space(4.0);
             ui.colored_label(theme::STATUS_ERR, error);
+        } else if let Some(notice) = &self.notice {
+            ui.add_space(4.0);
+            ui.colored_label(theme::TEXT_SECONDARY, notice);
         }
 
         ScrollArea::vertical()
@@ -1045,8 +1051,15 @@ impl OptimizeTab {
     }
 
     fn elevate(&mut self, ctx: &Context) {
-        match cleaner::relaunch_as_admin_for_tab(Some("optimize")) {
-            Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+        self.error = None;
+        self.notice = None;
+        match super::app::relaunch_as_admin(ctx, Some("optimize")) {
+            Ok(()) => {
+                self.notice = Some("Launching elevated Lumina Pro…".into());
+            }
+            Err(crate::types::CleanerError::Cancelled) => {
+                self.notice = Some("Administrator elevation cancelled.".into());
+            }
             Err(error) => self.error = Some(error.to_string()),
         }
     }

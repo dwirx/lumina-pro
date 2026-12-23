@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use egui::{
     Align, Align2, Color32, Context, CursorIcon, FontId, Frame, Layout, Margin, Pos2, RichText,
-    Rounding, ScrollArea, Sense, Stroke, TextEdit, Ui, Vec2, ViewportCommand,
+    Rounding, ScrollArea, Sense, Stroke, TextEdit, Ui, Vec2,
 };
 
 use crate::cleaner;
@@ -242,6 +242,8 @@ pub struct CleanerTab {
     cached_volume_estimates: (BTreeMap<String, u64>, u64),
     cached_tier_key: (u64, usize, CleanupScope),
     cached_tier_totals: SafetyTierTotals,
+    cached_one_click_key: (u64, usize, bool, bool, bool),
+    cached_one_click_estimate: (u64, usize, u64, u64),
 
     // WizTree Pro Analyzer
     pending_initial_scan: Option<PathBuf>,
@@ -306,6 +308,8 @@ impl CleanerTab {
             cached_volume_estimates: (BTreeMap::new(), 0),
             cached_tier_key: (0, 0, CleanupScope::All),
             cached_tier_totals: SafetyTierTotals::default(),
+            cached_one_click_key: (0, 0, false, false, false),
+            cached_one_click_estimate: (0, 0, 0, 0),
             pending_initial_scan: None,
             choosing_drive: true,
             chosen_root: None,
@@ -328,6 +332,27 @@ impl CleanerTab {
 
     pub(crate) fn open_system_cleanup(&mut self) {
         self.system_cleanup_open = true;
+        self.project_purge_open = false;
+    }
+
+    pub(crate) fn open_project_purge(&mut self) {
+        self.project_purge_open = true;
+        self.system_cleanup_open = false;
+    }
+
+    pub(crate) fn active_relaunch_tab(&self) -> String {
+        match self.sub_view {
+            CleanerSubView::JunkCleaner if self.system_cleanup_open => "system-cleanup".to_owned(),
+            CleanerSubView::JunkCleaner if self.project_purge_open => "project-purge".to_owned(),
+            CleanerSubView::JunkCleaner => "clean".to_owned(),
+            CleanerSubView::DiskExplorer => {
+                if self.choosing_drive {
+                    "analyze".to_owned()
+                } else {
+                    format!("analyze:{}", self.wiztree.target_root().display())
+                }
+            }
+        }
     }
 
     pub(super) fn apply_space_settings(&mut self, settings: &str) {
@@ -409,7 +434,9 @@ impl CleanerTab {
             self.start_drive_refresh(ctx);
         }
         match self.sub_view {
-            CleanerSubView::JunkCleaner if !self.clean_opened && !self.system_cleanup_open => {
+            CleanerSubView::JunkCleaner
+                if !self.clean_opened && !self.system_cleanup_open && !self.project_purge_open =>
+            {
                 self.clean_opened = true;
                 self.start_junk_scan(ctx);
                 self.start_advisory_scan(ctx);
@@ -476,10 +503,13 @@ impl CleanerTab {
     }
 
     fn start_junk_scan_internal(&mut self, ctx: &Context, purpose: ScanPurpose) {
-        if self.system_cleanup.busy() {
+        if self.clean_job.is_some() || self.system_cleanup.busy() {
             return;
         }
         if let Some(prev) = self.junk_scan_job.take() {
+            prev.cancel.store(true, Ordering::Relaxed);
+        }
+        if let Some(prev) = self.item_inspect_job.take() {
             prev.cancel.store(true, Ordering::Relaxed);
         }
         self.confirming_clean = false;
@@ -520,6 +550,11 @@ impl CleanerTab {
     ) -> Option<CleanerFeedback> {
         if self.clean_job.is_some() || self.system_cleanup.busy() || selected_ids.is_empty() {
             return None;
+        }
+        if !dry_run {
+            if let Some(prev) = self.item_inspect_job.take() {
+                prev.cancel.store(true, Ordering::Relaxed);
+            }
         }
         self.confirming_clean = false;
         self.confirm_single_clean_id = None;
@@ -580,6 +615,11 @@ impl CleanerTab {
         }
         if let Some(prev) = self.junk_scan_job.take() {
             prev.cancel.store(true, Ordering::Relaxed);
+        }
+        if !dry_run {
+            if let Some(prev) = self.item_inspect_job.take() {
+                prev.cancel.store(true, Ordering::Relaxed);
+            }
         }
         self.confirming_clean = false;
         self.confirm_single_clean_id = None;
@@ -654,18 +694,11 @@ impl CleanerTab {
     }
 
     fn trigger_relaunch_as_admin(&self, ctx: &Context) -> CleanerFeedback {
-        let tab = match self.sub_view {
-            CleanerSubView::JunkCleaner if self.system_cleanup_open => "system-cleanup",
-            CleanerSubView::JunkCleaner => "cleaner",
-            CleanerSubView::DiskExplorer => "wiztree",
-        };
-        match cleaner::relaunch_as_admin_for_tab(Some(tab)) {
-            Ok(()) => {
-                ctx.send_viewport_cmd(ViewportCommand::Close);
-                CleanerFeedback::Success("Launching elevated Lumina Pro...".to_owned())
-            }
+        let tab = self.active_relaunch_tab();
+        match crate::ui::app::relaunch_as_admin(ctx, Some(&tab)) {
+            Ok(()) => CleanerFeedback::Success("Launching elevated Lumina Pro...".to_owned()),
             Err(CleanerError::Cancelled) => {
-                CleanerFeedback::Info("Administrator elevation cancelled".to_owned())
+                CleanerFeedback::Info("Administrator elevation cancelled.".to_owned())
             }
             Err(err) => CleanerFeedback::Error(format!("Admin elevation failed: {err}")),
         }
@@ -862,6 +895,48 @@ impl CleanerTab {
         }
     }
 
+    fn ensure_one_click_cache(&mut self) -> (u64, usize, u64, u64) {
+        let key = (
+            self.categories_generation,
+            self.categories.len(),
+            self.one_click_include_moderate,
+            self.one_click_include_recycle_bin,
+            self.is_elevated,
+        );
+        if self.cached_one_click_key != key {
+            let ids: HashSet<String> = cleaner::recommended_one_click_ids(
+                &self.categories,
+                self.one_click_include_moderate,
+                self.one_click_include_recycle_bin,
+                self.is_elevated,
+            )
+            .into_iter()
+            .collect();
+            let mut bytes = 0u64;
+            let mut count = 0usize;
+            let mut moderate_bytes = 0u64;
+            let mut recycle_bytes = 0u64;
+            for cat in &self.categories {
+                if cat.scan_note.is_none() && (!cat.requires_admin_hint || self.is_elevated) {
+                    if cat.safety_tier() == CleanSafetyTier::Moderate {
+                        moderate_bytes = moderate_bytes.saturating_add(cat.size_bytes);
+                    }
+                    if cat.is_recycle_bin {
+                        recycle_bytes = recycle_bytes.saturating_add(cat.size_bytes);
+                    }
+                }
+                if ids.contains(&cat.id) {
+                    bytes = bytes.saturating_add(cat.size_bytes);
+                    count += 1;
+                }
+            }
+            self.cached_one_click_estimate = (bytes, count, moderate_bytes, recycle_bytes);
+            self.cached_one_click_key = key;
+        }
+        self.cached_one_click_estimate
+    }
+
+    #[cfg(test)]
     fn one_click_estimated_bytes(&self) -> (u64, usize) {
         let ids: HashSet<String> = cleaner::recommended_one_click_ids(
             &self.categories,
@@ -1102,6 +1177,8 @@ impl CleanerTab {
                                 self.last_scan_ms = Some(scan.duration_ms);
                                 self.categories = cats;
                                 self.category_details = scan.details;
+                                self.inspected_items.clear();
+                                self.inspect_filter_cache.clear();
                                 self.categories_generation =
                                     self.categories_generation.wrapping_add(1);
                                 self.selection_generation =
@@ -1157,6 +1234,8 @@ impl CleanerTab {
                         })
                     });
                     if !was_dry_run {
+                        self.inspected_items.clear();
+                        self.inspect_filter_cache.clear();
                         self.start_drive_refresh(ctx);
                         self.start_junk_scan_internal(ctx, ScanPurpose::AfterClean);
                     }
@@ -1197,6 +1276,8 @@ impl CleanerTab {
                                     .map(|s| s.to_string_lossy().into_owned())
                                     .unwrap_or_else(|| path.display().to_string())
                             )));
+                            self.inspected_items.clear();
+                            self.inspect_filter_cache.clear();
                             self.start_drive_refresh(ctx);
                             self.start_junk_scan_internal(ctx, ScanPurpose::AfterClean);
                         }
@@ -2026,7 +2107,7 @@ impl CleanerTab {
                     let empty = self
                         .categories
                         .iter()
-                        .filter(|cat| !has_targets(cat))
+                        .filter(|cat| self.cleanup_scope.includes(&cat.id) && !has_targets(cat))
                         .count();
                     ui.checkbox(&mut self.hide_empty, format!("Hide empty ({empty})"));
                     let any_expanded = !self.expanded_categories.is_empty();
@@ -2092,10 +2173,18 @@ impl CleanerTab {
         });
     }
 
-    fn render_storage_summary(&mut self, ui: &mut Ui) {
+    fn render_storage_summary(
+        &mut self,
+        ui: &mut Ui,
+        ctx: &Context,
+        busy: bool,
+    ) -> Option<CleanerFeedback> {
         self.ensure_volume_cache();
         let root = self.system_volume.as_deref().unwrap_or(r"C:\");
-        let drive = self.drives.iter().find(|drive| drive.root.eq_ignore_ascii_case(root));
+        let drive = self
+            .drives
+            .iter()
+            .find(|drive| drive.root.eq_ignore_ascii_case(root));
         let selected = self
             .selected_ids
             .iter()
@@ -2104,46 +2193,108 @@ impl CleanerTab {
         let unassigned = *unassigned;
         let title = root.trim_end_matches('\\');
         let mut open_system = false;
-        Frame::none().fill(theme::SURFACE_ALT).rounding(7.0)
-            .inner_margin(Margin::symmetric(8.0, 4.0)).show(ui, |ui| {
+        let mut elevate_clicked = false;
+        let protected_bytes: u64 = self
+            .categories
+            .iter()
+            .filter(|cat| cat.requires_admin_hint)
+            .fold(0u64, |acc, cat| acc.saturating_add(cat.size_bytes));
+        Frame::none()
+            .fill(theme::SURFACE_ALT)
+            .rounding(7.0)
+            .inner_margin(Margin::symmetric(8.0, 4.0))
+            .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.strong(format!("{title} storage"));
                     if let Some(drive) = drive {
-                        ui.label(format!("{} free of {}", format_bytes(drive.free_bytes), format_bytes(drive.total_bytes)));
+                        ui.label(format!(
+                            "{} free of {}",
+                            format_bytes(drive.free_bytes),
+                            format_bytes(drive.total_bytes)
+                        ));
                     }
                     if self.has_scanned_once {
-                        let bytes = estimates.get(root).copied().unwrap_or(0);
-                        ui.colored_label(theme::CLEANER_ACCENT_LIGHT, format!("{} {} on {title}", format_bytes(bytes), if selected { "selected" } else { "found" }))
-                            .on_hover_text("Estimated logical size. Categories can overlap. Free space gained depends on the files and Windows storage.");
+                        let bytes = estimates
+                            .iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case(root))
+                            .map(|(_, v)| *v)
+                            .unwrap_or(0);
+                        ui.colored_label(
+                            theme::CLEANER_ACCENT_LIGHT,
+                            format!(
+                                "{} {} on {title}",
+                                format_bytes(bytes),
+                                if selected { "selected" } else { "found" }
+                            ),
+                        )
+                        .on_hover_text(
+                            "Estimated logical size. Categories can overlap. Free space gained depends on the files and Windows storage.",
+                        );
                         ui.menu_button("By drive", |ui| {
-                            ui.strong(if selected { "Selected estimates" } else { "Scan estimates" });
+                            ui.strong(if selected {
+                                "Selected estimates"
+                            } else {
+                                "Scan estimates"
+                            });
                             for (root, bytes) in estimates {
                                 ui.label(format!("{root} · {}", format_bytes(*bytes)));
                             }
                             if unassigned > 0 {
-                                ui.label(format!("Drive not determined · {}", format_bytes(unassigned)))
-                                    .on_hover_text("Includes the all-drive Recycle Bin and Windows-managed caches without a known drive.");
+                                ui.label(format!(
+                                    "Drive not determined · {}",
+                                    format_bytes(unassigned)
+                                ))
+                                .on_hover_text(
+                                    "Includes the all-drive Recycle Bin and Windows-managed caches without a known drive.",
+                                );
                             }
                             if estimates.is_empty() && unassigned == 0 {
                                 ui.weak("No estimated bytes");
                             }
                         });
                     }
-                    open_system = ui.button("System Cleanup").clicked();
+                    if ui
+                        .add_enabled(
+                            self.clean_job.is_none()
+                                && !self.confirming_clean
+                                && self.confirm_single_clean_id.is_none(),
+                            egui::Button::new("System Cleanup"),
+                        )
+                        .clicked()
+                    {
+                        open_system = true;
+                    }
                     if self.is_elevated {
-                        ui.small("Administrator active");
+                        ui.colored_label(theme::CLEANER_ACCENT_LIGHT, "Admin active");
+                    } else if ui
+                        .add_enabled(!busy, egui::Button::new("Run as Admin"))
+                        .on_hover_text(format!(
+                            "Relaunch elevated to inspect and clean protected Windows categories ({} detected).",
+                            format_bytes(protected_bytes)
+                        ))
+                        .clicked()
+                    {
+                        elevate_clicked = true;
                     }
                 });
                 if let Some(drive) = drive.filter(|drive| drive.total_bytes > 0) {
-                    let used = (1.0 - drive.free_bytes as f32 / drive.total_bytes as f32).clamp(0.0, 1.0);
-                    ui.add(egui::ProgressBar::new(used).desired_height(4.0)
-                        .fill(theme::drive_usage_color(used * 100.0)))
-                        .on_hover_text(format!("{:.0}% used on {title}", used * 100.0));
+                    let used =
+                        (1.0 - drive.free_bytes as f32 / drive.total_bytes as f32).clamp(0.0, 1.0);
+                    ui.add(
+                        egui::ProgressBar::new(used)
+                            .desired_height(4.0)
+                            .fill(theme::drive_usage_color(used * 100.0)),
+                    )
+                    .on_hover_text(format!("{:.0}% used on {title}", used * 100.0));
                 }
             });
         if open_system {
             self.system_cleanup_open = true;
         }
+        if elevate_clicked {
+            return Some(self.trigger_relaunch_as_admin(ctx));
+        }
+        None
     }
 
     fn render_one_click_bar(
@@ -2154,11 +2305,12 @@ impl CleanerTab {
     ) -> Option<CleanerFeedback> {
         self.ensure_tier_cache();
         let totals = self.cached_tier_totals;
-        let (one_click_bytes, one_click_count) = if self.has_scanned_once {
-            self.one_click_estimated_bytes()
-        } else {
-            (0, 0)
-        };
+        let (one_click_bytes, one_click_count, one_click_moderate_bytes, one_click_recycle_bytes) =
+            if self.has_scanned_once {
+                self.ensure_one_click_cache()
+            } else {
+                (0, 0, 0, 0)
+            };
         let mut feedback = None;
 
         Frame::none()
@@ -2210,7 +2362,7 @@ impl CleanerTab {
                                 &mut self.one_click_include_moderate,
                                 format!(
                                     "Include Moderate ({})",
-                                    format_bytes(totals.moderate_bytes)
+                                    format_bytes(one_click_moderate_bytes)
                                 ),
                             ),
                         )
@@ -2221,7 +2373,7 @@ impl CleanerTab {
                                 &mut self.one_click_include_recycle_bin,
                                 format!(
                                     "Include Recycle Bin ({})",
-                                    format_bytes(totals.recycle_bin_bytes)
+                                    format_bytes(one_click_recycle_bytes)
                                 ),
                             ),
                         )
@@ -2353,15 +2505,22 @@ impl CleanerTab {
                                 .strong()
                                 .color(theme::CLEANER_ACCENT_LIGHT),
                         );
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(&metric_line)
-                                    .size(11.0)
-                                    .color(theme::TEXT_SECONDARY),
-                            )
-                            .truncate(),
-                        )
-                        .on_hover_text(&metric_line);
+                        let detail_w = (ui.available_width() - 118.0).max(48.0);
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(detail_w, 22.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&metric_line)
+                                            .size(11.0)
+                                            .color(theme::TEXT_SECONDARY),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(&metric_line);
+                            },
+                        );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if theme::action_button(
                                 ui,
@@ -2435,15 +2594,22 @@ impl CleanerTab {
                                 .strong()
                                 .color(theme::AUDIO_ACCENT_LIGHT),
                         );
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(&detail)
-                                    .size(11.0)
-                                    .color(theme::TEXT_SECONDARY),
-                            )
-                            .truncate(),
-                        )
-                        .on_hover_text(&detail);
+                        let detail_w = (ui.available_width() - 78.0).max(48.0);
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(detail_w, 20.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&detail)
+                                            .size(11.0)
+                                            .color(theme::TEXT_SECONDARY),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(&detail);
+                            },
+                        );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if theme::action_button(
                                 ui,
@@ -2602,18 +2768,30 @@ impl CleanerTab {
                                         .inner_margin(Margin::symmetric(8.0, 4.0))
                                         .show(ui, |ui| {
                                             ui.horizontal(|ui| {
-                                                ui.label(
-                                                    RichText::new(&cat_rep.name)
-                                                        .size(11.5)
-                                                        .strong()
-                                                        .color(theme::TEXT_PRIMARY),
-                                                );
-                                                theme::draw_pill_badge(
-                                                    ui,
-                                                    cat_rep.status.label(),
-                                                    st_bg,
-                                                    st_bdr,
-                                                    st_fg,
+                                                let left_w =
+                                                    (ui.available_width() - 240.0).max(110.0);
+                                                ui.allocate_ui_with_layout(
+                                                    Vec2::new(left_w, 20.0),
+                                                    Layout::left_to_right(Align::Center),
+                                                    |ui| {
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new(&cat_rep.name)
+                                                                    .size(11.5)
+                                                                    .strong()
+                                                                    .color(theme::TEXT_PRIMARY),
+                                                            )
+                                                            .truncate(),
+                                                        )
+                                                        .on_hover_text(&cat_rep.name);
+                                                        theme::draw_pill_badge(
+                                                            ui,
+                                                            cat_rep.status.label(),
+                                                            st_bg,
+                                                            st_bdr,
+                                                            st_fg,
+                                                        );
+                                                    },
                                                 );
                                                 ui.with_layout(
                                                     Layout::right_to_left(Align::Center),
@@ -2857,71 +3035,85 @@ impl CleanerTab {
                                             "{}\n{}\n\n{}",
                                             hog.name, path_text, hog.guidance
                                         );
-                                        ui.horizontal_wrapped(|ui| {
-                                            ui.label(
-                                                RichText::new(hog.kind.label())
-                                                    .size(9.5)
-                                                    .strong()
-                                                    .color(kind_color),
-                                            );
-                                            ui.label(
-                                                RichText::new("· Read-only")
-                                                    .size(9.5)
-                                                    .color(theme::TEXT_MUTED),
-                                            );
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(&hog.name)
-                                                        .size(11.0)
-                                                        .strong()
-                                                        .color(theme::TEXT_PRIMARY),
-                                                )
-                                                .truncate(),
-                                            )
-                                            .on_hover_text(&tooltip);
+                                        ui.allocate_ui_with_layout(
+                                            Vec2::new(ui.available_width(), 20.0),
+                                            Layout::left_to_right(Align::Center),
+                                            |ui| {
+                                                let left_w =
+                                                    (ui.available_width() - 170.0).max(80.0);
+                                                ui.allocate_ui_with_layout(
+                                                    Vec2::new(left_w, 20.0),
+                                                    Layout::left_to_right(Align::Center),
+                                                    |ui| {
+                                                        ui.label(
+                                                            RichText::new(hog.kind.label())
+                                                                .size(9.5)
+                                                                .strong()
+                                                                .color(kind_color),
+                                                        );
+                                                        ui.label(
+                                                            RichText::new("· Read-only")
+                                                                .size(9.5)
+                                                                .color(theme::TEXT_MUTED),
+                                                        );
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new(&hog.name)
+                                                                    .size(11.0)
+                                                                    .strong()
+                                                                    .color(theme::TEXT_PRIMARY),
+                                                            )
+                                                            .truncate(),
+                                                        )
+                                                        .on_hover_text(&tooltip);
+                                                    },
+                                                );
 
-                                            ui.with_layout(
-                                                Layout::right_to_left(Align::Center),
-                                                |ui| {
-                                                    if theme::action_button(
-                                                        ui,
-                                                        "Open",
-                                                        Vec2::new(40.0, 18.0),
-                                                        ActionStyle::Neutral,
-                                                        true,
-                                                    )
-                                                    .on_hover_text(format!(
-                                                        "Reveal {} in Explorer",
-                                                        path_text
-                                                    ))
-                                                    .clicked()
-                                                    {
-                                                        open_path = Some(hog.path.clone());
-                                                    }
-                                                    if theme::action_button(
-                                                        ui,
-                                                        "Copy",
-                                                        Vec2::new(40.0, 18.0),
-                                                        ActionStyle::Neutral,
-                                                        true,
-                                                    )
-                                                    .on_hover_text(format!(
-                                                        "Copy path: {path_text}"
-                                                    ))
-                                                    .clicked()
-                                                    {
-                                                        copy_path = Some(hog.path.clone());
-                                                    }
-                                                    ui.add_space(4.0);
-                                                    ui.label(
-                                                        RichText::new(format_bytes(hog.size_bytes))
+                                                ui.with_layout(
+                                                    Layout::right_to_left(Align::Center),
+                                                    |ui| {
+                                                        if theme::action_button(
+                                                            ui,
+                                                            "Open",
+                                                            Vec2::new(40.0, 18.0),
+                                                            ActionStyle::Neutral,
+                                                            true,
+                                                        )
+                                                        .on_hover_text(format!(
+                                                            "Reveal {} in Explorer",
+                                                            path_text
+                                                        ))
+                                                        .clicked()
+                                                        {
+                                                            open_path = Some(hog.path.clone());
+                                                        }
+                                                        if theme::action_button(
+                                                            ui,
+                                                            "Copy",
+                                                            Vec2::new(40.0, 18.0),
+                                                            ActionStyle::Neutral,
+                                                            true,
+                                                        )
+                                                        .on_hover_text(format!(
+                                                            "Copy path: {path_text}"
+                                                        ))
+                                                        .clicked()
+                                                        {
+                                                            copy_path = Some(hog.path.clone());
+                                                        }
+                                                        ui.add_space(4.0);
+                                                        ui.label(
+                                                            RichText::new(format_bytes(
+                                                                hog.size_bytes,
+                                                            ))
                                                             .size(11.0)
                                                             .strong()
                                                             .color(theme::TEXT_PRIMARY),
-                                                    );
-                                                },
-                                            );
-                                        });
+                                                        );
+                                                    },
+                                                );
+                                            },
+                                        );
                                         ui.label(
                                             RichText::new(&hog.guidance)
                                                 .size(10.0)
@@ -2977,7 +3169,9 @@ impl CleanerTab {
                     self.render_live_progress_bar(ui);
                 }
                 ui.add_space(3.0);
-                self.render_storage_summary(ui);
+                if let Some(st_fb) = self.render_storage_summary(ui, ctx, busy) {
+                    feedback = Some(st_fb);
+                }
 
                 if !self.categories.is_empty() {
                     ui.add_space(4.0);
@@ -3905,16 +4099,23 @@ impl CleanerTab {
 
                 ui.add_space(7.0);
 
-                let scoped_ids = self.selected_ids_in_scope();
-                let (selected_bytes, selected_count, selected_files) =
-                    selected_totals(&self.categories, &scoped_ids);
-                let hidden = selected_count.saturating_sub(
-                    self.cached_filtered_indices
-                        .iter()
-                        .filter_map(|&idx| self.categories.get(idx))
-                        .filter(|cat| scoped_ids.contains(&cat.id))
-                        .count(),
-                );
+                let (mut selected_bytes, mut selected_count, mut selected_files) = (0u64, 0usize, 0u64);
+                for cat in &self.categories {
+                    if self.cleanup_scope.includes(&cat.id) && self.selected_ids.contains(&cat.id) {
+                        selected_bytes = selected_bytes.saturating_add(cat.size_bytes);
+                        selected_count += 1;
+                        selected_files = selected_files.saturating_add(cat.file_count);
+                    }
+                }
+                let visible_selected = self
+                    .cached_filtered_indices
+                    .iter()
+                    .filter_map(|&idx| self.categories.get(idx))
+                    .filter(|cat| {
+                        self.cleanup_scope.includes(&cat.id) && self.selected_ids.contains(&cat.id)
+                    })
+                    .count();
+                let hidden = selected_count.saturating_sub(visible_selected);
                 ui.separator();
                 ui.horizontal(|ui| {
                     let confirming = self.confirming_clean && !busy;
@@ -3978,6 +4179,12 @@ impl Drop for CleanerTab {
             job.cancel.store(true, Ordering::Relaxed);
         }
         if let Some(job) = &self.clean_job {
+            job.cancel.store(true, Ordering::Relaxed);
+        }
+        if let Some(job) = &self.item_inspect_job {
+            job.cancel.store(true, Ordering::Relaxed);
+        }
+        if let Some(job) = &self.advisory_job {
             job.cancel.store(true, Ordering::Relaxed);
         }
         self.wiztree.cancel_scan();
@@ -4149,7 +4356,10 @@ fn preserve_selection_after_rescan(
 ) -> HashSet<String> {
     let mut kept = HashSet::new();
     for cat in categories {
-        if previous.contains(&cat.id) && (cat.size_bytes > 0 || cat.file_count > 0) {
+        if previous.contains(&cat.id)
+            && cat.scan_note.is_none()
+            && (cat.size_bytes > 0 || cat.file_count > 0)
+        {
             kept.insert(cat.id.clone());
         }
     }
@@ -4234,6 +4444,7 @@ fn recommended_auto_clean_selection(categories: &[CleanCategory]) -> HashSet<Str
         .collect()
 }
 
+#[cfg(test)]
 fn selected_totals(
     categories: &[CleanCategory],
     selected_ids: &HashSet<String>,
@@ -5373,5 +5584,57 @@ mod tests {
                 "missing inspected item row at {width}"
             );
         }
+    }
+
+    #[test]
+    fn active_relaunch_tab_and_open_project_purge_preserve_exact_subview() {
+        let mut tab = CleanerTab::new();
+        assert_eq!(tab.active_relaunch_tab(), "clean");
+
+        tab.open_project_purge();
+        assert!(tab.project_purge_open && !tab.system_cleanup_open);
+        assert_eq!(tab.active_relaunch_tab(), "project-purge");
+
+        tab.open_system_cleanup();
+        assert!(tab.system_cleanup_open && !tab.project_purge_open);
+        assert_eq!(tab.active_relaunch_tab(), "system-cleanup");
+
+        tab.set_view(CleanerSubView::DiskExplorer);
+        assert_eq!(tab.active_relaunch_tab(), "analyze");
+        tab.choosing_drive = false;
+        tab.wiztree.set_default_target(PathBuf::from(r"D:\Work"));
+        assert_eq!(tab.active_relaunch_tab(), r"analyze:D:\Work");
+    }
+
+    #[test]
+    fn preserve_selection_drops_unavailable_categories_with_scan_note() {
+        let mut unavailable = sample_cat("win-temp", CleanGroup::WindowsSystem, 1024, 2, true);
+        unavailable.scan_note = Some("Requires Administrator privileges to inspect.".into());
+        let ok = sample_cat("browser-cache", CleanGroup::BrowsersApps, 2048, 4, false);
+        let prev: HashSet<String> = ["win-temp".into(), "browser-cache".into()]
+            .into_iter()
+            .collect();
+        let kept = preserve_selection_after_rescan(&prev, &[unavailable, ok]);
+        assert_eq!(kept.len(), 1);
+        assert!(kept.contains("browser-cache"));
+    }
+
+    #[test]
+    fn cached_one_click_estimate_tracks_unscoped_moderate_and_recycle_totals() {
+        let mut tab = CleanerTab::new();
+        tab.has_scanned_once = true;
+        tab.is_elevated = true;
+        let safe = sample_cat("browser-cache", CleanGroup::BrowsersApps, 1_000, 2, false);
+        let moderate = sample_cat("dev-cargo", CleanGroup::GpuDev, 5_000, 10, true);
+        let mut bin = sample_cat("recycle-bin", CleanGroup::WindowsSystem, 2_000, 3, true);
+        bin.is_recycle_bin = true;
+        tab.categories = vec![safe, moderate, bin];
+        tab.categories_generation = 1;
+
+        assert_eq!(tab.ensure_one_click_cache(), (1_000, 1, 5_000, 2_000));
+        tab.one_click_include_moderate = true;
+        assert_eq!(tab.ensure_one_click_cache(), (6_000, 2, 5_000, 2_000));
+        tab.one_click_include_recycle_bin = true;
+        assert_eq!(tab.ensure_one_click_cache(), (8_000, 3, 5_000, 2_000));
     }
 }

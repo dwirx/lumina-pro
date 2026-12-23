@@ -146,17 +146,26 @@ fn parse_quantity(s: &str) -> Result<Quantity, ParseError> {
     }
 }
 
-/// Glob with `*` and `?` (both already lowercase).
+/// Glob with `*` and `?` (both already lowercase). Zero heap allocations.
 pub fn glob_match(pat: &str, text: &str) -> bool {
-    let p: Vec<char> = pat.chars().collect();
-    let t: Vec<char> = text.chars().collect();
+    if pat.is_ascii() && text.is_ascii() {
+        return glob_match_bytes(pat.as_bytes(), text.as_bytes());
+    }
+    glob_match_unicode(pat, text)
+}
+
+fn glob_match_bytes(p: &[u8], t: &[u8]) -> bool {
+    // Fast path for the common `*.ext` suffix pattern.
+    if p.len() >= 2 && p[0] == b'*' && !p[1..].contains(&b'*') && !p[1..].contains(&b'?') {
+        return t.ends_with(&p[1..]);
+    }
     let (mut pi, mut ti) = (0usize, 0usize);
     let (mut star, mut mark) = (usize::MAX, 0usize);
     while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+        if pi < p.len() && (p[pi] == b'?' || p[pi] == t[ti]) {
             pi += 1;
             ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
+        } else if pi < p.len() && p[pi] == b'*' {
             star = pi;
             mark = ti;
             pi += 1;
@@ -168,10 +177,47 @@ pub fn glob_match(pat: &str, text: &str) -> bool {
             return false;
         }
     }
-    while pi < p.len() && p[pi] == '*' {
+    while pi < p.len() && p[pi] == b'*' {
         pi += 1;
     }
     pi == p.len()
+}
+
+fn glob_match_unicode(pat: &str, text: &str) -> bool {
+    let mut p_off = 0usize;
+    let mut t_off = 0usize;
+    let mut star: Option<(usize, usize)> = None;
+    let p_bytes = pat.as_bytes();
+    let t_bytes = text.as_bytes();
+    while t_off < t_bytes.len() {
+        let tc = text[t_off..].chars().next().expect("valid utf8");
+        let pc = pat[p_off..].chars().next();
+        if let Some(c) = pc {
+            if c == '?' || c == tc {
+                p_off += c.len_utf8();
+                t_off += tc.len_utf8();
+                continue;
+            }
+            if c == '*' {
+                p_off += 1;
+                star = Some((p_off, t_off));
+                continue;
+            }
+        }
+        if let Some((sp, st)) = star {
+            let skipped = text[st..].chars().next().expect("valid utf8");
+            let next_st = st + skipped.len_utf8();
+            star = Some((sp, next_st));
+            p_off = sp;
+            t_off = next_st;
+        } else {
+            return false;
+        }
+    }
+    while p_off < p_bytes.len() && p_bytes[p_off] == b'*' {
+        p_off += 1;
+    }
+    p_off == p_bytes.len()
 }
 
 /// Per-file facts a query is evaluated against.
@@ -199,6 +245,38 @@ impl Query {
             }
         }
         m
+    }
+
+    fn needs_substr(&self) -> bool {
+        !self.substr.is_empty()
+    }
+
+    fn needs_glob(&self) -> bool {
+        fn has_glob(t: &Term) -> bool {
+            match t {
+                Term::Any(pats) => pats.iter().any(|p| matches!(p, Pattern::Glob(_))),
+                Term::Not(inner) => has_glob(inner),
+                Term::Size(_, _) | Term::Age(_, _) => false,
+            }
+        }
+        self.terms.iter().any(has_glob)
+    }
+}
+
+/// Writes `s` lowercased into `out` without heap allocation for ASCII names.
+fn push_lower(out: &mut String, s: &str) {
+    out.clear();
+    if s.is_ascii() {
+        out.reserve(s.len());
+        for b in s.bytes() {
+            out.push(b.to_ascii_lowercase() as char);
+        }
+    } else {
+        for c in s.chars() {
+            for lc in c.to_lowercase() {
+                out.push(lc);
+            }
+        }
     }
 }
 
@@ -247,13 +325,15 @@ impl Selection {
     pub fn from_nodes(tree: &SpaceTree, nodes: &[NodeId]) -> Selection {
         let mut marked = vec![false; tree.len()];
         for n in nodes {
-            marked[*n as usize] = true;
+            if tree.contains(*n) {
+                marked[*n as usize] = true;
+            }
         }
         finish_selection(tree, marked)
     }
 }
 
-fn finish_selection(tree: &SpaceTree, marked: Vec<bool>) -> Selection {
+pub(crate) fn finish_selection(tree: &SpaceTree, marked: Vec<bool>) -> Selection {
     let n = tree.len();
     let mut inside = marked.clone();
     // Parents always have smaller ids than their children.
@@ -294,29 +374,48 @@ fn finish_selection(tree: &SpaceTree, marked: Vec<bool>) -> Selection {
 /// Evaluates `query` over every file of `tree`. Folders whose files all match collapse to one item.
 pub fn select(tree: &SpaceTree, query: &Query, mode: SizeMode, now: u64) -> Selection {
     let n = tree.len();
-    let mut masks = vec![0u64; n];
+    let live = tree.has_removed().then(|| tree.live_mask());
+    let is_live = |i: usize| live.as_ref().is_none_or(|m| m[i]);
+
+    let needs_substr = query.needs_substr();
+    let needs_glob = query.needs_glob();
+    let mut masks = if needs_substr {
+        vec![0u64; n]
+    } else {
+        Vec::new()
+    };
     let mut matched_files = vec![0u64; n];
     let mut file_match = vec![false; n];
     let mut lower = String::new();
-    for i in 0..n {
-        let node = &tree.nodes()[i];
-        lower.clear();
-        lower.push_str(&node.name.to_lowercase());
-        let parent_mask = if i == ROOT as usize {
-            0
-        } else {
-            masks[node.parent as usize]
-        };
-        masks[i] = parent_mask
-            | if i == ROOT as usize {
+    let nodes = tree.nodes();
+
+    for (i, node) in nodes.iter().enumerate() {
+        if !is_live(i) {
+            continue;
+        }
+        let mut lowered = false;
+        if needs_substr {
+            let parent_mask = if i == ROOT as usize {
                 0
             } else {
+                masks[node.parent as usize]
+            };
+            let self_mask = if i == ROOT as usize {
+                0
+            } else {
+                push_lower(&mut lower, &node.name);
+                lowered = true;
                 query.substr_bits(&lower)
             };
+            masks[i] = parent_mask | self_mask;
+        }
         if !node.is_dir {
+            if needs_glob && !lowered {
+                push_lower(&mut lower, &node.name);
+            }
             let facts = FileFacts {
-                name_lower: &lower,
-                substr_mask: masks[i],
+                name_lower: if needs_glob { &lower } else { "" },
+                substr_mask: if needs_substr { masks[i] } else { 0 },
                 bytes: node.bytes(mode),
                 age: (node.modified > 0).then(|| now.saturating_sub(node.modified)),
             };
@@ -327,12 +426,18 @@ pub fn select(tree: &SpaceTree, query: &Query, mode: SizeMode, now: u64) -> Sele
         }
     }
     for i in (1..n).rev() {
-        let p = tree.nodes()[i].parent as usize;
+        if !is_live(i) {
+            continue;
+        }
+        let p = nodes[i].parent as usize;
         matched_files[p] += matched_files[i];
     }
     let mut marked = file_match;
     for i in 1..n {
-        let node = &tree.nodes()[i];
+        if !is_live(i) {
+            continue;
+        }
+        let node = &nodes[i];
         if node.is_dir && node.files > 0 && matched_files[i] == node.files {
             marked[i] = true;
         }
@@ -448,5 +553,16 @@ mod tests {
         assert_eq!(s.items, vec![games]);
         assert_eq!(s.bytes_logical, 960);
         assert!(s.inside[big as usize]);
+    }
+
+    #[test]
+    fn removed_nodes_never_match_filter_or_from_nodes() {
+        let mut t = sample();
+        let big = t.find_rel("Games/Steam/big.pak").unwrap();
+        assert!(t.remove(big));
+        let s = select(&t, &parse(">500B").unwrap(), SizeMode::Logical, 1_000_000_000);
+        assert!(s.items.is_empty(), "removed big.pak must not match");
+        let s2 = Selection::from_nodes(&t, &[big]);
+        assert!(s2.items.is_empty(), "from_nodes must ignore removed ids");
     }
 }

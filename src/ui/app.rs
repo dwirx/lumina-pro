@@ -20,6 +20,19 @@ use crate::ui::theme::{self, SliderTone};
 use crate::ui::{apps_tab::AppsTab, optimize_tab::OptimizeTab, status_tab::StatusTab};
 use super::storage_tab::{Navigate as StorageNavigate, StorageTab};
 
+/// Relaunches Lumina Pro with Windows Administrator elevation on `target_tab`, immediately
+/// releasing the single-instance lock and signaling a clean non-tray-intercepted exit ONLY
+/// when elevation succeeds (leaving the app open and unaffected on UAC cancel or error).
+pub(crate) fn relaunch_as_admin(
+    ctx: &Context,
+    target_tab: Option<&str>,
+) -> Result<(), crate::types::CleanerError> {
+    crate::cleaner::relaunch_as_admin_for_tab(target_tab)?;
+    ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
+    ctx.request_repaint_of(egui::ViewportId::ROOT);
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Constants & Presets
 // ---------------------------------------------------------------------------
@@ -606,7 +619,7 @@ impl BrightnessApp {
             .or(Some(&preferences.start_page));
         let (active_tab, initial_sub_view, initial_scan_path) = parse_initial_tab(chosen_tab);
         let mut apps_tab = AppsTab::default();
-        if chosen_tab.is_some_and(|s| s.trim().eq_ignore_ascii_case("startup")) {
+        if chosen_tab.is_some_and(is_startup_tab) {
             apps_tab.open_startup();
         }
         let mut cleaner_tab = CleanerTab::new();
@@ -617,15 +630,15 @@ impl BrightnessApp {
         cleaner_tab.set_initial_view(initial_sub_view, initial_scan_path);
         if chosen_tab.is_some_and(|tab| tab.trim().eq_ignore_ascii_case("system-cleanup")) {
             cleaner_tab.open_system_cleanup();
+        } else if chosen_tab.is_some_and(is_project_purge_tab) {
+            cleaner_tab.open_project_purge();
         }
         let network_applications = chosen_tab.is_some_and(|value| {
             value
                 .trim()
                 .eq_ignore_ascii_case(super::network_tab::APPLICATIONS_TAB_ARG)
         });
-        let show_charging = chosen_tab.is_some_and(|value| {
-            value.trim().eq_ignore_ascii_case(super::status_tab::CHARGING_TAB_ARG)
-        });
+        let show_charging = chosen_tab.is_some_and(is_charging_tab);
         let charging_database = storage.as_ref().map(|storage| storage.path().to_owned());
         let status_tab = StatusTab::new(ctx.clone(), charging_database, show_charging);
         status_tab.set_run_in_background(run_in_background);
@@ -1026,17 +1039,49 @@ impl BrightnessApp {
         let (tab, sub_view, _scan_path) = parse_initial_tab(Some(tab_name));
         if tab_name.trim().eq_ignore_ascii_case("system-cleanup") {
             self.cleaner_tab.open_system_cleanup();
+        } else if is_project_purge_tab(tab_name) {
+            self.cleaner_tab.open_project_purge();
+        } else if is_startup_tab(tab_name) {
+            self.apps_tab.open_startup();
         } else if tab == ActiveTab::Status {
-            let show_charging = tab_name
-                .trim()
-                .eq_ignore_ascii_case(super::status_tab::CHARGING_TAB_ARG);
-            self.status_tab.open_charging_view(show_charging);
+            self.status_tab.open_charging_view(is_charging_tab(tab_name));
         } else if tab == ActiveTab::Network {
-            self.network_tab.open_overview();
+            if tab_name
+                .trim()
+                .eq_ignore_ascii_case(super::network_tab::APPLICATIONS_TAB_ARG)
+            {
+                self.network_tab.open_applications();
+            } else {
+                self.network_tab.open_overview();
+            }
         } else if matches!(tab, ActiveTab::DiskCleaner | ActiveTab::Analyze) {
             self.cleaner_tab.set_view(sub_view);
         }
         self.activate_tab(tab);
+    }
+
+    fn current_relaunch_tab(&self) -> String {
+        match self.active_tab {
+            ActiveTab::Controls => "controls".to_owned(),
+            ActiveTab::DiskCleaner | ActiveTab::Analyze => self.cleaner_tab.active_relaunch_tab(),
+            ActiveTab::Apps => "apps".to_owned(),
+            ActiveTab::Optimize => "optimize".to_owned(),
+            ActiveTab::Status => {
+                if self.status_tab.showing_charging() {
+                    super::status_tab::CHARGING_TAB_ARG.to_owned()
+                } else {
+                    "status".to_owned()
+                }
+            }
+            ActiveTab::Network => {
+                if self.network_tab.is_applications_open() {
+                    super::network_tab::APPLICATIONS_TAB_ARG.to_owned()
+                } else {
+                    "network".to_owned()
+                }
+            }
+            ActiveTab::Storage => "storage".to_owned(),
+        }
     }
 
     fn hide_to_tray(&mut self, ctx: &Context, notify_if_first: bool) {
@@ -1091,7 +1136,8 @@ impl BrightnessApp {
         self.startup_hide_pending = false;
         self.hide_pending_since = None;
         self.status_tab.shutdown_for_exit(ctx);
-        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
     }
 
     fn persist_background_preferences(&mut self) {
@@ -2197,6 +2243,13 @@ impl eframe::App for BrightnessApp {
         }
         self.poll_preference_save();
 
+        // 0. If an elevated Administrator relaunch succeeded, bypass close-to-tray immediately
+        //    and tear down the tray + window cleanly.
+        if crate::backend::background::is_relaunch_exit_requested() && !self.allow_exit {
+            self.request_clean_exit(ctx);
+            return;
+        }
+
         // 1. Poll native system tray events FIRST so explicit Tray Quit sets `allow_exit`
         //    before we evaluate `close_requested()`.
         let tray_outcome = self.status_tab.poll_tray(ctx);
@@ -2255,6 +2308,7 @@ impl eframe::App for BrightnessApp {
         if ctx.input(|input| input.viewport().close_requested()) {
             match resolve_close_action(
                 self.allow_exit,
+                crate::backend::background::is_relaunch_exit_requested(),
                 self.run_in_background,
                 self.status_tab.has_tray(),
             ) {
@@ -2538,18 +2592,18 @@ impl eframe::App for BrightnessApp {
                     }
                     DoctorAction::OpenControls => self.activate_tab(ActiveTab::Controls),
                     DoctorAction::ElevateAdmin => {
-                        let tab_arg = match self.active_tab {
-                            ActiveTab::Controls => "controls",
-                            ActiveTab::DiskCleaner => "clean",
-                            ActiveTab::Apps => "apps",
-                            ActiveTab::Optimize => "optimize",
-                            ActiveTab::Analyze => "analyze",
-                            ActiveTab::Status => "status",
-                            ActiveTab::Network => "network",
-                            ActiveTab::Storage => "storage",
-                        };
-                        match crate::cleaner::relaunch_as_admin_for_tab(Some(tab_arg)) {
-                            Ok(()) => self.request_clean_exit(ctx),
+                        let tab_arg = self.current_relaunch_tab();
+                        match relaunch_as_admin(ctx, Some(&tab_arg)) {
+                            Ok(()) => {
+                                self.request_clean_exit(ctx);
+                                return;
+                            }
+                            Err(crate::types::CleanerError::Cancelled) => {
+                                self.show_toast(
+                                    "Administrator elevation cancelled",
+                                    ToastKind::Info,
+                                );
+                            }
                             Err(err) => self.show_toast(err.to_string(), ToastKind::Error),
                         }
                     }
@@ -2558,6 +2612,13 @@ impl eframe::App for BrightnessApp {
                 BrandMenuEvent::ToastSuccess(msg) => self.show_toast(msg, ToastKind::Success),
                 BrandMenuEvent::ToastError(msg) => self.show_toast(msg, ToastKind::Error),
             }
+        }
+
+        // If any child tab triggered an Administrator elevation relaunch during this frame,
+        // tear down the tray and initiate a clean exit immediately on the same frame.
+        if crate::backend::background::is_relaunch_exit_requested() && !self.allow_exit {
+            self.request_clean_exit(ctx);
+            return;
         }
 
         if self.is_refreshing {
@@ -2578,8 +2639,13 @@ enum CloseAction {
     Exit,
 }
 
-fn resolve_close_action(allow_exit: bool, run_in_background: bool, has_tray: bool) -> CloseAction {
-    if !allow_exit && run_in_background && has_tray {
+fn resolve_close_action(
+    allow_exit: bool,
+    relaunch_exit_requested: bool,
+    run_in_background: bool,
+    has_tray: bool,
+) -> CloseAction {
+    if !allow_exit && !relaunch_exit_requested && run_in_background && has_tray {
         CloseAction::HideToTray
     } else {
         CloseAction::Exit
@@ -2633,14 +2699,30 @@ fn draw_status_icon(painter: &egui::Painter, center: Pos2, color: Color32) {
     ));
 }
 
+fn is_project_purge_tab(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.eq_ignore_ascii_case("project-purge")
+        || trimmed.eq_ignore_ascii_case("purge")
+        || trimmed.eq_ignore_ascii_case("clean:project-purge")
+}
+
+fn is_startup_tab(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.eq_ignore_ascii_case("startup") || trimmed.eq_ignore_ascii_case("apps:startup")
+}
+
+fn is_charging_tab(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.eq_ignore_ascii_case(super::status_tab::CHARGING_TAB_ARG)
+        || trimmed.eq_ignore_ascii_case("power")
+}
+
 fn parse_initial_tab(raw: Option<&str>) -> (ActiveTab, CleanerSubView, Option<PathBuf>) {
     let Some(val) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return (ActiveTab::Controls, CleanerSubView::JunkCleaner, None);
     };
 
-    if val.eq_ignore_ascii_case("status")
-        || val.eq_ignore_ascii_case(super::status_tab::CHARGING_TAB_ARG)
-    {
+    if val.eq_ignore_ascii_case("status") || is_charging_tab(val) {
         (ActiveTab::Status, CleanerSubView::JunkCleaner, None)
     } else if val.eq_ignore_ascii_case("network")
         || val.eq_ignore_ascii_case(super::network_tab::APPLICATIONS_TAB_ARG)
@@ -2648,13 +2730,14 @@ fn parse_initial_tab(raw: Option<&str>) -> (ActiveTab, CleanerSubView, Option<Pa
         (ActiveTab::Network, CleanerSubView::JunkCleaner, None)
     } else if val.eq_ignore_ascii_case("storage") {
         (ActiveTab::Storage, CleanerSubView::JunkCleaner, None)
-    } else if val.eq_ignore_ascii_case("apps") || val.eq_ignore_ascii_case("startup") {
+    } else if val.eq_ignore_ascii_case("apps") || is_startup_tab(val) {
         (ActiveTab::Apps, CleanerSubView::JunkCleaner, None)
     } else if val.eq_ignore_ascii_case("optimize") {
         (ActiveTab::Optimize, CleanerSubView::JunkCleaner, None)
     } else if val.eq_ignore_ascii_case("cleaner")
         || val.eq_ignore_ascii_case("clean")
         || val.eq_ignore_ascii_case("system-cleanup")
+        || is_project_purge_tab(val)
     {
         (ActiveTab::DiskCleaner, CleanerSubView::JunkCleaner, None)
     } else if val.eq_ignore_ascii_case("explorer")
@@ -2858,15 +2941,31 @@ mod tests {
         for (name, tab) in [
             ("Clean", ActiveTab::DiskCleaner),
             ("System-Cleanup", ActiveTab::DiskCleaner),
+            ("Project-Purge", ActiveTab::DiskCleaner),
+            ("purge", ActiveTab::DiskCleaner),
+            ("clean:project-purge", ActiveTab::DiskCleaner),
             ("Apps", ActiveTab::Apps),
+            ("Startup", ActiveTab::Apps),
+            ("apps:startup", ActiveTab::Apps),
             ("Optimize", ActiveTab::Optimize),
             ("Analyze", ActiveTab::Analyze),
+            ("Status", ActiveTab::Status),
+            ("charging", ActiveTab::Status),
+            ("power", ActiveTab::Status),
             ("Network", ActiveTab::Network),
             ("Network:Applications", ActiveTab::Network),
             ("Storage", ActiveTab::Storage),
         ] {
-            assert_eq!(parse_initial_tab(Some(name)).0, tab);
+            assert_eq!(parse_initial_tab(Some(name)).0, tab, "tab {name}");
         }
+        assert!(is_project_purge_tab("project-purge"));
+        assert!(is_project_purge_tab("PURGE"));
+        assert!(is_project_purge_tab("clean:project-purge"));
+        assert!(!is_project_purge_tab("clean"));
+        assert!(is_startup_tab("startup"));
+        assert!(is_startup_tab("apps:startup"));
+        assert!(is_charging_tab("charging"));
+        assert!(is_charging_tab("power"));
         assert_eq!(
             parse_initial_tab(None),
             (ActiveTab::Controls, CleanerSubView::JunkCleaner, None)
@@ -2891,6 +2990,14 @@ mod tests {
                 Some(PathBuf::from(r"C:\Windows\Logs"))
             )
         );
+        assert_eq!(
+            parse_initial_tab(Some(r"analyze:D:\My Projects\")),
+            (
+                ActiveTab::Analyze,
+                CleanerSubView::DiskExplorer,
+                Some(PathBuf::from(r"D:\My Projects\"))
+            )
+        );
     }
 
     #[test]
@@ -2905,15 +3012,29 @@ mod tests {
     #[test]
     fn close_action_intercepts_to_tray_only_when_allowed_and_tray_available() {
         assert_eq!(
-            resolve_close_action(false, true, true),
+            resolve_close_action(false, false, true, true),
             CloseAction::HideToTray
         );
         // Explicit quit always exits even when run_in_background is true.
-        assert_eq!(resolve_close_action(true, true, true), CloseAction::Exit);
+        assert_eq!(
+            resolve_close_action(true, false, true, true),
+            CloseAction::Exit
+        );
+        // Elevated Administrator relaunch ALWAYS exits cleanly, bypassing close-to-tray.
+        assert_eq!(
+            resolve_close_action(false, true, true, true),
+            CloseAction::Exit
+        );
         // User disabled run_in_background -> exits on X.
-        assert_eq!(resolve_close_action(false, false, true), CloseAction::Exit);
+        assert_eq!(
+            resolve_close_action(false, false, false, true),
+            CloseAction::Exit
+        );
         // Safety rail: never hide invisibly if native tray failed to initialize.
-        assert_eq!(resolve_close_action(false, true, false), CloseAction::Exit);
+        assert_eq!(
+            resolve_close_action(false, false, true, false),
+            CloseAction::Exit
+        );
     }
 
     #[test]

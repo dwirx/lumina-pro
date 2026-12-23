@@ -196,6 +196,19 @@ fn ridge_of(r: Rect, h: f32) -> [f32; 4] {
     c
 }
 
+/// `weights` are already sorted; only the combined tail tile can be out of order.
+fn layout_weights(mut weights: Vec<f64>, rest: Option<f64>, bounds: Rect) -> Vec<Rect> {
+    let Some(rest) = rest else {
+        return squarify(&weights, bounds);
+    };
+    // Insert after equal weights to preserve the previous stable sort's tie order.
+    let index = weights.partition_point(|weight| *weight >= rest);
+    weights.insert(index, rest);
+    let mut rects = squarify(&weights, bounds);
+    rects[index..].rotate_left(1);
+    rects
+}
+
 struct Layouter<'a> {
     tree: &'a SpaceTree,
     opts: &'a MapOptions,
@@ -239,23 +252,16 @@ impl Layouter<'_> {
         } else {
             (&items[..keep], rest)
         };
-        let mut weights: Vec<f64> = kept
+        let weights: Vec<f64> = kept
             .iter()
             .map(|c| self.tree.node(*c).bytes(mode) as f64)
             .collect();
-        let rest_bytes: u64 = rest.iter().map(|c| self.tree.node(*c).bytes(mode)).sum();
-        if !rest.is_empty() {
-            weights.push(rest_bytes as f64);
-        }
-        // squarify wants descending weights; the rest tile may be bigger than the last kept one.
-        let mut order: Vec<usize> = (0..weights.len()).collect();
-        order.sort_by(|a, b| weights[*b].total_cmp(&weights[*a]));
-        let sorted: Vec<f64> = order.iter().map(|i| weights[*i]).collect();
-        let rects_sorted = squarify(&sorted, body);
-        let mut rects = vec![Rect::default(); weights.len()];
-        for (pos, i) in order.iter().enumerate() {
-            rects[*i] = rects_sorted[pos];
-        }
+        let rest_weight = (!rest.is_empty()).then(|| {
+            rest.iter()
+                .map(|c| self.tree.node(*c).bytes(mode))
+                .sum::<u64>() as f64
+        });
+        let rects = layout_weights(weights, rest_weight, body);
 
         for (i, node_id) in kept.iter().enumerate() {
             let tile_hue = hue.unwrap_or(i as u16);
@@ -339,6 +345,24 @@ mod tests {
     use super::*;
     use crate::tree::tests::sample;
     use crate::tree::{SpaceTreeBuilder, ROOT};
+
+    #[test]
+    fn layout_weights_matches_stable_sort() {
+        let bounds = Rect::new(0.0, 0.0, 800.0, 600.0);
+        for weights in [vec![], vec![8.0], vec![8.0, 6.0, 6.0, 2.0]] {
+            for rest in [None, Some(12.0), Some(6.0), Some(1.0)] {
+                let all: Vec<_> = weights.iter().copied().chain(rest).collect();
+                let mut order: Vec<_> = (0..all.len()).collect();
+                order.sort_by(|&a, &b| f64::total_cmp(&all[b], &all[a]));
+                let sorted: Vec<_> = order.iter().map(|&i| all[i]).collect();
+                let mut expected = vec![Rect::default(); all.len()];
+                for (i, rect) in order.into_iter().zip(squarify(&sorted, bounds)) {
+                    expected[i] = rect;
+                }
+                assert_eq!(layout_weights(weights.clone(), rest, bounds), expected);
+            }
+        }
+    }
 
     #[test]
     fn merges_dominant_folder_into_header() {

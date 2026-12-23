@@ -390,7 +390,7 @@ pub struct CliArgs {
     )]
     pub open: Option<String>,
 
-    /// Launch a GUI tab (controls, clean, system-cleanup, apps, optimize, analyze, status, charging, network, or storage)
+    /// Launch a GUI tab (controls, clean, system-cleanup, project-purge, apps, startup, optimize, analyze, status, charging, network, network:applications, or storage)
     #[arg(long, value_name = "TAB")]
     pub tab: Option<String>,
 
@@ -407,6 +407,15 @@ pub struct CliArgs {
         ]
     )]
     pub background: bool,
+
+    /// Internal flag forwarded by UAC Administrator relaunch so the elevated process waits for
+    /// and cleanly takes over the single-instance lock instead of focusing the exiting process.
+    #[arg(long = "elevated-relaunch", hide = true)]
+    pub elevated_relaunch: bool,
+
+    /// Serve Model Context Protocol on stdin/stdout. See docs/mcp.md.
+    #[arg(long, exclusive = true)]
+    pub mcp: bool,
 }
 
 impl CliArgs {
@@ -2957,6 +2966,21 @@ mod tests {
         assert!(CliArgs::try_parse_from(["lumina-pro", "--background", "--status"]).is_err());
         assert!(CliArgs::try_parse_from(["lumina-pro", "--background", "--clean-scan"]).is_err());
         assert!(CliArgs::try_parse_from(["lumina-pro", "--background", "--deep-analyze"]).is_err());
+    }
+
+    #[test]
+    fn elevated_relaunch_flag_launches_gui_mode_with_target_tab() {
+        let args = CliArgs::try_parse_from([
+            "lumina-pro",
+            "--tab",
+            "project-purge",
+            "--elevated-relaunch",
+        ])
+        .unwrap();
+        assert!(args.elevated_relaunch);
+        assert!(!args.background);
+        assert_eq!(args.tab.as_deref(), Some("project-purge"));
+        assert!(!args.has_cli_mode());
     }
 
     #[test]

@@ -33,7 +33,7 @@ pub(super) fn delivery_cache(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", &script])
         .spawn()
         .map_err(|error| CleanerError::Io(format!("Delivery Optimization: {error}")))?;
 
@@ -71,7 +71,7 @@ pub(super) fn delivery_cache(
         }
         match child.try_wait() {
             Ok(Some(status)) => break status,
-            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
             Err(error) => {
                 let _ = child.kill();
                 let _ = child.wait();
