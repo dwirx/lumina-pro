@@ -992,7 +992,7 @@ impl SpaceExplorer {
             ui.painter()
                 .rect_filled(avail, Rounding::same(6.0), self.palette.panel_bg);
             ui.painter()
-                .rect_stroke(avail, Rounding::same(6.0), Stroke::new(1.0, chrome.panel_border));
+                .rect_stroke(avail, Rounding::same(6.0), Stroke::new(1.0_f32, chrome.panel_border));
             ui.painter().text(
                 avail.center() - Vec2::new(0.0, 9.0),
                 Align2::CENTER_CENTER,
@@ -1063,7 +1063,7 @@ impl SpaceExplorer {
             ui.painter().rect_stroke(
                 layout.center,
                 Rounding::ZERO,
-                Stroke::new(1.0, chrome.panel_border),
+                Stroke::new(1.0_f32, chrome.panel_border),
             );
         }
 
@@ -1522,7 +1522,7 @@ impl SpaceExplorer {
             ui.painter().rect_stroke(
                 pill_rect,
                 Rounding::same(5.0),
-                Stroke::new(1.0, chrome.panel_border),
+                Stroke::new(1.0_f32, chrome.panel_border),
             );
             ui.painter().text(
                 pill_rect.center(),
@@ -1558,7 +1558,7 @@ impl SpaceExplorer {
         ui.painter().rect_stroke(
             outer,
             Rounding::same(6.0),
-            Stroke::new(1.0, chrome.panel_border),
+            Stroke::new(1.0_f32, chrome.panel_border),
         );
         let font = FontId::proportional(12.0);
         let mut x = outer.min.x + pad;
@@ -1579,7 +1579,7 @@ impl SpaceExplorer {
                 ui.painter().rect_stroke(
                     seg,
                     Rounding::same(4.0),
-                    Stroke::new(1.0, self.palette.accent.gamma_multiply(0.55)),
+                    Stroke::new(1.0_f32, self.palette.accent.gamma_multiply(0.55)),
                 );
             } else if resp.hovered() {
                 ui.painter()
@@ -1853,7 +1853,7 @@ impl SpaceExplorer {
         ui.painter()
             .rect_filled(rect, Rounding::same(6.0), self.palette.panel_bg);
         ui.painter()
-            .rect_stroke(rect, Rounding::same(6.0), Stroke::new(1.0, chrome.panel_border));
+            .rect_stroke(rect, Rounding::same(6.0), Stroke::new(1.0_f32, chrome.panel_border));
         let inner = safe_shrink(rect, 8.0);
         if inner.width() < 20.0 || inner.height() < 20.0 {
             return;
@@ -1876,7 +1876,7 @@ impl SpaceExplorer {
                 if !self.checked.is_empty() {
                     egui::Frame::none()
                         .fill(self.palette.check.gamma_multiply(0.10))
-                        .stroke(Stroke::new(1.0, self.palette.check.gamma_multiply(0.40)))
+                        .stroke(Stroke::new(1.0_f32, self.palette.check.gamma_multiply(0.40)))
                         .rounding(Rounding::same(5.0))
                         .inner_margin(egui::Margin::same(7.0))
                         .show(ui, |ui| {
@@ -1955,7 +1955,7 @@ impl SpaceExplorer {
                         p.rect_stroke(
                             r,
                             Rounding::same(5.0),
-                            Stroke::new(1.0, self.palette.accent.gamma_multiply(0.5)),
+                            Stroke::new(1.0_f32, self.palette.accent.gamma_multiply(0.5)),
                         );
                         let accent_bar = ERect::from_min_size(
                             Pos2::new(r.min.x + 1.0, r.min.y + 5.0),
@@ -2344,7 +2344,7 @@ impl SpaceExplorer {
                             Pos2::new(text_rect.min.x, text_rect.max.y),
                             Pos2::new(text_rect.max.x, text_rect.max.y),
                         ],
-                        Stroke::new(1.0, fg.gamma_multiply(0.8)),
+                        Stroke::new(1.0_f32, fg.gamma_multiply(0.8)),
                     );
                 }
                 hits.push((hit_rect, *id));
@@ -2922,7 +2922,7 @@ impl SpaceExplorer {
                     outer,
                     a0,
                     a1,
-                    Stroke::new(2.0, self.palette.check),
+                    Stroke::new(2.0_f32, self.palette.check),
                 );
             }
             if self.selected == Some(s.node) {
@@ -2933,7 +2933,7 @@ impl SpaceExplorer {
                     outer,
                     a0,
                     a1,
-                    Stroke::new(2.0, self.palette.accent),
+                    Stroke::new(2.0_f32, self.palette.accent),
                 );
             }
             if hit.is_some_and(|h| h.node == s.node && h.level == s.level) {
@@ -2944,7 +2944,7 @@ impl SpaceExplorer {
                     outer,
                     a0,
                     a1,
-                    Stroke::new(1.5, Color32::WHITE),
+                    Stroke::new(1.5_f32, Color32::WHITE),
                 );
             }
         }
@@ -2982,9 +2982,9 @@ impl SpaceExplorer {
         };
         painter.circle_filled(c, hub_r, hub_bg);
         let hub_stroke = if center_hovered && can_go_up {
-            Stroke::new(1.5, self.palette.accent)
+            Stroke::new(1.5_f32, self.palette.accent)
         } else {
-            Stroke::new(1.0, chrome.panel_border)
+            Stroke::new(1.0_f32, chrome.panel_border)
         };
         painter.circle_stroke(c, hub_r, hub_stroke);
         if center_hovered && can_go_up {
@@ -3257,7 +3257,7 @@ impl SpaceExplorer {
         painter.rect_stroke(
             box_rect,
             Rounding::same(5.0),
-            Stroke::new(1.0, Color32::from_white_alpha(28)),
+            Stroke::new(1.0_f32, Color32::from_white_alpha(28)),
         );
         let pill_painter = painter.with_clip_rect(box_rect);
         let mut x = box_rect.min.x + pad;
@@ -3350,7 +3350,7 @@ impl SpaceExplorer {
         ui.painter()
             .rect_filled(rect, Rounding::same(6.0), self.palette.panel_bg);
         ui.painter()
-            .rect_stroke(rect, Rounding::same(6.0), Stroke::new(1.0, chrome.panel_border));
+            .rect_stroke(rect, Rounding::same(6.0), Stroke::new(1.0_f32, chrome.panel_border));
         if !self.tree_panel_open {
             let btn_rect = ERect::from_center_size(
                 Pos2::new(rect.center().x, rect.min.y + 18.0),
@@ -4069,7 +4069,7 @@ fn icon_button(
         };
         ui.painter().rect_filled(rect, Rounding::same(5.0), bg);
         ui.painter()
-            .rect_stroke(rect, Rounding::same(5.0), Stroke::new(1.0, border));
+            .rect_stroke(rect, Rounding::same(5.0), Stroke::new(1.0_f32, border));
         let fg = if !enabled {
             chrome.text_faded
         } else if resp.hovered() {
@@ -4086,26 +4086,26 @@ fn icon_button(
 }
 
 fn paint_chevron_left(p: &egui::Painter, c: Pos2, s: f32, col: Color32) {
-    let stroke = Stroke::new(1.6, col);
+    let stroke = Stroke::new(1.6_f32, col);
     p.line_segment([Pos2::new(c.x + s * 0.45, c.y - s), Pos2::new(c.x - s * 0.55, c.y)], stroke);
     p.line_segment([Pos2::new(c.x - s * 0.55, c.y), Pos2::new(c.x + s * 0.45, c.y + s)], stroke);
 }
 
 fn paint_chevron_right(p: &egui::Painter, c: Pos2, s: f32, col: Color32) {
-    let stroke = Stroke::new(1.6, col);
+    let stroke = Stroke::new(1.6_f32, col);
     p.line_segment([Pos2::new(c.x - s * 0.45, c.y - s), Pos2::new(c.x + s * 0.55, c.y)], stroke);
     p.line_segment([Pos2::new(c.x + s * 0.55, c.y), Pos2::new(c.x - s * 0.45, c.y + s)], stroke);
 }
 
 fn paint_arrow_up(p: &egui::Painter, c: Pos2, s: f32, col: Color32) {
-    let stroke = Stroke::new(1.6, col);
+    let stroke = Stroke::new(1.6_f32, col);
     p.line_segment([Pos2::new(c.x, c.y + s), Pos2::new(c.x, c.y - s * 0.85)], stroke);
     p.line_segment([Pos2::new(c.x - s * 0.8, c.y - s * 0.1), Pos2::new(c.x, c.y - s * 0.9)], stroke);
     p.line_segment([Pos2::new(c.x + s * 0.8, c.y - s * 0.1), Pos2::new(c.x, c.y - s * 0.9)], stroke);
 }
 
 fn paint_sliders(p: &egui::Painter, c: Pos2, s: f32, col: Color32) {
-    let stroke = Stroke::new(1.4, col);
+    let stroke = Stroke::new(1.4_f32, col);
     let w = s * 1.1;
     let y0 = c.y - s * 0.65;
     let y1 = c.y;
@@ -4119,14 +4119,14 @@ fn paint_sliders(p: &egui::Painter, c: Pos2, s: f32, col: Color32) {
 }
 
 fn paint_close(p: &egui::Painter, c: Pos2, s: f32, col: Color32) {
-    let stroke = Stroke::new(1.5, col);
+    let stroke = Stroke::new(1.5_f32, col);
     let d = s * 0.8;
     p.line_segment([Pos2::new(c.x - d, c.y - d), Pos2::new(c.x + d, c.y + d)], stroke);
     p.line_segment([Pos2::new(c.x + d, c.y - d), Pos2::new(c.x - d, c.y + d)], stroke);
 }
 
 fn paint_check(p: &egui::Painter, c: Pos2, s: f32, col: Color32) {
-    let stroke = Stroke::new(1.6, col);
+    let stroke = Stroke::new(1.6_f32, col);
     p.line_segment(
         [Pos2::new(c.x - s * 0.85, c.y + s * 0.05), Pos2::new(c.x - s * 0.15, c.y + s * 0.7)],
         stroke,

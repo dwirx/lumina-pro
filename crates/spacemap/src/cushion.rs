@@ -174,7 +174,7 @@ fn render_band(
     tiles: &[PreparedTile],
 ) {
     let bg_px = [BACKGROUND[0], BACKGROUND[1], BACKGROUND[2], 255];
-    for px in band.chunks_exact_mut(4) {
+    for px in band.as_chunks_mut::<4>().0 {
         px.copy_from_slice(&bg_px);
     }
 
@@ -187,7 +187,7 @@ fn render_band(
             for y in ya..yb {
                 let row = (y - y_start) * row_bytes;
                 let slice = &mut band[row + h.fx0 * 4..row + h.fx1 * 4];
-                for px in slice.chunks_exact_mut(4) {
+                for px in slice.as_chunks_mut::<4>().0 {
                     px.copy_from_slice(&c);
                 }
             }
@@ -199,7 +199,7 @@ fn render_band(
             for y in ya..yb {
                 let row = (y - y_start) * row_bytes;
                 let slice = &mut band[row + h.sx0 * 4..row + h.sx1 * 4];
-                for px in slice.chunks_exact_mut(4) {
+                for px in slice.as_chunks_mut::<4>().0 {
                     px.copy_from_slice(&c);
                 }
             }
@@ -234,7 +234,7 @@ fn render_band(
                 let row = (y - y_start) * row_bytes;
                 let slice = &mut band[row + t.xa * 4..row + t.xb * 4];
                 let mut nx = nx_start;
-                for px in slice.chunks_exact_mut(4) {
+                for px in slice.as_chunks_mut::<4>().0 {
                     let dot = nx * lx + ny_dot;
                     let k = if dot > 0.0 {
                         ambient + diffuse * (dot / (nx * nx + ny2_1).sqrt())
@@ -256,7 +256,7 @@ fn render_band(
                 let row = (y - y_start) * row_bytes;
                 let slice = &mut band[row + t.xa * 4..row + t.xb * 4];
                 let mut nx = nx_start;
-                for (dx, px) in slice.chunks_exact_mut(4).enumerate() {
+                for (dx, px) in slice.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                     let dot = nx * lx + ny_dot;
                     let mut k = if dot > 0.0 {
                         ambient + diffuse * (dot / (nx * nx + ny2_1).sqrt())

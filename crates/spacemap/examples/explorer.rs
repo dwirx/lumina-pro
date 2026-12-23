@@ -223,6 +223,7 @@ fn main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1600.0, 940.0])
             .with_title("Lumina Pro — Space explorer"),
+        #[cfg(windows)]
         wgpu_options: eframe::egui_wgpu::WgpuConfiguration {
             supported_backends: preferred_wgpu_backends(),
             ..Default::default()
@@ -247,6 +248,7 @@ fn main() -> eframe::Result<()> {
     )
 }
 
+#[cfg(windows)]
 /// Avoids initializing Vulkan alongside NVIDIA's OpenGL ICD (`nvoglv64.dll`), which can crash
 /// ~4.5s after launch under `Backends::PRIMARY | Backends::GL`.
 fn preferred_wgpu_backends() -> eframe::wgpu::Backends {
