@@ -19,7 +19,6 @@ rayon = "1"
 spacemap = { path = "crates/spacemap" }
 rusqlite = { version = "0.38", features = ["bundled"] }
 thiserror = "2"
-walkdir = "2"
 
 [target.'cfg(windows)'.dependencies]
 base64 = "0.22"

@@ -4202,7 +4202,7 @@ mod fast_scan {
             }
             let (bytes, files, access_denied, mut raw_top) =
                 walk_dir_stats(&mut wide, 0, sample_limit, min_top_size, cancel);
-            raw_top.sort_unstable_by(|x, y| y.0.cmp(&x.0));
+            raw_top.sort_unstable_by_key(|x| std::cmp::Reverse(x.0));
             raw_top.truncate(sample_limit);
 
             let mut samples: Vec<CleanFileSample> = raw_top
@@ -4364,7 +4364,7 @@ mod fast_scan {
                                                     .saturating_mul(2)
                                                     .max(sample_limit + 1)
                                             {
-                                                top.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+                                                top.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
                                                 top.truncate(sample_limit);
                                                 local_floor = top.last().map_or(0, |t| t.0);
                                                 min_top_size
@@ -4399,7 +4399,7 @@ mod fast_scan {
             }
 
             if top.len() > sample_limit {
-                top.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+                top.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
                 top.truncate(sample_limit);
                 if let Some(&(floor, _)) = top.last() {
                     min_top_size.fetch_max(floor, Ordering::Relaxed);
@@ -4536,7 +4536,7 @@ mod fast_scan {
                                     if top.len()
                                         >= sample_limit.saturating_mul(2).max(sample_limit + 1)
                                     {
-                                        top.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+                                        top.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
                                         top.truncate(sample_limit);
                                         local_floor = top.last().map_or(0, |t| t.0);
                                         min_top_size.fetch_max(local_floor, Ordering::Relaxed);

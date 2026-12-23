@@ -1988,7 +1988,6 @@ dependencies = [
  "spacemap",
  "sysinfo",
  "thiserror 2.0.21",
- "walkdir",
  "windows 0.58.0",
  "winreg",
 ]
